@@ -182,7 +182,7 @@ func TestClusterHandler_CreateClusterGroup_Issue207_SuperuserAllowed(t *testing.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster-groups",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withSuperuser(req)
 	rec := httptest.NewRecorder()
 
@@ -447,8 +447,10 @@ func TestClusterHandler_DeleteCluster_Issue207_Denied(t *testing.T) {
 // TestClusterHandler_DeleteClusterGroup_Issue207_Denied verifies the
 // owner-fallback variant on the negative path: a non-owner caller
 // without manage_connections cannot delete a cluster group. The handler
-// must look up the group's owner before deciding, so the datastore is a
-// real Postgres instance gated on TEST_AI_WORKBENCH_SERVER.
+// must look up the group before deciding, so the datastore is a real
+// Postgres instance gated on TEST_AI_WORKBENCH_SERVER. The group has no
+// members, so the caller cannot see it and is refused with the same 404
+// as for a missing group (issue #649).
 func TestClusterHandler_DeleteClusterGroup_Issue207_Denied(t *testing.T) {
 	ds, _, cleanupDS := newTestDatastore(t)
 	defer cleanupDS()
@@ -471,15 +473,15 @@ func TestClusterHandler_DeleteClusterGroup_Issue207_Denied(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodDelete,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), nil)
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
 	handler.handleClusterGroupSubpath(rec, req)
 
-	if rec.Code != http.StatusForbidden {
+	if rec.Code != http.StatusNotFound {
 		t.Errorf("Expected status %d, got %d. Body: %s",
-			http.StatusForbidden, rec.Code, rec.Body.String())
+			http.StatusNotFound, rec.Code, rec.Body.String())
 	}
 
 	// The group must still exist after the rejected delete.
@@ -521,7 +523,7 @@ func TestClusterHandler_DeleteClusterGroup_Issue207_OwnerAllowed(t *testing.T) {
 	}
 	// Seed a cluster + owner-visible connection inside the group so the
 	// post-gate visibility check in deleteClusterGroup
-	// (groupHasVisibleConnection) succeeds. Without a visible member
+	// (loadClusterGroupVisibility) succeeds. Without a visible member
 	// connection the handler responds 404 even when the gate passes.
 	// The connection is unshared and owned by the caller, which mirrors
 	// the realistic owner-fallback scenario: an owner of an unshared
@@ -541,7 +543,7 @@ func TestClusterHandler_DeleteClusterGroup_Issue207_OwnerAllowed(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodDelete,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), nil)
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	// VisibleConnectionIDs reads the username from the request context to
 	// apply the owner-visible rule for unshared connections. Production
@@ -608,7 +610,7 @@ func TestClusterHandler_DeleteClusterGroup_Issue207_AdminAllowed(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodDelete,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), nil)
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 

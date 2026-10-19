@@ -97,7 +97,9 @@ A connection privilege grants a group access to one monitored connection at a
 specified access level. The Workbench supports two connection access levels:
 
 - The `read` access level allows read-only operations against the connection;
-  the group inspects data and metadata without changing them.
+  the group inspects data and metadata without changing them. A `SELECT`
+  that calls a function with side effects, such as `pg_terminate_backend`
+  or `set_config`, counts as a write and needs the `read_write` level.
 - The `read_write` access level allows both read and write operations against
   the connection.
 
@@ -228,11 +230,11 @@ The Workbench defines the following ten ADMIN permissions:
 
 | Permission | Description |
 |------------|-------------|
-| `manage_connections` | Allows creating, editing, and deleting monitored database connections. |
+| `manage_connections` | Allows creating monitored database connections, and editing and deleting those that you can see. |
 | `manage_groups` | Allows creating, editing, and deleting groups and their memberships. |
 | `manage_permissions` | Allows granting and revoking privileges on groups. |
 | `manage_users` | Allows creating, editing, and deleting user accounts and service accounts. |
-| `manage_token_scopes` | Allows viewing and modifying token scope restrictions. |
+| `manage_token_scopes` | Allows viewing every token, narrowing or deleting any token a superuser does not own, and creating or widening the scope of the holder's own tokens. |
 | `manage_blackouts` | Allows creating, editing, and deleting maintenance blackout windows. |
 | `manage_probes` | Allows configuring probe frequency, retention, and enabled state. |
 | `manage_alert_rules` | Allows configuring alert rule defaults and per-connection overrides. |

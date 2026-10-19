@@ -402,8 +402,17 @@ func (rc *RBACChecker) CanAccessConnection(ctx context.Context, connectionID int
 	// connections, at the level the scope records. The raw context
 	// flag is read here rather than IsSuperuser for the reason given
 	// on CanAccessMCPItem: this branch names the connection, so it
-	// intersects rather than refusing outright.
+	// intersects rather than refusing outright. A superuser reaches only
+	// a live connection: one marked deleted and awaiting its purge, or
+	// one that does not exist, is as inaccessible to a superuser as to
+	// anyone else (issue #669), so the sharing lookup, which finds
+	// neither, is consulted here too when the checker has one.
 	if IsSuperuserFromContext(ctx) {
+		if rc.connSharingLookupFn != nil {
+			if _, _, err := rc.connSharingLookupFn(ctx, connectionID); err != nil {
+				return false, AccessLevelNone
+			}
+		}
 		return rc.applyConnectionTokenScope(ctx, connectionID, AccessLevelReadWrite)
 	}
 
@@ -412,6 +421,20 @@ func (rc *RBACChecker) CanAccessConnection(ctx context.Context, connectionID int
 	if err != nil {
 		// On error, deny access for safety
 		return false, AccessLevelNone
+	}
+
+	// Get user's connection privileges through group membership. A
+	// context with no user ID holds no group grants; all tokens now have
+	// owners, so this is defensive. They are read before the sharing
+	// lookup, which fails for a connection that does not exist, so that
+	// a missing connection and one the caller cannot see run the same
+	// queries before being denied (issue #677).
+	var privileges map[int]string
+	if userID := GetUserIDFromContext(ctx); userID != 0 {
+		privileges, err = rc.authStore.GetUserConnectionPrivileges(userID)
+		if err != nil {
+			return false, AccessLevelNone
+		}
 	}
 
 	// Without a sharing lookup the connection is treated as shared and
@@ -426,17 +449,6 @@ func (rc *RBACChecker) CanAccessConnection(ctx context.Context, connectionID int
 		username := GetUsernameFromContext(ctx)
 		facts.shared = isShared
 		facts.owned = username != "" && ownerUsername == username
-	}
-
-	// Get user's connection privileges through group membership. A
-	// context with no user ID holds no group grants; all tokens now have
-	// owners, so this is defensive.
-	var privileges map[int]string
-	if userID := GetUserIDFromContext(ctx); userID != 0 {
-		privileges, err = rc.authStore.GetUserConnectionPrivileges(userID)
-		if err != nil {
-			return false, AccessLevelNone
-		}
 	}
 
 	accessLevel, hasAccess := connectionAccessRule(facts, privileges, connectionID)

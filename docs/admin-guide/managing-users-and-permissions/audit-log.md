@@ -126,14 +126,16 @@ action the request would have used had it been allowed, so that a denial
 and the change it was refused share a vocabulary. Two action names
 appear only on denials: `audit.read`, for a refused read of the audit
 log itself, and `token.scope.set`, for a refused scope update, because a
-single endpoint covers all three scope types. A token refused a cluster
-move of a connection that its connection scope names only at `read` is
-recorded as `connection.cluster.update`; a connection the token cannot
-see at all is refused as though it did not exist, and that refusal is not
-recorded. A refused request that matches no known route records `rbac.`
-followed by the lower-case HTTP method, so that the denial is kept rather
-than dropped, and any method outside the standard HTTP set records
-`rbac.other`.
+single endpoint covers all three scope types. A refused read of a
+configuration object, such as a notification channel, is recorded as
+the object's kind followed by `.read`, such as
+`notification_channel.read` or `alert_override.read`. A token refused
+a cluster move of a connection that its connection scope names only at
+`read` is recorded as `connection.cluster.update`, as is a cluster move
+of a connection the caller cannot see at all. A refused request that
+matches no known route records `rbac.` followed by the lower-case HTTP
+method, so that the denial is kept rather than dropped, and any method
+outside the standard HTTP set records `rbac.other`.
 
 Refusals of configuration changes are recorded in the same way. A token
 whose connection scope does not cover the target of a blackout, a
@@ -144,9 +146,62 @@ or `alert_override.delete`. A request to change a cluster group that
 the caller does not own, or to create a group, or a cluster within a
 group, without the `manage_connections` permission, is recorded under
 `cluster_group.create`, `cluster_group.update` or
-`cluster_group.delete`. A blackout or schedule
-on a connection the token cannot see is refused as though it did not
-exist, and, as with connections, that refusal is not recorded.
+`cluster_group.delete`. A request to replace or clear a connection's
+cluster relationships that would delete a manual relationship to a
+connection the caller cannot see is recorded under `cluster.update`,
+with the cluster as its target. A blackout or schedule
+on a connection the token cannot see, or an override on a server,
+cluster or group the caller cannot see, is refused as though it did
+not exist, and that refusal is not recorded.
+
+A request to read or act on a connection that the caller has no access
+to is recorded as well, under `connection.read` for the connection's
+details, databases, context or cluster, `connection.current.update` for
+selecting it as the current connection, `connection.query`,
+`connection.query.validate` or `connection.query.write` for running or
+validating a query on it, `metrics.read` for its metrics, baselines and
+performance summaries, and `server_info.read` for its server
+information. A request to acknowledge an alert, to clear its
+acknowledgement or to save its analysis, when the alert belongs to a
+connection the caller cannot see, is refused as though the alert did
+not exist, and that refusal is not recorded; any such refusal of an
+alert the caller can see is recorded as `alert.acknowledge`,
+`alert.unacknowledge` or `alert.analysis.update`, with the alert as
+the target. A system alert belongs to no connection, so a request to
+acknowledge one or to clear its acknowledgement needs a superuser or
+the `manage_alert_rules` permission instead; a refused request from a
+caller who can see system alerts is recorded as `alert.acknowledge` or
+`alert.unacknowledge`, with the alert as the target and an `error` of
+`Permission denied: requires manage_alert_rules permission`. A current
+connection selected before the caller lost access to it is refused when
+the client reads it, and recorded as `connection.read`; repeated reads
+are coalesced like any other denial, as described below.
+
+A request refused because the caller lacks the admin permission it
+needs is recorded in the same way, with a reason that names the
+permission, such as
+`Permission denied: requires manage_blackouts permission`. This
+covers blackouts and blackout schedules (`manage_blackouts`), alert
+rules and alert overrides (`manage_alert_rules`), probe configurations
+and probe overrides (`manage_probes`), notification channels, their
+recipients and channel overrides (`manage_notification_channels`), and
+clusters, cluster relationships and connections
+(`manage_connections`), and system-scoped chat memories
+(`store_system_memory`). A request to create a connection without
+`manage_connections` is recorded as `connection.create`, and one to
+change or delete a connection that the caller neither owns nor may
+manage as `connection.update` or `connection.delete`; an owner who
+tries to share a connection without `manage_connections` is recorded
+as `connection.update` too. A request to delete a system-scoped memory
+without `store_system_memory` is recorded as `memory.delete`, with a
+target such as `memories/42`. A server running without its
+authentication store still refuses these requests, but has nowhere to
+record them, so no event is written.
+
+Refusals by MCP tools are recorded too. A `store_memory` call that asks
+for a system-scoped memory without the `store_system_memory` permission
+is recorded as `memory.create` with a target of `memories`, and is
+coalesced with repeated denials in the same way as a refused request.
 
 Each denial names the object the request was aimed at in
 `details.target`, as the kind of object followed by its numeric
@@ -188,7 +243,9 @@ the event itself is stamped when it is written. The server writes the
 summary for a burst that has stopped at its next periodic cleanup, which
 runs every five minutes, or sooner if a later identical attempt arrives
 first; a clean shutdown, including one requested with `SIGTERM` or
-`SIGINT`, writes a summary for every window that is still open. The
+`SIGINT`, writes a summary for every window that is still open once
+the requests in progress have finished, waiting up to five seconds for
+them so that their own denials and failures are counted. The
 counts of the open windows are lost from the audit log if the server
 crashes, or if the summary write at shutdown fails; in the latter case
 the server log records each unwritten summary, with its actor, action,

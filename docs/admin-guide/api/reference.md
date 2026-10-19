@@ -92,7 +92,7 @@ The API provides endpoints in the following categories.
 | POST | `/api/v1/connections` | Create a new connection. |
 | GET | `/api/v1/connections/{id}` | Get a connection by ID. |
 | PUT | `/api/v1/connections/{id}` | Update a connection. |
-| DELETE | `/api/v1/connections/{id}` | Delete a connection. |
+| DELETE | `/api/v1/connections/{id}` | Delete a connection; its metrics are removed in the background. |
 | GET | `/api/v1/connections/{id}/databases` | List databases for a connection. |
 | POST | `/api/v1/connections/{id}/query/validate` | Validate SQL against a connection without executing it. |
 | GET | `/api/v1/connections/current` | Get the current connection. |
@@ -114,12 +114,12 @@ The API provides endpoints in the following categories.
 | DELETE | `/api/v1/clusters/{id}/servers/{connectionId}` | Remove a server from a cluster. |
 | GET | `/api/v1/clusters/{id}/relationships` | List cluster relationships. |
 | DELETE | `/api/v1/clusters/{id}/relationships/{relationshipId}` | Delete a cluster relationship. |
-| GET | `/api/v1/cluster-groups` | List all cluster groups. |
+| GET | `/api/v1/cluster-groups` | List the cluster groups visible to the caller. |
 | POST | `/api/v1/cluster-groups` | Create a cluster group. |
 | GET | `/api/v1/cluster-groups/{id}` | Get a cluster group by ID. |
 | PUT | `/api/v1/cluster-groups/{id}` | Update a cluster group. |
 | DELETE | `/api/v1/cluster-groups/{id}` | Delete a cluster group. |
-| GET | `/api/v1/cluster-groups/{id}/clusters` | List clusters in a group. |
+| GET | `/api/v1/cluster-groups/{id}/clusters` | List the visible clusters in a group. |
 | POST | `/api/v1/cluster-groups/{id}/clusters` | Create a cluster in a group. |
 
 ### Alerts
@@ -528,6 +528,51 @@ requested rather than to the extent of the data that came
 back. An instance holding a few hours of history therefore
 draws a 30-day request as a mostly empty 30-day axis, rather
 than as the same chart a one-hour request produces.
+
+### Masked Credentials
+
+The `/api/v1/metrics/latest` endpoint and the latest-rows mode
+of `/api/v1/metrics/query` mask credentials, on a best-effort
+basis, in the same way as the `query_datastore` MCP tool:
+
+- A connection string setting, such as `primary_conninfo`, is
+  returned as stored when the masking finds no password in it,
+  as when the collector has already masked its passwords, and
+  as `********` otherwise, so the value is never returned partly
+  rewritten; the value of any other setting that can hold a
+  credential, such as `restore_command`, is returned as
+  `********`. The `query_datastore` tool returns both kinds as
+  `********`.
+- The `setting`, `reset_val` and `boot_val` columns of
+  `pg_settings` cannot be named in `order_by`, since sorting on
+  them could reveal the order of masked values; such a request
+  returns `400 Bad Request`.
+- Secret options in `pg_hba_file_rules.options`, such as
+  `ldapbindpasswd`, have their values masked, and a non-empty
+  `pg_hba_file_rules.error` is returned as `********`, since it
+  can quote an option.
+- Passwords in known forms in query text, Spock DDL
+  statements, error messages and row images are masked; each
+  value is first cut to 65,536 characters, and row images are
+  returned as text, since masking can leave them invalid as
+  JSON.
+- A column whose name marks it as a secret is never returned
+  and cannot be named in `order_by`.
+
+The statement text returned by `/api/v1/metrics/top-queries` is
+cut and masked in the same way. Configuration
+change events from `/api/v1/timeline/events` still report a
+change to a setting that can hold a credential, but mask its old
+and new values in the same way as `/api/v1/metrics/latest`.
+Alert descriptions returned by `/api/v1/alerts` and in the
+alert events of `/api/v1/timeline/events` are cut and masked
+in the same way as query text, since a connection alert quotes
+the connection error, as is the `connection_error` of each
+server in the cluster topology from `/api/v1/clusters`.
+
+The masking cannot recognise every form a password can take,
+so query text and replicated row data may still contain
+sensitive values, including passwords in other forms.
 
 ## Error Responses
 

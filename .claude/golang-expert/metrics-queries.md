@@ -13,8 +13,9 @@
 The collector writes probe output into `metrics.*` partitioned tables.
 The consolidated migration in `collector/src/database/schema.go` now adds
 a `FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE
-CASCADE` to each of them via `addConstraintIfMissing`, so deleting a
-connection removes its metric rows with it. That was not always true,
+CASCADE` to each of them via `addConstraintIfMissing`, so removing a
+connection row removes its metric rows with it (the server purges them
+in batches first; see below). That was not always true,
 and the queries written before it still assume orphaned metric rows can
 outlive their owning connection; keep that assumption rather than
 stripping the joins out, because it costs nothing and the cascade is the
@@ -23,25 +24,69 @@ violation downstream.
 
 ## Deleting a Connection
 
-Because of that cascade, `DELETE FROM connections` removes the
-connection's whole retention history and can take minutes, so it does
-not run under the budgets ordinary datastore calls get (issue #480).
-`database.ConnectionDeleteTimeout` (four minutes, kept under the HTTP
-server's 300 second `WriteTimeout`) is both the handler deadline, built
-by `connectionDeleteContext` in `api/connection_handlers.go` with
-`context.WithoutCancel` so that a client giving up does not roll the
-delete back, and a transaction-local `statement_timeout` that
-`DeleteConnection` sets with `set_config(..., true)` to override the
-pool-wide one. `DeleteConnection` deliberately does not take `d.mu`:
-holding the write lock through the cascade would stall every other
-datastore call. `TestDeleteConnection_OverridesPoolStatementTimeout`,
-`TestDeleteConnection_SurvivesRequestCancellation` and
-`TestDeleteConnection_DoesNotBlockDatastoreReaders` lock these
-properties in. If deletes outgrow four minutes, the next step is an
-asynchronous delete (hide the connection at once, reclaim its rows in
-the background), not a longer timeout; detaching partitions does not
-help directly, because the weekly partitions hold every connection's
-rows.
+Deleting a connection is two steps (issue #669), because the cascade
+through a long retention history could outlast any request budget.
+
+1. `Datastore.DeleteConnection` (server) marks the row: in one
+   transaction it sets `connections.deleted_at` (collector migration
+   29), turns `is_monitored` and `enabled` off, clears `cluster_id`,
+   and deletes the rows of every non-`metrics` table that cascades
+   from the connection (found in `pg_constraint`, so a new dependent
+   table needs no code change). A row already marked counts as
+   missing, so a repeat delete gives `ErrConnectionNotFound`.
+2. `database.ConnectionPurger`, started by `startConnectionPurger` in
+   `cmd/mcp-server/server.go`, runs at startup, every
+   `DefaultConnectionPurgeInterval` (five minutes) and on the nudge
+   the delete handler sends; after a pass with a failure it retries
+   after `DefaultConnectionPurgeRetryDelay` (15 seconds), doubling on
+   each consecutive failure up to the interval. `PurgeConnection`
+   deletes the connection's rows from each leaf partition under
+   `metrics` in committed batches of `DefaultConnectionPurgeBatchSize`
+   (ctid batches, never one big transaction), then removes the row. A leaf
+   with no foreign key to `connections` is swept once more after the
+   row is gone, because an in-flight collector write can land there
+   after its batch loop and nothing would cascade it. It is
+   restart-safe, because the marked row is the work queue.
+
+Every reader must therefore filter `deleted_at IS NULL`: the server's
+connection, cluster, topology, estate and tool queries, the collector's
+connection loading, and the alerter's queries and metric registry all
+do. The alerter's latest queries mostly read `metrics.*` without a
+join, so `GetLatestMetricValues` drops the values of marked
+connections after the query (`dropDeletedConnections`) rather than
+each registry entry filtering for itself. A marked connection's metric rows still exist until the purge
+reaches them, which is one more reason to keep the orphan joins below
+and to join on `c.deleted_at IS NULL` where the connection must be
+live.
+
+Rows keyed by `connection_id` that a collector or alerter write lands
+after the mark (alerts, timeline events, relationships) are not
+cascaded until the purge removes the row, so readers of those tables
+filter by connection too: `liveAlertConnectionCondition` in
+`alert_queries.go` (keeps system alerts with no connection) for
+`GetAlerts` and the alert counts, `timelineLiveConnectionCondition` in
+`timeline_queries.go` for the timeline total, and `deleted_at IS NULL`
+beside `cluster_id` in the cluster and group connection-ID lookups of
+`estate_queries.go`, as defence in depth against a racing update that
+re-sets `cluster_id`. Each reader is pinned by a marked-connection test:
+`topology_estate_collector_schema_integration_test.go` (server
+database), `marked_connection_readers_integration_test.go` (server
+tools and alerter database), and
+`TestMonitoredConnectionReaders_SkipMarkedConnection` (collector).
+`TestMetricRegistryJoinsSkipMarkedConnections` (alerter) fails on any
+registry `JOIN connections` without `AND c.deleted_at IS NULL` and on a
+historical query with no such join, so a new metric must carry it.
+`UpdateConnectionFull` returns `ErrConnectionNotFound` for a marked
+connection, which the handler answers with 404.
+
+The mark step still runs under `database.ConnectionDeleteTimeout`,
+both as the handler deadline (`connectionDeleteContext` in
+`api/connection_handlers.go`, built with `context.WithoutCancel` so a
+client giving up does not roll it back) and as a transaction-local
+`statement_timeout` set with `set_config(..., true)`. It does not take
+`d.mu`. The tests are in `connection_delete_integration_test.go`,
+`connection_purge_integration_test.go` and `connection_purge_test.go`
+(database) and `connection_delete_handler_test.go` (api).
 
 ## Filter Orphans at Query Time
 
@@ -211,6 +256,42 @@ decomposed into small, separately testable helpers:
   into flat maps, normalising each value through `normalizeLatestValue`
   (RFC3339 for `time.Time`, `sanitizeFloat` dropping NaN/Inf to JSON
   null, `pgtype.Numeric`/`pgtype.Interval` collapsed to seconds/float).
+- `QueryLatestRows` passes the scanned rows through
+  `metrics.RedactProbeRows` (`server/src/internal/metrics/probe_redaction.go`,
+  issue #643). For `pg_settings` it masks `setting`, `reset_val` and
+  `boot_val` of credential-bearing settings with `pkg/pgsettings`; for
+  `pg_stat_activity`/`pg_stat_statements` (`query`) and
+  `spock_exception_log` (`ddl_statement`, `error_message`) it runs
+  `RedactStatementText` (`sqlredact.RedactQuery`, then `redact.Text`)
+  over the stored text the query selected under `RawStatementAlias`
+  (see `RawStatementColumns`), never over the column `RedactedText`
+  masked in SQL, and deletes the alias; a statement with no stored
+  value beside it becomes `********` (#670). The collector
+  already redacts at collection time and migrations 25 (settings) and
+  26 (statement text) scrub older rows; this is the read-side backstop.
+  Migration 25 runs the current `pgsettings.RedactValue`, so widening
+  `IsCredentialSetting` or `RedactValue` needs a new migration that
+  reruns `redactStoredPgSettings` for databases already past 25, unless
+  25 already replaced the values whole (why migration 28, issue #676,
+  only rewrites the column comment). The server's SQL masking returns
+  every non-connection-string credential setting whole, so the
+  shell-command settings keep their program name only in stored rows.
+  `/api/v1/metrics/latest` (`queryLatestSnapshot`) calls
+  `RedactProbeRows` too, top-queries uses `metrics.RedactStatementText`,
+  and timeline `config_change` events use
+  `server/src/internal/database/settings_redaction.go`. Any new path that
+  returns stored settings values or statement text must redact the same
+  way; when adding a probe that stores statement text, add its columns to
+  `statementTextColumns` there and to `statementTextUpdates` in the
+  collector's migration 26 equivalent (a new migration). The list of
+  credential settings lives only in `pkg/pgsettings`
+  (`CredentialSettings`, `NonCredentialSettings`,
+  `IsConnectionStringSetting`);
+  `pkg/sqlredact`, the `SET` pattern in `pkg/redact` and the SQL masking
+  in `server/src/internal/metrics/redaction.go` (used by
+  `query_datastore`, the latest-metrics routes and the timeline) build
+  from it, so add a setting there rather than to a copy. Each redacting probe has an
+  `Execute` test in `collector/src/probes/redaction_wiring_test.go`.
 
 ### The /metrics/latest snapshot endpoint and its schema filters
 
@@ -813,8 +894,12 @@ stayed where the SQL put it, so ordinary collection emptied the query and
 the cleaner cleared a condition nobody had seen end. A per-connection
 override never reached the ratio at all, because
 `GetProbeStalenessByConnection` joins `probe_configs ... AND
-pc.connection_id IS NULL` (still true, and still correct for
-`metric_staleness`, which is a ratio question). Comparing the probe's
+pc.scope = 'global'` (still true, and still correct for
+`metric_staleness`, which is a ratio question). Match a global
+`probe_configs` row on `scope = 'global'`, never on
+`connection_id IS NULL`: cluster and group overrides have a NULL
+`connection_id` too, and matching on it duplicated staleness rows
+(issue #647). Comparing the probe's
 last collection against the metric's own window holds at any interval.
 The query reports `SinceCollected` alongside `StalenessRatio` for this;
 `probeFreshnessRatioLimit` is gone.
@@ -1417,7 +1502,13 @@ built at startup. Re-evaluation still requires the reasoning provider.
 `buildClassificationContext`, which is the reasoning prompt without
 `classificationResponseInstructions`; `buildClassificationPrompt` must
 stay context plus instructions, byte for byte, which
-`TestClassificationPromptSplit` pins. On a decision failure it falls
+`TestClassificationPromptSplit` pins (it also rejects the word `JSON`
+anywhere in the context). Every value the alerter does not control,
+in this prompt and in `buildReevaluationPrompt`, goes through
+`promptValue` (`engine/prompt_data.go`, #682), which `strconv.Quote`s it
+so a newline cannot forge a `##` section; placeholders such as
+`(none)` stay unquoted, and `prompt_data_test.go` holds the per-field
+injection tests a new field must join. On a decision failure it falls
 back to `classifyWithReasoning`, or fails safe to `alert` when there is
 no reasoning provider. Each call gets its own `tier3Timeout`, which
 `staleCandidateAge` absorbs through its safety factor. Every Tier 3
@@ -1444,9 +1535,8 @@ database, and every scored value on a covered series goes through
 
 - out of band: `RefreshAnomalyAlert` writes `metric_value`,
   `anomaly_score`, `last_updated` and an escalate-only severity
-  (`escalatedSeverity` over `anomalyScore.severity`, the
-  `cappedAnomalySeverity` helper `createAnomalyAlert` also uses), with
-  no notification;
+  (`escalatedSeverity` over `anomalySeverity`, the helper
+  `createAnomalyAlert` also uses), with no notification;
 - in band: the streak (`anomalyStreak{count, lastSample}`) advances
   only when the value's `MetricValue.CollectedAt` is after
   `lastSample`, so passes that re-score one sample count it once; at
@@ -1514,37 +1604,6 @@ acknowledged until retention deletes it, which the changelog states.
 Per-database baselines of a
 metric that became server-wide need no migration: the stale-baseline
 sweep (`DeleteStaleMetricBaselines`) deletes them on the next cycle.
-
-### Per-metric floors and the severity cap (#617)
-
-`config/metric_floors.go` holds `defaultMetricFloors`, one
-`MetricFloor{MinValue, MinStdDev}` per baselineable metric, and
-`Tier1Config.MetricFloor(name)` overlays the optional
-`anomaly.tier1.metric_floors` override field by field (pointer fields,
-so an explicit 0 disables a floor). `scoreAnomalyValue` returns an
-`anomalyScore`, not a bare z-score:
-
-- `value < MinValue` returns `{scored: true, belowFloor: true}` before
-  any baseline lookup, so it raises no candidate and counts as in band
-  for recovery even on a cold baseline; `anomalyScore.inBand` is the one
-  in-band test, and detection and recovery both use it.
-- the divisor is `max(effectiveStdDev(global floor), MinStdDev)`, and
-  `stddevFloored` is set only for a flat baseline (`StdDev <=
-  variance_floor.absolute_floor`), never because the relative floor or
-  `MinStdDev` won, since that capped real-spread baselines (#619 review).
-- `cappedAnomalySeverity` turns `critical` into `warning` when
-  `stddevFloored` is set. `recordAnomalyCandidate` writes
-  `effective_stddev` and `stddev_floored` into the candidate `Context`,
-  and `createAnomalyAlert` reads the flag back with
-  `candidateStdDevFloored` (false for older contexts), so raising and
-  refreshing an alert apply the same cap.
-- `unknownMetricFloorNames` (engine, since `config` cannot import the
-  registry) lists `metric_floors` keys failing `SupportsBaselines`;
-  `NewEngine` and `ReloadConfig` log them as a warning, not an error.
-
-Engine tests that exercise the global variance floor on the load-average
-test metric must call `disableMetricFloors`, since its default floors
-(`MinValue` 1, `MinStdDev` 0.5) otherwise mask the case under test.
 
 ## Time-Window Resolution (server)
 

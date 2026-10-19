@@ -123,7 +123,7 @@ func TestBuildClassificationPrompt(t *testing.T) {
 		}{
 			{"feedback heading", "Past User Feedback"},
 			{"ack message", "Known maintenance window"},
-			{"false positive marker", "FALSE POSITIVE"},
+			{"false positive flag", "false_positive=true"},
 			{"ack user", "ops_user"},
 		}
 
@@ -275,6 +275,7 @@ CREATE TABLE clusters (
 );
 
 CREATE TABLE connections (
+    deleted_at TIMESTAMPTZ,
     id SERIAL PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,

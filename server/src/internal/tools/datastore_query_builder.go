@@ -632,6 +632,11 @@ func serverConditions(q *datastoreQuery, src datastoreSource, req datastoreReque
 	if scope != "" {
 		inner = append(inner, scope)
 	}
+	if src.LiveColumn != "" {
+		inner = append(inner, qualified(datastoreTableAlias, src.LiveColumn)+" IS NULL")
+	} else if cond := liveConnectionCondition(src); cond != "" {
+		inner = append(inner, cond)
+	}
 
 	window, err := resolveDatastoreWindow(src, req, now)
 	if err != nil {
@@ -649,6 +654,24 @@ func serverConditions(q *datastoreQuery, src datastoreSource, req datastoreReque
 		inner = append(inner, timeCol+" <= "+q.bind(*window.end))
 	}
 	return inner, window, nil
+}
+
+// liveConnectionCondition returns the predicate that keeps a
+// connection-scoped source to rows whose connection is live, or "" for
+// a source with no connection column. The visible set already leaves
+// out a connection marked deleted, but a caller who may read every
+// connection is not scoped by it at all, and a connection marked after
+// the set was read would otherwise slip through; this holds for every
+// caller (issue #669). It also hides rows a metrics table without a
+// foreign key still holds for a connection already purged. It binds
+// nothing, so it leaves the parameter numbering alone.
+func liveConnectionCondition(src datastoreSource) string {
+	if src.Scope != scopeConnection || src.ConnectionColumn == "" {
+		return ""
+	}
+	return "EXISTS (SELECT 1 FROM public.connections lc WHERE lc.id = " +
+		qualified(datastoreTableAlias, src.ConnectionColumn) +
+		" AND lc.deleted_at IS NULL)"
 }
 
 // filterConditions renders the caller's filters, binding their values
@@ -795,7 +818,7 @@ func scopedFrom(src datastoreSource, inner []string) (string, error) {
 }
 
 // innerSelectList renders scopedFrom's select list: each permitted
-// column, with a redacted column replaced by redactedValue on rows that
+// column, with a redacted column replaced by metrics.RedactedValue on rows that
 // name a credential-bearing setting, and the credential-bearing options
 // in an options column masked, and known password forms in free text
 // masked. An empty or NULL value is kept, since it shows only that the
@@ -805,24 +828,22 @@ func innerSelectList(src datastoreSource) string {
 	for i, c := range src.Columns {
 		value := qualified(datastoreTableAlias, c.Name)
 		if c.MaskOptions {
-			parts[i] = maskedOptions(value) + " AS " + metrics.QuoteIdentifier(c.Name)
+			parts[i] = metrics.MaskedOptions(value) + " AS " + metrics.QuoteIdentifier(c.Name)
 			continue
 		}
 		if c.MaskWhole {
-			parts[i] = "CASE WHEN " + value + " <> '' THEN '" + redactedValue + "' ELSE " + value + " END AS " +
-				metrics.QuoteIdentifier(c.Name)
+			parts[i] = metrics.MaskedWhole(value) + " AS " + metrics.QuoteIdentifier(c.Name)
 			continue
 		}
 		if c.RedactText {
-			parts[i] = redactedText(value) + " AS " + metrics.QuoteIdentifier(c.Name)
+			parts[i] = metrics.RedactedText(value) + " AS " + metrics.QuoteIdentifier(c.Name)
 			continue
 		}
 		if c.RedactBy == "" {
 			parts[i] = value
 			continue
 		}
-		parts[i] = "CASE WHEN " + credentialSettingCondition(datastoreTableAlias, c.RedactBy) +
-			" AND " + value + " <> '' THEN '" + redactedValue + "' ELSE " + value + " END AS " +
+		parts[i] = metrics.MaskedSetting(value, qualified(datastoreTableAlias, c.RedactBy)) + " AS " +
 			metrics.QuoteIdentifier(c.Name)
 	}
 	return strings.Join(parts, ", ")

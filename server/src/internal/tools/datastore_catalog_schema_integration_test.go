@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	collectordb "github.com/pgedge/ai-workbench/collector/src/database"
+	"github.com/pgedge/ai-workbench/server/internal/metrics"
 )
 
 // These tests check the query_datastore catalog against the schema the
@@ -72,6 +73,8 @@ var catalogOmittedColumns = map[string][]string{
 	// Secrets; see TestConfigurationSourcesExposeNoSecrets.
 	"connections": {
 		"password_encrypted", "sslcert", "sslkey", "sslrootcert", "owner_token",
+		// The source's LiveColumn: every row it returns has it NULL.
+		"deleted_at",
 	},
 	// embedding_id refers to anomaly_embeddings, which query_datastore
 	// never exposes.
@@ -203,6 +206,16 @@ func TestConfigurationSourcesMatchCollectorSchema(t *testing.T) {
 			}
 		}
 
+		if src.LiveColumn != "" {
+			if dataType, ok := actual[src.LiveColumn]; !ok {
+				t.Errorf("source %q: LiveColumn %s.%s does not exist in the collector schema",
+					src.Name, src.Table, src.LiveColumn)
+			} else if dataType != typeTimestamptz {
+				t.Errorf("source %q: LiveColumn %s.%s is %q, want a timestamp",
+					src.Name, src.Table, src.LiveColumn, dataType)
+			}
+		}
+
 		omitted := catalogOmittedColumns[src.Table]
 		for _, name := range omitted {
 			if cataloged[name] {
@@ -270,7 +283,7 @@ func TestMetricSourcesResolveAgainstCollectorSchema(t *testing.T) {
 }
 
 // TestMetricRedactionsMatchCollectorSchema checks that every probe in
-// metricRedactions still has the setting-name column and every column
+// metrics.ProbeRedactions still has the setting-name column and every column
 // it masks, and that each is masked the way the rule says, so a
 // collector rename cannot leave a credential unmasked or quietly drop a
 // column.
@@ -278,7 +291,7 @@ func TestMetricRedactionsMatchCollectorSchema(t *testing.T) {
 	pool := newCollectorSchemaPool(t)
 	ctx := context.Background()
 
-	for name, rule := range metricRedactions {
+	for name, rule := range metrics.ProbeRedactions {
 		src, err := lookupDatastoreSource(ctx, pool, name)
 		if err != nil {
 			t.Errorf("redacted probe %q cannot be looked up: %v", name, err)

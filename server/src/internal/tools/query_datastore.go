@@ -172,7 +172,7 @@ func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visib
 				return explainDatastoreQuery(ctx, pool, src, sql, queryArgs)
 			}
 
-			qr, errResp := executeQueryWith(ctx, pool, sql, req.PageSize, false, true,
+			qr, errResp := executeQueryWith(ctx, pool, sql, req.PageSize,
 				datastoreQueryErrorFormatter(src.Name), queryArgs...)
 			if errResp != nil {
 				return *errResp, nil
@@ -233,12 +233,13 @@ func datastoreQueryErrorFormatter(source string) queryErrorFormatter {
 }
 
 // datastoreConnectionsExist reports whether every connection in ids
-// exists.
+// exists and is not marked deleted (issue #669).
 func datastoreConnectionsExist(ctx context.Context, pool *pgxpool.Pool, ids []int) (bool, error) {
 	var missing bool
 	err := pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM unnest($1::int[]) AS want(id)
-		                WHERE NOT EXISTS (SELECT 1 FROM public.connections c WHERE c.id = want.id))`,
+		                WHERE NOT EXISTS (SELECT 1 FROM public.connections c
+		                                  WHERE c.id = want.id AND c.deleted_at IS NULL))`,
 		ids).Scan(&missing)
 	if err != nil {
 		return false, err
@@ -267,7 +268,7 @@ func writeDatastorePage(sb *strings.Builder, qr *queryResult, req datastoreReque
 // planned but not executed) with the statement's own parameters and
 // returns the plan text.
 func explainDatastoreQuery(ctx context.Context, pool *pgxpool.Pool, src datastoreSource, sql string, queryArgs []any) (mcp.ToolResponse, error) {
-	qr, errResp := executeQueryWith(ctx, pool, "EXPLAIN "+sql, 0, true, true,
+	qr, errResp := executeQueryWith(ctx, pool, "EXPLAIN "+sql, 0,
 		datastoreQueryErrorFormatter(src.Name), queryArgs...)
 	if errResp != nil {
 		return *errResp, nil

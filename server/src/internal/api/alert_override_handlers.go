@@ -25,7 +25,8 @@ type AlertOverrideHandler struct {
 	authStore       *auth.AuthStore
 	rbacChecker     *auth.RBACChecker
 	checkPermission func(http.ResponseWriter, *http.Request) bool
-	// denialAuditor audits this handler's token-scope refusals.
+	// denialAuditor audits this handler's token-scope and
+	// permission refusals.
 	denialAuditor
 }
 
@@ -36,7 +37,7 @@ func NewAlertOverrideHandler(datastore *database.Datastore, authStore *auth.Auth
 		authStore:   authStore,
 		rbacChecker: rbacChecker,
 	}
-	h.checkPermission = RequireAdminPermission(rbacChecker, auth.PermManageAlertRules, "manage alert rules")
+	h.checkPermission = requireAdminPermission(rbacChecker, &h.denialAuditor, auth.PermManageAlertRules)
 	return h
 }
 
@@ -169,6 +170,12 @@ func (h *AlertOverrideHandler) upsertOverride(w http.ResponseWriter, r *http.Req
 	if !h.checkPermission(w, r) {
 		return
 	}
+	// A target the caller cannot see answers 404 exactly as a missing
+	// one, before the token scope or the body is checked, so neither a
+	// 403 nor a write confirms that it exists (issue #672).
+	if !scopeVisibleToCaller(r.Context(), w, h.rbacChecker, h.datastore, scope, scopeID, "Alert override scope not found") {
+		return
+	}
 	if !requireTargetInTokenScope(w, r, h.rbacChecker, h.denialRecorder, scope, &scopeID) {
 		return
 	}
@@ -191,6 +198,12 @@ func (h *AlertOverrideHandler) upsertOverride(w http.ResponseWriter, r *http.Req
 // deleteOverride handles DELETE /api/v1/alert-overrides/{scope}/{scopeId}/{ruleId}
 func (h *AlertOverrideHandler) deleteOverride(w http.ResponseWriter, r *http.Request, scope string, scopeID int, ruleID int64) {
 	if !h.checkPermission(w, r) {
+		return
+	}
+	// A target the caller cannot see answers 404 exactly as a missing
+	// one, before the token scope or the body is checked, so neither a
+	// 403 nor a write confirms that it exists (issue #672).
+	if !scopeVisibleToCaller(r.Context(), w, h.rbacChecker, h.datastore, scope, scopeID, "Alert override scope not found") {
 		return
 	}
 	if !requireTargetInTokenScope(w, r, h.rbacChecker, h.denialRecorder, scope, &scopeID) {

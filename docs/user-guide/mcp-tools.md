@@ -22,12 +22,25 @@ when these parameters are omitted.
 
 | Tool | Description |
 |------|-------------|
-| `query_database` | Executes SQL queries against a monitored database. |
+| `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
 | `get_schema_info` | Retrieves table and column information from a database. |
 | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | `similarity_search` | Performs vector similarity search using pgvector. |
 | `count_rows` | Counts rows in a specified table. |
 | `test_query` | Validates SQL query correctness without executing the query. |
+
+A `SELECT` that calls a function with side effects, such as
+`pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`,
+`set_config` or `nextval`, counts as a write; this includes a
+call written in field-selection notation, such as
+`(pid).pg_terminate_backend`. The
+`query_database` tool refuses such a query, as it refuses every
+write, whatever access the caller holds on the connection. The
+`execute_explain` tool refuses to run `EXPLAIN ANALYZE` on such
+a query, but returns the plan when `analyze` is false. The
+`test_query` tool refuses such a query when an `ANALYZE` or
+other `EXPLAIN` option precedes it, and the `count_rows` tool
+refuses such a call in its `where` clause in every case.
 
 ## Datastore Tools
 
@@ -144,8 +157,11 @@ cannot make masking slow; a longer value is returned cut short. The replicated
 row images in `spock_exception_log` are returned as text rather than JSON,
 because masking can leave them invalid as JSON.
 
-This masking applies to `query_datastore`; other tools and the web client may
-show the same text as it is stored.
+This masking applies to `query_datastore` and to the metrics routes of the
+REST API listed in the API reference; alert descriptions are masked in the same
+way by the alerts API and the timeline, and connection errors by the
+`list_connections` tool and the cluster topology. Other tools and the web
+client may show the same text as it is stored.
 
 !!! warning
 

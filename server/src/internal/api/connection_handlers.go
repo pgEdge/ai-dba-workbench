@@ -37,11 +37,16 @@ type ConnectionHandler struct {
 	visibilityListerFn func() auth.ConnectionVisibilityLister
 
 	// denialRecorder writes a refused request to the audit log through
-	// the RBAC handler's coalescing denial recorder, so a token-scope
-	// refusal here is audited the same way as one on an RBAC route.
+	// the RBAC handler's coalescing denial recorder, so a token-scope,
+	// ownership or permission refusal here is audited the same way as
+	// one on an RBAC route.
 	// When nil, refusals are not audited (for example, when the server
 	// runs without an auth store).
-	denialRecorder func(*http.Request, string)
+	denialRecorder denialRecorder
+
+	// purgeNudge starts the background purge of a deleted connection's
+	// metrics; see SetPurgeNudge. It may be nil.
+	purgeNudge func()
 }
 
 // SetDenialRecorder installs the function used to audit refused
@@ -53,10 +58,15 @@ func (h *ConnectionHandler) SetDenialRecorder(record func(*http.Request, string)
 // refuseOutOfTokenScope audits a connection token-scope refusal and
 // responds 403 with connectionOutOfTokenScope.
 func (h *ConnectionHandler) refuseOutOfTokenScope(w http.ResponseWriter, r *http.Request) {
+	h.refuse(w, r, connectionOutOfTokenScope)
+}
+
+// refuse audits a refused request and responds 403 with msg.
+func (h *ConnectionHandler) refuse(w http.ResponseWriter, r *http.Request, msg string) {
 	if h.denialRecorder != nil {
-		h.denialRecorder(r, connectionOutOfTokenScope)
+		h.denialRecorder(r, msg)
 	}
-	RespondError(w, http.StatusForbidden, connectionOutOfTokenScope)
+	RespondError(w, http.StatusForbidden, msg)
 }
 
 // NewConnectionHandlerWithSecurity creates a new connection handler with custom security settings
@@ -211,7 +221,7 @@ func (h *ConnectionHandler) listConnections(w http.ResponseWriter, r *http.Reque
 func (h *ConnectionHandler) createConnection(w http.ResponseWriter, r *http.Request) {
 	// Get current user info. The username is stamped onto the row as
 	// owner_username, so we authenticate before the permission gate.
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized, "Invalid or missing authentication token")
 		return
@@ -223,9 +233,20 @@ func (h *ConnectionHandler) createConnection(w http.ResponseWriter, r *http.Requ
 	// could create a non-shared server connection and silently expand
 	// their visible topology. Check before decoding the body so denied
 	// callers cannot probe payload shape via validation error messages.
+	// The refusal is audited (issue #648).
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
+		return
+	}
+
+	// A new connection, shared or not, changes the estate every caller
+	// sees, so, as for creating a cluster or a cluster group, an API
+	// token must cover every connection at read_write (issues #471 and
+	// #668). A token confined to some servers, or to read-only access,
+	// may not add one. The refusal is audited as connection.create.
+	if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker,
+		denialRecorder(h.denialRecorder)) {
 		return
 	}
 
@@ -419,7 +440,7 @@ func (h *ConnectionHandler) getConnection(w http.ResponseWriter, r *http.Request
 	// ownership, sharing, group grants, and token scope; it also covers
 	// the superuser bypass.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), id); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionRead, id, "Access denied")
 		return
 	}
 
@@ -443,7 +464,7 @@ const connectionOutOfTokenScope = "Permission denied: this token's scope does no
 // updateConnection handles PUT /api/v1/connections/{id}
 func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Request, id int) {
 	// Get current user info for permission check
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized, "Invalid or missing authentication token")
 		return
@@ -464,19 +485,15 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	// Get connection to check ownership
-	conn, err := h.datastore.GetConnection(ctx, id)
-	if err != nil {
-		log.Printf("[ERROR] Connection not found for update (id=%d): %v", id, err)
-		RespondError(w, http.StatusNotFound, "Connection not found")
+	conn, ok := h.loadConnectionForChange(ctx, w, r, id, "update")
+	if !ok {
 		return
 	}
 
 	// Permission check: must be owner or have manage_connections permission
 	isOwner := conn.OwnerUsername.Valid && conn.OwnerUsername.String == username
 	if !hasManageConns && !isOwner {
-		RespondError(w, http.StatusForbidden,
-			"Permission denied: you must be the owner or have the manage_connections permission to update this connection")
+		h.refuse(w, r, connectionUpdateDenied)
 		return
 	}
 
@@ -497,7 +514,7 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 
 	// Only users with manage_connections permission can make connections shared
 	if req.IsShared != nil && *req.IsShared && !hasManageConns {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: you do not have permission to make connections shared")
 		return
 	}
@@ -540,6 +557,11 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 
 	conn, err = h.datastore.UpdateConnectionFull(ctx, id, params)
 	if err != nil {
+		// The connection was deleted after the lookup above.
+		if errors.Is(err, database.ErrConnectionNotFound) {
+			RespondError(w, http.StatusNotFound, "Connection not found")
+			return
+		}
 		log.Printf("[ERROR] Failed to update connection (id=%d): %v", id, err)
 		RespondError(w, http.StatusInternalServerError,
 			"Failed to update connection")
@@ -552,7 +574,7 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 // deleteConnection handles DELETE /api/v1/connections/{id}
 func (h *ConnectionHandler) deleteConnection(w http.ResponseWriter, r *http.Request, id int) {
 	// Get current user info for permission check
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized, "Invalid or missing authentication token")
 		return
@@ -573,44 +595,95 @@ func (h *ConnectionHandler) deleteConnection(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	// Get connection to check ownership
-	conn, err := h.datastore.GetConnection(ctx, id)
-	if err != nil {
-		log.Printf("[ERROR] Connection not found for delete (id=%d): %v", id, err)
-		RespondError(w, http.StatusNotFound, "Connection not found")
+	conn, ok := h.loadConnectionForChange(ctx, w, r, id, "delete")
+	if !ok {
 		return
 	}
 
 	// Permission check: must be owner or have manage_connections permission
 	isOwner := conn.OwnerUsername.Valid && conn.OwnerUsername.String == username
 	if !hasManageConns && !isOwner {
-		RespondError(w, http.StatusForbidden,
-			"Permission denied: you must be the owner or have the manage_connections permission to delete this connection")
+		h.refuse(w, r, connectionDeleteDenied)
 		return
 	}
 
-	// Delete the connection under its own, much longer budget; see
-	// connectionDeleteContext.
+	// Mark the connection deleted under its own, longer budget; see
+	// connectionDeleteContext. The metrics go afterwards, in the
+	// background (issue #669).
 	deleteCtx, deleteCancel := connectionDeleteContext(r.Context())
 	defer deleteCancel()
 	if err := h.datastore.DeleteConnection(deleteCtx, id); err != nil {
+		// A concurrent delete of the same connection can win the race
+		// after the lookup above; that caller's request succeeded, so
+		// this one answers as for any other missing connection.
+		if errors.Is(err, database.ErrConnectionNotFound) {
+			RespondError(w, http.StatusNotFound, "Connection not found")
+			return
+		}
 		log.Printf("[ERROR] Failed to delete connection (id=%d): %v", id, err)
 		RespondError(w, http.StatusInternalServerError,
 			"Failed to delete connection")
 		return
 	}
 
+	if h.purgeNudge != nil {
+		h.purgeNudge()
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// connectionDeleteContext returns the context for the DELETE itself. It
-// carries database.ConnectionDeleteTimeout rather than the ten seconds
-// the ownership lookup gets, because the delete cascades through the
-// connection's whole metrics history (issue #480). It is also detached
-// from the request's cancellation: a browser or reverse proxy that gives
-// up waiting would otherwise roll the delete back, and every retry would
-// fail the same way at whatever size the history had reached. The
-// deadline still bounds the work.
+// Refusal messages for a caller who can see a connection but may not
+// change it.
+const (
+	connectionUpdateDenied = "Permission denied: you must be the owner or have the manage_connections permission to update this connection"
+	connectionDeleteDenied = "Permission denied: you must be the owner or have the manage_connections permission to delete this connection"
+)
+
+// loadConnectionForChange loads connection id for an update or a
+// delete, answering 404 when the caller cannot see it, exactly as when
+// it does not exist (issue #677). The visibility check runs whether or
+// not the connection exists, and both refusals are the same response,
+// so neither the body nor the work done tells a caller which it was;
+// an unseen connection is not audited, as there is nothing the caller
+// was refused that it could know of. manage_connections lets a caller
+// change a connection it can see without owning it, but not reach one
+// it cannot see: such a connection is missing to a manager as to
+// anyone else, as invisible cluster groups are (issues #649 and #710).
+// A superuser sees every live connection, so is unaffected. The bool
+// is false when the response has been written.
+func (h *ConnectionHandler) loadConnectionForChange(ctx context.Context, w http.ResponseWriter,
+	r *http.Request, id int, action string) (*database.MonitoredConnection, bool) {
+	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), id); !canAccess {
+		RespondError(w, http.StatusNotFound, "Connection not found")
+		return nil, false
+	}
+
+	conn, err := h.datastore.GetConnection(ctx, id)
+	if err != nil {
+		log.Printf("[ERROR] Connection not found for %s (id=%d): %v", action, id, err)
+		RespondError(w, http.StatusNotFound, "Connection not found")
+		return nil, false
+	}
+	return conn, true
+}
+
+// SetPurgeNudge installs the function deleteConnection calls once a
+// connection is marked deleted, to start the background purge of its
+// metrics straight away. A nil function leaves the purge to its own
+// interval.
+func (h *ConnectionHandler) SetPurgeNudge(nudge func()) {
+	h.purgeNudge = nudge
+}
+
+// connectionDeleteContext returns the context for marking a connection
+// deleted. It carries database.ConnectionDeleteTimeout rather than the
+// ten seconds the ownership lookup gets, because the mark step also
+// deletes the connection's alerts and other dependent rows, which can
+// be many for a connection monitored for a long time (issues #480 and
+// #669). It is also detached from the request's cancellation, so a
+// browser or reverse proxy that gives up waiting does not roll the
+// delete back. The deadline still bounds the work.
 func connectionDeleteContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(parent), database.ConnectionDeleteTimeout)
 }
@@ -619,7 +692,8 @@ func connectionDeleteContext(parent context.Context) (context.Context, context.C
 func (h *ConnectionHandler) listDatabases(w http.ResponseWriter, r *http.Request, connectionID int) {
 	// Check RBAC access to this connection.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), connectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionRead,
+			connectionID, "Access denied")
 		return
 	}
 
@@ -676,9 +750,13 @@ func (h *ConnectionHandler) getCurrentConnection(w http.ResponseWriter, r *http.
 
 	// Verify the caller may access the session's connection. A session
 	// may outlive a revoked grant or ownership change, so re-check on
-	// every read rather than trusting the stored selection.
+	// every read rather than trusting the stored selection. The client
+	// reads this route whenever it loads, so a revoked grant is refused
+	// on each visit; the coalescer folds those into one row a minute
+	// (issue #675).
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), session.ConnectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionRead,
+			session.ConnectionID, "Access denied")
 		return
 	}
 
@@ -730,7 +808,8 @@ func (h *ConnectionHandler) setCurrentConnection(w http.ResponseWriter, r *http.
 	// Check RBAC access before persisting the session; otherwise a
 	// caller could pin their session to a connection they cannot use.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), req.ConnectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionCurrentUpdate,
+			req.ConnectionID, "Access denied")
 		return
 	}
 
@@ -775,7 +854,8 @@ func (h *ConnectionHandler) clearCurrentConnection(w http.ResponseWriter, r *htt
 func (h *ConnectionHandler) getConnectionContext(w http.ResponseWriter, r *http.Request, connectionID int) {
 	// Check RBAC access to this connection.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), connectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionRead,
+			connectionID, "Access denied")
 		return
 	}
 
@@ -834,7 +914,8 @@ type connectionClusterResponse struct {
 func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r *http.Request, connectionID int) {
 	// Check RBAC access to this connection.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), connectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionRead,
+			connectionID, "Access denied")
 		return
 	}
 
@@ -848,7 +929,19 @@ func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r 
 		return
 	}
 
+	// Issue #678: a restricted caller sees only the clusters, and the
+	// relationships, whose connections they can see.
+	visible, allConnections, err := resolveVisibleConnectionSet(ctx, h.rbacChecker, h.datastore)
+	if err != nil {
+		log.Printf("[ERROR] Failed to resolve visible connections for connection %d: %v", connectionID, err)
+		RespondError(w, http.StatusInternalServerError, "Failed to list clusters")
+		return
+	}
+
 	clusters, err := h.datastore.ListClustersForAutocomplete(ctx)
+	if err == nil && !allConnections {
+		clusters, err = filterClustersByVisibility(ctx, h.datastore, clusters, visible)
+	}
 	if err != nil {
 		log.Printf("[ERROR] Failed to list clusters for autocomplete: %v", err)
 		RespondError(w, http.StatusInternalServerError, "Failed to list clusters")
@@ -856,7 +949,7 @@ func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r 
 	}
 
 	// Fetch relationships for this connection's cluster if assigned
-	var connRelationships []database.NodeRelationship
+	connRelationships := []database.NodeRelationship{}
 	if info.ClusterID != nil {
 		allRels, err := h.datastore.GetClusterRelationships(ctx, *info.ClusterID)
 		if err != nil {
@@ -869,9 +962,8 @@ func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r 
 			}
 		}
 	}
-
-	if connRelationships == nil {
-		connRelationships = []database.NodeRelationship{}
+	if !allConnections {
+		connRelationships = filterRelationshipsByVisibility(connRelationships, visible)
 	}
 
 	RespondJSON(w, http.StatusOK, connectionClusterResponse{
@@ -885,7 +977,8 @@ func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r 
 func (h *ConnectionHandler) handleUpdateConnectionCluster(w http.ResponseWriter, r *http.Request, connectionID int) {
 	// Check RBAC access to this connection.
 	if canAccess, _ := h.rbacChecker.CanAccessConnection(r.Context(), connectionID); !canAccess {
-		RespondError(w, http.StatusForbidden, "Access denied")
+		h.denialRecorder.refuseConnection(w, r, deniedActionConnectionClusterUpdate,
+			connectionID, "Access denied")
 		return
 	}
 
@@ -901,10 +994,8 @@ func (h *ConnectionHandler) handleUpdateConnectionCluster(w http.ResponseWriter,
 	// probe payload shape via validation error messages.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
 		const reason = "Permission denied: requires manage_connections permission"
-		if h.denialRecorder != nil {
-			h.denialRecorder(r, reason)
-		}
-		RespondError(w, http.StatusForbidden, reason)
+		h.denialRecorder.refuseTarget(w, r, deniedActionConnectionClusterUpdate,
+			connectionDenialTarget(connectionID), reason, reason)
 		return
 	}
 	// Re-homing a connection changes it, so a read-only entry in the

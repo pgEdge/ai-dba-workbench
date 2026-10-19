@@ -53,6 +53,19 @@ project adheres to
   anyone holding `query_datastore` also has, and Ellie can call the
   tool.
 
+- Add a Run button to SQL code blocks in Ellie's chat
+  replies (#623). The query runs on the connection named by
+  a leading `-- connection_id: N` comment when the reply's
+  tool calls used that server, or on the single server and
+  database that the reply's tool calls used; when the
+  target is unclear the block shows a server selector
+  instead. Results appear inline and are not sent back to
+  Ellie. SQL with placeholders is labelled a template with
+  no Run button; besides `$1`, this now covers `<name>`,
+  `{{name}}`, `${name}` and `:name` placeholders in every
+  view. The write confirmation prompt now names the server
+  and database the statements will run on.
+
 - Raise a system alert when anomaly detection is degraded by
   a failing embedding or reasoning provider (#582). The
   alerter counts consecutive failures for each tier (tier 2
@@ -1175,11 +1188,98 @@ project adheres to
 
 ### Fixed
 
+- Accept API tokens when creating, updating or deleting a
+  connection or a cluster group (#668). These endpoints looked
+  the caller up as a browser session, so a token the server had
+  already authenticated was answered with `401 Unauthorized`; a
+  token now acts as its owner, so a connection or cluster group
+  it creates is owned by the token's owner. The token's
+  administrative and connection scopes still apply, and creating
+  a connection, like any cluster group write, needs a connection
+  scope covering every connection at `read_write`.
+
+- Delete a connection with a long metrics history without timing
+  out (#669). The delete removed the connection's metrics in the
+  request through `ON DELETE CASCADE`, which could take longer
+  than the request deadline, so the server answered `500` and
+  the connection stayed in place and monitored. The server now
+  marks the connection deleted and answers `204` straight away;
+  from then on the connection is hidden from every listing, the
+  API and the MCP tools, even for a superuser, and the collector
+  and alerter stop monitoring and alerting on it. The server then
+  removes its metrics in the background, in bounded batches, and
+  finally the connection row, retrying a failed batch after 15
+  seconds (backing off to five minutes if it keeps failing) and
+  resuming after a restart. Collector schema migration 29 adds
+  the `deleted_at` column the mark uses.
+
+- Answer `404 Not Found` when updating or deleting a connection
+  the caller cannot see, exactly as for a missing one and after
+  the same database queries, so neither the answer nor its
+  timing reveals whether the connection exists; a
+  caller who can see the connection but may not change it still
+  gets the audited `403 Forbidden` (part of #677). An update
+  whose connection is deleted whilst the request is in flight
+  also answers `404` rather than `500`.
+
+- Stop a holder of the `manage_connections` permission from
+  updating or deleting a connection they cannot see (#710).
+  `PUT /api/v1/connections/{id}` let such a caller change a
+  private connection belonging to someone else and read the
+  whole record back in the response, although `GET` refused
+  them. Both requests now answer `404 Not Found` for a
+  connection the caller cannot see, exactly as for a missing
+  one, as the cluster group endpoints already do (#649); a
+  superuser is unaffected.
+
+- Fix Ask Ellie tool calls failing with the OpenAI provider
+  (#686). The web client returns tool results in a user
+  message, which the OpenAI provider dropped, so OpenAI
+  rejected the next request with a 400 error saying the tool
+  calls had no responses. The server now sends tool results to
+  every provider as tool messages.
+
+- Store `pg_hba_file_rules` snapshots on PostgreSQL 16 and later
+  when `pg_hba.conf` contains a line PostgreSQL cannot parse
+  (#680). PostgreSQL reports no rule number for such a line, so
+  the insert of the whole snapshot failed and the last good
+  snapshot stayed as the latest, with no alert raised. The
+  collector now stores the line with a negative `rule_number`
+  (-1, -2 and so on, ordered by file name and then line number),
+  alongside the valid rules, which keep their own numbers.
+
 - Load every configured alerter API key file when one of them
   cannot be read (#626). The alerter previously stopped at the
   first unreadable file, so a bad OpenAI key file also left the
   Anthropic, Voyage, Gemini and TypeSafe keys unloaded; it now
   loads the rest and logs one warning per file that failed.
+
+- Cap the client address in the key the server uses to coalesce
+  repeated failed changes by authenticated users and API tokens in
+  the audit log at 64 bytes, as the key for repeated denials already
+  is, so that an unusually long address can no longer inflate the
+  coalescer's memory or the `actor_ip` of the rows it writes; both
+  keys now cut the address without splitting a multi-byte
+  character. Dropping old entries from the failure coalescer now
+  takes time in proportion to the entries dropped rather than to
+  the number it holds, as the denial coalescer already did. (#651)
+
+- Fix requests refused for a missing admin permission leaving
+  no audit event (#648). A caller without `manage_blackouts`,
+  `manage_alert_rules`, `manage_probes`,
+  `manage_notification_channels` or `manage_connections` who
+  tried to create, change, delete or read a blackout, schedule,
+  alert rule, override, probe configuration, notification
+  channel, cluster or connection, or a caller without
+  `store_system_memory` who tried to delete a system-scoped
+  memory, was refused with a 403 but nothing was written to
+  the audit log. Each such refusal is
+  now recorded as a denied event under the action the request
+  would have used, such as `blackout.create` or
+  `notification_channel.read`, and coalesced with repeated
+  denials in the usual way. The refusal message now names the
+  missing permission, for example
+  `Permission denied: requires manage_blackouts permission`.
 
 - Fix the anomaly detection baselines for
   `pg_stat_database.deadlocks_delta` and
@@ -1280,6 +1380,27 @@ project adheres to
   repeated denials. A forwarded address that carries a port, as
   some proxies send it, is now read without the port rather than
   skipped. (#589)
+
+- Wait for in-flight HTTP requests to finish, for up to the five-second
+  shutdown grace period, before the server writes the coalesced audit
+  counts and exits on `SIGTERM` or `SIGINT` (#650). The server returned
+  as soon as the drain began, so a denial or failed login recorded by a
+  request still in progress could miss the final summary and go
+  uncounted. Open AI Overview streams are closed as soon as the drain
+  starts, so a connected browser does not hold the shutdown for the
+  full grace period. A second signal cuts the wait short, and the
+  server now also stops cleanly if the signal arrives before it has
+  started listening.
+
+- Record the `store_memory` MCP tool's refusal of a system-scoped
+  memory, for a caller without the `store_system_memory`
+  permission, in the audit log as a denied `memory.create` on
+  `memories`, coalesced with repeated denials in the same way as
+  the REST refusals. The refusal text the tool returns changes
+  from `Permission denied: you do not have permission to store
+  system-scoped memories` to `Permission denied: requires
+  store_system_memory permission`, matching the REST permission
+  refusals. (#674)
 
 - Fix the `probe_unavailable` alert firing on healthy Spock clusters
   with no recent apply exceptions or conflict resolutions. The
@@ -2453,6 +2574,31 @@ project adheres to
   call sites all go together. `EnableAnalytics` defaulted to false, so
   no deployment was collecting these figures in any case.
 
+- Remove the write path from the `query_database` MCP tool, which is
+  now read-only for every caller (#663). `INSERT`, `UPDATE`,
+  `DELETE`, DDL and a `SELECT` that calls a side-effecting function
+  are refused even for a superuser or a caller with read/write access
+  to the connection, and a query holding more than one statement is
+  refused rather than run, so neither Ellie nor any other MCP client
+  can change a monitored database through the tool.
+
+- Remove the connection-string commands from the `query_database`
+  MCP tool (#662). A query ending `at postgres://...`, or one such as
+  `set default database to postgres://...`, made the server connect to
+  any host it could reach, bypassing the stored connections and their
+  access checks. The tool now runs only on the given `connection_id`,
+  after the usual access check, or on the caller's selected
+  connection, and any connection string in the query text reaches
+  PostgreSQL as part of the SQL. To query another database on a
+  stored connection, pass `connection_id` with `database_name`. The
+  tool also stops a statement once it has read `limit` rows rather
+  than reading the rest of its result, and starts the `LIMIT` and
+  `OFFSET` it adds on a new line, so a trailing `--` comment no
+  longer hides them and asking for the next page now advances. A
+  query ending in a semicolon, such as `SELECT 1;`, no longer fails
+  with a syntax error, because the tool drops the trailing semicolon
+  before adding its `LIMIT`.
+
 ### Removed
 
 - Remove the superseded `NewConnectionHandler` and
@@ -2476,6 +2622,105 @@ project adheres to
   remains available to API consumers. (#387)
 
 ### Security
+
+- Reset the session on each pooled connection to a monitored
+  database when a tool call releases it (#709). A tool call could
+  previously leave settings such as `search_path`, temporary
+  tables, prepared statements or advisory locks on a shared
+  connection, where the next caller to borrow it would see them.
+  The server now runs `DISCARD ALL` as each connection returns to
+  the pool, and closes the connection instead if the reset fails.
+
+- Mask HBA secrets in the collector datastore (#680). The
+  `pg_hba_file_rules` probe now stores the `ldapbindpasswd` and
+  `radiussecrets` options as `name=********`, and cuts the
+  `error` text of an unparsable line at its first double quote
+  or colon, since PostgreSQL can quote a password there.
+  Collector schema migration 24 applies the same masking to the
+  rules already stored. The old values can survive in dead
+  tuples until the table is vacuumed, in the WAL and in earlier
+  backups of the datastore, so rotate any LDAP bind password or
+  RADIUS secret that appeared in a monitored server's
+  `pg_hba.conf`.
+
+- Record a `denied` audit event when a request is refused because the
+  caller has no access to the connection it names (#675). Refused
+  reads of a connection's details, metrics, performance summaries and
+  server information, refused queries, and refused alert
+  acknowledgements and analysis updates previously answered 403
+  without leaving any trace in the audit log, so a caller probing for
+  connections it could not see went unnoticed. The events are
+  coalesced like other denials, so probing many connections in a loop
+  writes one event per minute rather than one per request.
+
+- Answer a write to a hidden override scope or alert exactly as a
+  write to a missing one (#672). The probe, alert and channel
+  override `PUT` and `DELETE` routes checked the admin permission,
+  the token scope and the request body before checking that the
+  caller could see the server, cluster or group named, so a hidden
+  target answered 403 or 400, or was changed, where a missing one
+  answered 404. They now answer 404 for any target the caller cannot
+  see, and an API token writing to a server outside its connection
+  scope gets 404 rather than 403. Acknowledging, clearing the
+  acknowledgement of, or saving the analysis of an alert on a
+  connection the caller cannot see, or a system alert they may not
+  see, likewise answers 404 rather than 403. These refusals are no
+  longer recorded in the audit log, since the record would itself
+  confirm the target exists; a refused change to a visible target
+  is still recorded.
+
+- Check connection visibility on the cluster relationship routes
+  (#678). `GET /api/v1/clusters/{id}/relationships` now returns 404
+  for a cluster with no member the caller can see, and lists only the
+  relationships whose source and target connections are both visible;
+  previously it returned every relationship in the cluster to any
+  authenticated caller. The relationship writes still require the
+  `manage_connections` permission, and a caller without unrestricted
+  visibility must now also see the source connection, every requested
+  target, and the target of any manual relationship that a rewrite or
+  clear would delete. That last check is made by the delete itself, so
+  a relationship to a hidden connection written whilst the request is
+  in flight is not lost, and its refusal is recorded in the audit log
+  as a `cluster.update` denial. Deleting a relationship by id needs
+  both of its connections to be visible and the relationship to belong
+  to the addressed cluster. Saving a `replicates_with` relationship no longer
+  discards the target connection's other manual relationships when it
+  adds the reverse row. `GET /api/v1/connections/{id}/cluster` likewise
+  now omits relationships to connections the caller cannot see, and
+  lists only the clusters with a visible member, as
+  `GET /api/v1/clusters/list` already did.
+
+- Check what a cluster write points at (#673, #708). A caller
+  holding `manage_connections` could create a cluster in, or move
+  one into, a cluster group they cannot see, and could rename, move
+  or dismiss an auto-detected cluster they cannot see by its
+  `server-{id}` or `cluster-spock-{prefix}` ID.
+  `POST /api/v1/clusters`, `POST /api/v1/cluster-groups/{id}/clusters`
+  and `PUT /api/v1/clusters/{id}` now answer a hidden group with the
+  same 404 as a missing one, where a missing group previously gave
+  a 500; a group with no member connections stays writable by its
+  owner, and the default group stays writable to every caller
+  holding `manage_connections`, since a cluster created without a
+  group lands there. `PUT` and `DELETE` on an auto-detected cluster
+  ID answer 404 unless the caller can see the cluster, and a
+  supplied `auto_cluster_key` must name the same cluster.
+  Superusers, and callers who can see every connection, are
+  unaffected.
+
+- Apply one visibility rule to cluster groups with no member
+  connections (#705). Such a group is now visible to its owner and
+  to callers who can see every connection, and answered with the
+  same 404 as a missing group for everyone else, on
+  `GET /api/v1/cluster-groups`, `GET /api/v1/cluster-groups/{id}`,
+  `GET /api/v1/cluster-groups/{id}/clusters`, and `PUT` and
+  `DELETE` on `/api/v1/cluster-groups/{id}`. Previously any caller
+  holding `manage_connections` could rename another user's empty
+  group that the `GET` hid from them, whilst the group's own owner
+  could neither see nor delete it. An API token whose connection
+  scope does not cover every connection is not treated as its
+  owner's. `GET /api/v1/cluster-groups/{id}/clusters` now also
+  answers 404 for a group that does not exist, where callers who
+  can see every connection previously got an empty list.
 
 - Breaking: make the `query_datastore` MCP tool structured and limit
   the tool to the connections the caller can read (#566). The tool no
@@ -2518,6 +2763,226 @@ project adheres to
   without executing the query; it is available only to callers who
   can access every connection, because plan row estimates cover the
   whole table.
+
+- Quote untrusted text in the alerter's tier 3 classification and
+  re-evaluation prompts. Database, metric and connection names,
+  alert titles, node roles, acknowledgement notes and user names,
+  and the stored tier 3 result were written into the prompts
+  verbatim, so anyone able to create a database or acknowledge an
+  alert could add a line such as `## Instructions` and steer
+  whether an anomaly is suppressed or an acknowledged alert is
+  cleared. Each such value is now written as a double-quoted
+  string with line breaks and other non-printable characters
+  escaped, both prompts tell the model that quoted values are data
+  rather than instructions, and the tier 3 prompt lists each past
+  acknowledgement as named fields, as re-evaluation already did.
+  The re-evaluation fingerprint covers the prompt text, so after
+  upgrading, every acknowledged alert with a stored "keep" verdict
+  is sent back to the reasoning model once, the next time it falls
+  due. (#682)
+- Stop `manage_token_scopes` working as a route to superuser. A holder
+  could previously create a token for any user and widen or clear the
+  scope of any token that a superuser did not own, and so act with
+  another user's whole access. A caller who is not a superuser, whether
+  a browser session or a token, can now create a token only for
+  themselves, and can widen or clear the scope only of their own tokens;
+  any holder can still narrow or delete any token, but a scope change to
+  someone else's token must narrow it in every scope type. The refusal
+  is `403 Forbidden` and is recorded in the RBAC audit log. A token
+  caller remains bound by its own access when changing a sibling token
+  with the same owner. A scope change naming an unknown MCP privilege
+  is now refused with `400 Bad Request` whoever the caller, rather than
+  sometimes with `403 Forbidden`. A token caller's scope change is
+  refused with `409 Conflict` if the target token's scope changes
+  between the server checking the change and writing it, and the owner
+  of a new token is checked again as the token is written. In the web
+  client, a user who is not a superuser now sees the token owner fixed
+  to themselves, is offered only narrowing choices when editing
+  someone else's token, and no longer sees edit or delete actions on a
+  superuser's token. (#522)
+
+- Check connection visibility on the probe configuration read
+  endpoints. `GET /api/v1/probe-configs?connection_id=N` and
+  `GET /api/v1/probe-configs/{id}` returned a connection's probe
+  settings to any signed-in user, including one with no grants. The
+  list now answers 404 for a connection the caller cannot see, and
+  the single-item endpoint answers 404 for a configuration whose
+  server, cluster or group the caller cannot see, in both cases
+  exactly as for one that does not exist; an API token sees only the
+  connections in its scope. Global defaults stay visible to every
+  caller. `PUT /api/v1/probe-configs/{id}` applies the same check
+  before reading the request body, so a user with `manage_probes`
+  can no longer read or confirm a configuration they cannot see. The
+  unfiltered list now returns only the global defaults, as
+  documented; it previously also returned the cluster and group
+  overrides, whatever cluster or group they belonged to. The alerter
+  made the same mistake when computing probe staleness: a cluster or
+  group override duplicated each staleness row, and could supply the
+  interval for a stalled probe's alert in place of the global
+  default. The SQL examples in the probe and collector documentation
+  that change global defaults also matched cluster and group
+  overrides, and now select only the global row. (#647)
+
+- Treat a `SELECT` that calls a function with side effects as a
+  write statement when running SQL from an AI report, so it needs
+  write access and the confirmation prompt. Statements such as
+  `SELECT pg_terminate_backend(...)`, `SELECT set_config(...)` or
+  `SELECT nextval(...)` were classified as reads from their leading
+  keyword alone, so they ran without confirmation and were open to
+  users with read-only access to the connection. The check recognises
+  the documented PostgreSQL functions that signal or change server
+  state, together with the management functions of `pg_stat_statements`,
+  `pg_buffercache`, `pg_prewarm`, `pg_surgery`, `pg_visibility`,
+  `postgres_fdw`, `adminpack`, `dblink`, `pg_background`, Spock,
+  pglogical and `pg_cron`, however the name is spelt, quoted or
+  schema-qualified, and whether it is called with parentheses or
+  through field selection, as in `(pid).pg_terminate_backend`.
+  Functions called through a user-defined wrapper or view are not
+  detected. The MCP tools that Ellie and other MCP clients use now
+  apply the same check: `query_database` refuses such a `SELECT`, as
+  it now refuses every write; `execute_explain` refuses to
+  `EXPLAIN ANALYZE` it, although the plan is still available with
+  `analyze` set to false; `test_query` refuses one prefixed with
+  `ANALYZE` or other `EXPLAIN` options, which previously ran it; and
+  `count_rows` refuses it outright in its `WHERE` clause. `test_query`
+  and the query validation endpoint now plan with a fixed `EXPLAIN` option
+  list, so a statement starting with `ANALYZE` or `VERBOSE` is a
+  syntax error rather than being run, and a `--` comment ending in a
+  carriage return no longer hides one. `execute_explain` with
+  `analyze` and `buffers` both false and text output no longer fails
+  with a syntax error. (#646)
+
+- Stop the cluster-group update and delete endpoints confirming that a
+  group the caller cannot see exists. `PUT` and `DELETE` on
+  `/api/v1/cluster-groups/{id}` checked ownership before visibility, so
+  a caller who neither owned nor could see a group got 403 where a
+  missing id got 404. Both now check visibility first and answer an
+  unseen group with the same 404 as a missing one, recording no
+  refusal for it; a visible group the caller does not own still draws
+  the audited 403, and the owner of a group with no member connections
+  can still rename it. An API token whose connection scope does not
+  cover every connection is now refused before the lookup, so its 403
+  is the same whether or not the group exists. The get, update and
+  delete endpoints for `/api/v1/cluster-groups/{id}`, and `GET
+  /api/v1/cluster-groups/{id}/clusters`, now also run the same
+  database queries for a missing group as for one the caller cannot
+  see. `PUT /api/v1/conversations/{id}` likewise answered another
+  user's conversation with 403, and now answers 404 as the get, rename
+  and delete endpoints already did. (#649)
+
+- Redact passwords in collected `primary_conninfo` settings. The
+  `pg_settings` probe stored every setting as PostgreSQL showed it,
+  and PostgreSQL shows `primary_conninfo`, replication password
+  included, to `pg_monitor`, so a standby's password reached the
+  datastore and came back to anyone who could see the connection, in
+  timeline configuration change events, the latest-row mode of
+  `GET /api/v1/metrics/query` and raw `query_datastore` SQL. The
+  probe now replaces each `password` and `sslpassword` value in
+  `primary_conninfo` with `********` in the `setting`, `reset_val`
+  and `boot_val` columns, parsing both the keyword/value and URI
+  forms and keeping the rest of the string. It replaces in full
+  `ssl_passphrase_command` and any extension setting named like a
+  secret, and redacts the archive and recovery commands as described
+  for #676 below. Collector schema migration 25 redacts the rows
+  already stored, and the server redacts the timeline and latest-row
+  values again for a datastore the collector has not yet migrated;
+  the structured `query_datastore` tool masks the same settings,
+  using the same list. A change to the password alone is no longer
+  recorded as a configuration change. Redaction cannot recall a
+  password that has already been read from the datastore, so rotate
+  any password that these settings or the statement text below held
+  whilst an earlier version was collecting. (#643)
+
+- Redact passwords in collected statement text. PostgreSQL keeps the
+  text of statements such as `ALTER ROLE ... PASSWORD`, `CREATE USER
+  MAPPING ... OPTIONS (password ...)` and `CREATE SUBSCRIPTION ...
+  CONNECTION` as written, so the `pg_stat_activity` and
+  `pg_stat_statements` probes stored the password in the `query`
+  column, and the `spock_exception_log` probe could store one in
+  `ddl_statement` or `error_message`. The probes now split the text
+  into SQL tokens and replace string constants that hold a password,
+  or the password inside a connection string, with `********`,
+  leaving `pg_stat_statements` placeholders such as `$1` alone. This
+  includes the value given to `set_config` or `SET` for a setting
+  named like a secret, quoted or not, and a connection URI that
+  PostgreSQL's truncation of long statement text cut off before its
+  host.
+  Collector schema migration 26 redacts the text already stored; it
+  rewrites only rows that mention a password or similar secret, but
+  still reads the whole of each table, so it can take a while on a
+  large datastore. The server redacts the text again when it returns
+  it from `GET /api/v1/metrics/latest`, the latest-row mode of
+  `GET /api/v1/metrics/query` and `GET /api/v1/metrics/top-queries`,
+  and `GET /api/v1/metrics/latest` now redacts `pg_settings` rows in
+  the same way. (#643)
+
+- Mask credentials in `GET /api/v1/metrics/latest` and in the
+  latest-rows mode of `GET /api/v1/metrics/query` in the same way as
+  `query_datastore` (#670). Both routes returned credential settings
+  such as `primary_conninfo`, secret `pg_hba_file_rules` options,
+  passwords quoted in query text and Spock row images, and columns
+  named as secrets without masking. The statement text from
+  `GET /api/v1/metrics/top-queries` and the old and new values of
+  configuration change events from `GET /api/v1/timeline/events` are
+  masked in the same way, except that these routes return a
+  connection string setting such as `primary_conninfo` as the
+  collector stores it, with its passwords already masked, and mask
+  the whole value if it still holds a password. The latest routes
+  refuse an `order_by` on the `setting`, `reset_val` and `boot_val`
+  columns of `pg_settings`. As in `query_datastore`, free text is cut to
+  its first 65,536 characters and masked on a best-effort basis, so a
+  password in a form the masking does not recognise is still returned.
+
+- Mask passwords in the descriptions of connection error alerts
+  (#679). The alerter copied the collector's connection error into the
+  alert description as it was, so a libpq error quoting a connection
+  string or URI with its password carried the password into the
+  alert, its notifications and any AI analysis of it. The alerter now
+  masks the error with the patterns the server uses for
+  `query_datastore`, and on each evaluation rewrites any active or
+  acknowledged connection alert that still holds the unmasked text,
+  including one on a connection in a blackout. Collector migration 27
+  masks the stored descriptions of existing connection alerts, cleared
+  ones included; both replace a stored description longer than 1 MiB
+  with `********` rather than mask it. The server masks alert
+  descriptions and AI
+  analyses in `GET /api/v1/alerts`, and descriptions in the timeline's
+  alert events, on a best-effort basis. Notifications already sent are
+  not changed, and stored AI analyses and chat history are not
+  rewritten.
+
+- Mask passwords in the connection error that the `list_connections`
+  MCP tool and the cluster topology from `GET /api/v1/clusters`
+  return (#683). Both returned the collector's last connection error
+  for each server as it was stored, so a libpq error quoting a
+  connection string or URI with its password reached the web client
+  and, through `list_connections`, the chat model. The error is now cut
+  and masked in the same way as in `query_datastore`, on a best-effort
+  basis.
+
+- Redact the arguments of collected shell-command settings. The
+  `pg_settings` probe stored `archive_command`,
+  `archive_cleanup_command`, `restore_command` and
+  `recovery_end_command` as PostgreSQL showed them, although they
+  commonly embed a credential such as a `PGPASSWORD=...` prefix, a
+  storage key or a password argument to a backup tool. The probe now
+  keeps each command's program name and replaces its arguments with
+  `********`, along with the value of any environment variable
+  assigned before the program, so
+  `PGPASSWORD=s3cret pgbackrest archive-push %p` is stored as
+  `PGPASSWORD=******** pgbackrest ********`. A command that does not
+  start with a plain program name, that uses `$` expansion or an
+  empty assignment before it, or that holds a backslash line
+  continuation is replaced in full. Collector schema migration 25
+  redacts the rows already stored in the same way when it runs in
+  this release; a datastore already past migration 25 keeps these
+  values as `********`, so the first collection after the upgrade
+  records one configuration change for each server that sets one of
+  these commands. The server's REST routes, timeline events and
+  `query_datastore` still return these settings as `********` in
+  full, as does the redaction of collected statement text. A change
+  to a command's arguments alone is not recorded as a configuration
+  change. (#676)
 
 - Delete a user with `ai-dba-server -delete-user` only when the
   confirmation is an explicit `y` or `yes`. The answer was checked

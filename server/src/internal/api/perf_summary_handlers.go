@@ -84,6 +84,21 @@ const excludeWorkbenchQueriesClause = "AND (pss.query IS NULL OR (" +
 type PerfSummaryHandler struct {
 	datastore *database.Datastore
 	authStore *auth.AuthStore
+
+	// sharingLookupFn reports whether a connection is live, shared and
+	// owned by whom. When nil the handler asks the datastore, as in
+	// production; tests whose fixtures hold no connections substitute one.
+	sharingLookupFn auth.ConnectionSharingLookupFunc
+
+	// denialAuditor audits this handler's connection-access refusals.
+	denialAuditor
+}
+
+// accessChecker returns the RBAC checker for one request. Its sharing
+// lookup is what refuses a connection marked for deletion, even to a
+// superuser (issue #669).
+func (h *PerfSummaryHandler) accessChecker() *auth.RBACChecker {
+	return metricAccessChecker(h.authStore, h.datastore, h.sharingLookupFn)
 }
 
 // PerfSummaryResponse is the top-level JSON response.
@@ -341,11 +356,11 @@ func (h *PerfSummaryHandler) handlePerfSummary(
 	}
 
 	// Check RBAC access for each connection
-	rbacChecker := auth.NewRBACCheckerWithSharing(h.authStore, h.datastore.GetConnectionSharingInfo)
+	rbacChecker := h.accessChecker()
 	for _, connID := range connectionIDs {
 		canAccess, _ := rbacChecker.CanAccessConnection(r.Context(), connID)
 		if !canAccess {
-			RespondError(w, http.StatusForbidden,
+			h.denialRecorder.refuseConnection(w, r, deniedActionMetricsRead, connID,
 				fmt.Sprintf("Permission denied: you do not have access to connection %d", connID))
 			return
 		}
@@ -983,10 +998,10 @@ func (h *PerfSummaryHandler) handleDatabaseSummaries(
 	}
 	connID := connectionIDs[0]
 
-	rbacChecker := auth.NewRBACCheckerWithSharing(h.authStore, h.datastore.GetConnectionSharingInfo)
+	rbacChecker := h.accessChecker()
 	canAccess, _ := rbacChecker.CanAccessConnection(r.Context(), connID)
 	if !canAccess {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuseConnection(w, r, deniedActionMetricsRead, connID,
 			fmt.Sprintf("Permission denied: you do not have access to connection %d", connID))
 		return
 	}
@@ -1939,7 +1954,9 @@ func buildTopQueriesSQL(
 	// the collector records as NULL, still appears on the page with an
 	// empty query; sample_queryid and sample_database_name carry the raw
 	// values the lookup needs, since the projected database_name may have
-	// been resolved to a different name through db_names.
+	// been resolved to a different name through db_names. The text is
+	// selected as stored and masked in Go by metrics.RedactStatementText,
+	// whose lexer must read it unmasked (GitHub issue #670).
 	pageSQL = fmt.Sprintf(`%s
         SELECT
             page.queryid, page.database_name,
@@ -1990,10 +2007,10 @@ func (h *PerfSummaryHandler) handleTopQueries(
 	}
 	connID := connectionIDs[0]
 
-	rbacChecker := auth.NewRBACCheckerWithSharing(h.authStore, h.datastore.GetConnectionSharingInfo)
+	rbacChecker := h.accessChecker()
 	canAccess, _ := rbacChecker.CanAccessConnection(r.Context(), connID)
 	if !canAccess {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuseConnection(w, r, deniedActionMetricsRead, connID,
 			fmt.Sprintf("Permission denied: you do not have access to connection %d", connID))
 		return
 	}
@@ -2148,7 +2165,9 @@ func (h *PerfSummaryHandler) handleTopQueries(
 			continue
 		}
 		if queryText != nil {
-			row.Query = *queryText
+			// Statement text stored before the collector redacted it
+			// may hold a password (GitHub issue #643).
+			row.Query = metrics.RedactStatementText(*queryText)
 		}
 		results = append(results, row)
 	}
@@ -2430,10 +2449,10 @@ func (h *PerfSummaryHandler) handleQueryStats(
 	}
 	connID := connectionIDs[0]
 
-	rbacChecker := auth.NewRBACCheckerWithSharing(h.authStore, h.datastore.GetConnectionSharingInfo)
+	rbacChecker := h.accessChecker()
 	canAccess, _ := rbacChecker.CanAccessConnection(r.Context(), connID)
 	if !canAccess {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuseConnection(w, r, deniedActionMetricsRead, connID,
 			fmt.Sprintf("Permission denied: you do not have access to connection %d", connID))
 		return
 	}

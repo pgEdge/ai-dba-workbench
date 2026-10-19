@@ -30,7 +30,7 @@ func (d *Datastore) GetMonitoredConnectionErrors(ctx context.Context) ([]Monitor
 	rows, err := d.pool.Query(ctx, `
 		SELECT id, name, connection_error
 		FROM connections
-		WHERE is_monitored = true
+		WHERE is_monitored = true AND deleted_at IS NULL
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get monitored connection errors: %w", err)
@@ -114,6 +114,40 @@ func (d *Datastore) UpdateAlertDescription(ctx context.Context, alertID int64, d
 // connection monitor reads better for it.
 func (d *Datastore) UpdateConnectionAlertDescription(ctx context.Context, alertID int64, description string) error {
 	return d.UpdateAlertDescription(ctx, alertID, description)
+}
+
+// AlertDescription is one alert's id and description.
+type AlertDescription struct {
+	ID          int64
+	Description string
+}
+
+// GetOpenConnectionAlertDescriptions returns the id and description of
+// every connection alert that has not been cleared, active or
+// acknowledged, on any connection.
+func (d *Datastore) GetOpenConnectionAlertDescriptions(ctx context.Context) ([]AlertDescription, error) {
+	rows, err := d.pool.Query(ctx, `
+		SELECT id, description FROM alerts
+		WHERE alert_type = 'connection' AND status IN ('active', 'acknowledged')
+		ORDER BY id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get open connection alerts: %w", err)
+	}
+	defer rows.Close()
+
+	var alerts []AlertDescription
+	for rows.Next() {
+		var a AlertDescription
+		if err := rows.Scan(&a.ID, &a.Description); err != nil {
+			return nil, fmt.Errorf("failed to scan open connection alert: %w", err)
+		}
+		alerts = append(alerts, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("row iteration error: %w", err)
+	}
+	return alerts, nil
 }
 
 // GetAlerterSettings retrieves the global alerter settings
@@ -435,7 +469,7 @@ func (d *Datastore) CreateBlackout(ctx context.Context, blackout *Blackout) erro
 // GetActiveConnections retrieves all active monitored connections
 func (d *Datastore) GetActiveConnections(ctx context.Context) ([]int, error) {
 	rows, err := d.pool.Query(ctx, `
-		SELECT id FROM connections WHERE enabled = true ORDER BY id
+		SELECT id FROM connections WHERE enabled = true AND deleted_at IS NULL ORDER BY id
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get active connections: %w", err)
@@ -463,14 +497,14 @@ func (d *Datastore) GetActiveConnections(ctx context.Context) ([]int, error) {
 //
 // The alert cleaner needs the whole set once per pass rather than a
 // lookup per alert, and it needs the name so that the alert it closes can
-// say which server stopped being monitored. A connection that has been
-// deleted outright is absent here, as it is from the connections table;
-// its alerts go with it through the foreign key.
+// say which server stopped being monitored. A deleted connection is
+// absent here: the server deletes its alerts when it marks the row
+// deleted (deleted_at), and its purge then removes the row (issue #669).
 func (d *Datastore) GetUnmonitoredConnections(ctx context.Context) (map[int]string, error) {
 	rows, err := d.pool.Query(ctx, `
 		SELECT id, name
 		FROM connections
-		WHERE is_monitored = FALSE
+		WHERE is_monitored = FALSE AND deleted_at IS NULL
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get unmonitored connections: %w", err)
@@ -507,6 +541,11 @@ func (d *Datastore) GetUnmonitoredConnections(ctx context.Context) (map[int]stri
 // including the non-null last_collected the ratio divides by, which
 // UpsertProbeAvailability coalesces so that it never returns to NULL once
 // a probe has collected at all. See GitHub issue #465.
+//
+// The ratio divides by the probe's global interval, matched on
+// scope = 'global': cluster and group overrides also carry a NULL
+// connection_id, so matching on that column joined them too and
+// repeated each row once per override. See GitHub issue #647.
 func (d *Datastore) GetProbeStalenessByConnection(ctx context.Context) ([]ProbeStaleness, error) {
 	rows, err := d.pool.Query(ctx, `
 		SELECT c.id, c.name, pa.probe_name, pc.collection_interval_seconds,
@@ -514,7 +553,7 @@ func (d *Datastore) GetProbeStalenessByConnection(ctx context.Context) ([]ProbeS
 		       EXTRACT(EPOCH FROM (NOW() - pa.last_collected)) AS seconds_since_collected,
 		       pa.is_available, pa.unavailable_reason, pa.last_collected
 		FROM probe_availability pa
-		JOIN probe_configs pc ON pc.name = pa.probe_name AND pc.connection_id IS NULL
+		JOIN probe_configs pc ON pc.name = pa.probe_name AND pc.scope = 'global'
 		JOIN connections c ON c.id = pa.connection_id
 		WHERE pc.is_enabled = TRUE
 		  AND c.is_monitored = TRUE
@@ -560,8 +599,8 @@ func (d *Datastore) GetProbeStalenessContext(ctx context.Context, connectionID i
 	err = d.pool.QueryRow(ctx, `
 		SELECT c.name, pc.collection_interval_seconds
 		FROM connections c
-		JOIN probe_configs pc ON pc.name = $2 AND pc.connection_id IS NULL
-		WHERE c.id = $1
+		JOIN probe_configs pc ON pc.name = $2 AND pc.scope = 'global'
+		WHERE c.id = $1 AND c.deleted_at IS NULL
 	`, connectionID, probeName).Scan(&connectionName, &collectionInterval)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

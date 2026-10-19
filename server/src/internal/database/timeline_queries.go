@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/pgedge/ai-workbench/server/internal/metrics"
 )
 
 // TimelineEvent represents a single event on the timeline
@@ -117,6 +119,7 @@ func (d *Datastore) GetTimelineEvents(ctx context.Context, filter TimelineFilter
 	if err != nil {
 		return nil, fmt.Errorf("failed to read timeline events: %w", err)
 	}
+	redactTimelineEvents(events)
 
 	// scanAll guarantees a non-nil zero-length slice on empty result
 	// sets, so no manual normalization is needed here.
@@ -295,7 +298,7 @@ func buildUnionQuery(connCondition, timeCondition, typeCondition string, filter 
 
 // buildCountQuery constructs the count query for total events
 func buildCountQuery(connCondition, timeCondition, typeCondition string, filter TimelineFilter) string {
-	whereClause := buildWhereClause(connCondition, timeCondition, "")
+	whereClause := buildWhereClause(connCondition, timeCondition, timelineLiveConnectionCondition)
 
 	// Determine which event types to include
 	includeTypes := make(map[string]bool)
@@ -361,6 +364,14 @@ func buildCountQuery(connCondition, timeCondition, typeCondition string, filter 
 	return fmt.Sprintf("SELECT %s AS total_count", strings.Join(countQueries, " + "))
 }
 
+// timelineLiveConnectionCondition keeps a connection marked for deletion
+// out of the event counts, as the event queries keep it out by joining
+// live connections, so TotalCount matches the events it totals (issue
+// #668). The count builders rewrite connection_id with their own table
+// alias, which is why the subquery names no column of that spelling;
+// connections.id is NOT NULL, so NOT IN is safe here.
+const timelineLiveConnectionCondition = "connection_id NOT IN (SELECT id FROM connections WHERE deleted_at IS NOT NULL)"
+
 // buildWhereClause combines conditions into a WHERE clause
 func buildWhereClause(connCondition, timeCondition, extraCondition string) string {
 	var conditions []string
@@ -412,8 +423,8 @@ func buildConfigChangeQuery(whereClause string) string {
                 'change_count', COUNT(*),
                 'changes', jsonb_agg(jsonb_build_object(
                     'name', changes.name,
-                    'old_value', changes.prev_setting,
-                    'new_value', changes.setting,
+                    'old_value', %[4]s,
+                    'new_value', %[5]s,
                     'change_type', 'modified'
                 ) ORDER BY changes.name)
             )::TEXT AS details
@@ -428,7 +439,7 @@ func buildConfigChangeQuery(whereClause string) string {
             FROM metrics.pg_settings
             %[2]s
         ) changes
-        JOIN connections c ON changes.connection_id = c.id
+        JOIN connections c ON changes.connection_id = c.id AND c.deleted_at IS NULL
         WHERE changes.rn > 1
           AND changes.setting IS DISTINCT FROM changes.prev_setting
           %[3]s
@@ -438,7 +449,9 @@ func buildConfigChangeQuery(whereClause string) string {
 			return ""
 		}
 		return "WHERE " + innerFilter
-	}(), extraFilter)
+	}(), extraFilter,
+		metrics.RedactedSetting("changes.prev_setting", "changes.name"),
+		metrics.RedactedSetting("changes.setting", "changes.name"))
 }
 
 // buildConfigChangeCountQuery creates the count query for configuration
@@ -546,7 +559,7 @@ func buildHBAChangeQuery(whereClause string) string {
             %[2]s
             WINDOW w AS (PARTITION BY connection_id, rule_number ORDER BY collected_at)
         ) changes
-        JOIN connections c ON changes.connection_id = c.id
+        JOIN connections c ON changes.connection_id = c.id AND c.deleted_at IS NULL
         WHERE changes.rn > 1
           AND (changes.type IS DISTINCT FROM changes.prev_type
                OR changes.database IS DISTINCT FROM changes.prev_database
@@ -641,7 +654,7 @@ func buildIdentChangeQuery(whereClause string) string {
                 ) ORDER BY i.map_number) FILTER (WHERE i.map_number IS NOT NULL)
             )::TEXT AS details
         FROM metrics.pg_ident_file_mappings i
-        JOIN connections c ON i.connection_id = c.id
+        JOIN connections c ON i.connection_id = c.id AND c.deleted_at IS NULL
         %s
         AND i.collected_at > (
             SELECT MIN(collected_at)
@@ -715,7 +728,7 @@ func buildRestartQuery(whereClause string) string {
             WHERE postmaster_start_time IS NOT NULL
               %[2]s
         ) r
-        JOIN connections c ON r.connection_id = c.id
+        JOIN connections c ON r.connection_id = c.id AND c.deleted_at IS NULL
         WHERE r.prev_start_time IS NOT NULL
           AND r.postmaster_start_time IS NOT NULL
           AND r.prev_start_time != r.postmaster_start_time
@@ -770,7 +783,9 @@ func buildRestartCountQuery(whereClause string) string {
 	}())
 }
 
-// buildAlertFiredQuery creates the subquery for fired alerts
+// buildAlertFiredQuery creates the subquery for fired alerts. The
+// description can quote a connection error holding a password, so it is
+// masked as query_datastore masks it.
 func buildAlertFiredQuery(whereClause string) string {
 	tableWhere := strings.ReplaceAll(whereClause, "event_time", "triggered_at")
 
@@ -783,7 +798,7 @@ func buildAlertFiredQuery(whereClause string) string {
             a.triggered_at AS event_time,
             a.severity,
             'Alert Fired: ' || a.title AS title,
-            a.description AS summary,
+            %s AS summary,
             jsonb_build_object(
                 'alert_id', a.id,
                 'alert_type', a.alert_type,
@@ -796,10 +811,10 @@ func buildAlertFiredQuery(whereClause string) string {
                 'probe_name', a.probe_name
             )::TEXT AS details
         FROM alerts a
-        JOIN connections c ON a.connection_id = c.id
+        JOIN connections c ON a.connection_id = c.id AND c.deleted_at IS NULL
         LEFT JOIN alert_rules r ON a.rule_id = r.id
         %s
-    `, EventTypeAlertFired, tableWhere)
+    `, EventTypeAlertFired, metrics.RedactedText("a.description"), tableWhere)
 }
 
 // buildAlertFiredCountQuery creates the count query for fired alerts
@@ -821,9 +836,9 @@ func buildAlertFiredCountQuery(whereClause string) string {
 // The duration between triggered_at and cleared_at is rendered in
 // human-readable form ("Ns", "Nm Ms", "Nh Mm") so it reads naturally
 // in tool output and chat replies. The original a.description is
-// appended verbatim, preserving the historical alert text without
-// rewriting it. The corresponding alert_fired row continues to carry
-// a.description on its own as the historical record.
+// appended with any password masked as query_datastore masks it, but
+// otherwise as stored. The corresponding alert_fired row carries the
+// masked description on its own as the historical record.
 func buildAlertClearedQuery(whereClause string) string {
 	tableWhere := strings.ReplaceAll(whereClause, "event_time", "cleared_at")
 
@@ -844,7 +859,7 @@ func buildAlertClearedQuery(whereClause string) string {
             a.cleared_at AS event_time,
             'info' AS severity,
             'Alert Cleared: ' || a.title AS title,
-            'Resolved after ' || %s || '. Fired: ' || a.description AS summary,
+            'Resolved after ' || %s || '. Fired: ' || %s AS summary,
             jsonb_build_object(
                 'alert_id', a.id,
                 'original_severity', a.severity,
@@ -852,9 +867,9 @@ func buildAlertClearedQuery(whereClause string) string {
                 'duration_seconds', EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))
             )::TEXT AS details
         FROM alerts a
-        JOIN connections c ON a.connection_id = c.id
+        JOIN connections c ON a.connection_id = c.id AND c.deleted_at IS NULL
         %s
-    `, EventTypeAlertCleared, alertClearedDurationSQL, tableWhere)
+    `, EventTypeAlertCleared, alertClearedDurationSQL, metrics.RedactedText("a.description"), tableWhere)
 }
 
 // alertClearedDurationSQL renders the elapsed time between a fired
@@ -949,7 +964,7 @@ func buildAlertAcknowledgedQuery(whereClause string) string {
             )::TEXT AS details
         FROM alert_acknowledgments ack
         JOIN alerts a ON ack.alert_id = a.id
-        JOIN connections c ON a.connection_id = c.id
+        JOIN connections c ON a.connection_id = c.id AND c.deleted_at IS NULL
         %s
     `, EventTypeAlertAcknowledged, tableWhere)
 }
@@ -1016,7 +1031,7 @@ func buildExtensionChangeQuery(whereClause string) string {
             %[2]s
             WINDOW w AS (PARTITION BY connection_id, database_name, extname ORDER BY collected_at)
         ) changes
-        JOIN connections c ON changes.connection_id = c.id
+        JOIN connections c ON changes.connection_id = c.id AND c.deleted_at IS NULL
         WHERE changes.rn > 1
           AND changes.extversion IS DISTINCT FROM changes.prev_extversion
           %[3]s

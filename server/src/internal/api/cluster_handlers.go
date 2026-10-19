@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
@@ -244,11 +246,6 @@ func (h *ClusterHandler) clusterHasVisibleConnection(ctx context.Context, cluste
 	return clusterHasVisibleConnectionFn(ctx, h.datastore, clusterID, visible)
 }
 
-// groupHasVisibleConnection delegates to the package-level helper.
-func (h *ClusterHandler) groupHasVisibleConnection(ctx context.Context, groupID int, visible map[int]bool) (bool, error) {
-	return groupHasVisibleConnectionFn(ctx, h.datastore, groupID, visible)
-}
-
 // clusterConnectionMembership delegates to the package-level helper.
 func (h *ClusterHandler) clusterConnectionMembership(ctx context.Context, clusterIDs []int) (map[int][]int, error) {
 	return clusterConnectionMembershipFn(ctx, h.datastore, clusterIDs)
@@ -274,9 +271,82 @@ func membersHidden(members []int, visible map[int]bool) bool {
 	return len(members) > 0 && !clusterMembersVisible(members, visible)
 }
 
+// clusterGroupVisibility is what decides whether a caller may see one
+// cluster group: whether they see every connection and, when they do
+// not, the connections visible to them and the group's members.
+type clusterGroupVisibility struct {
+	all     bool
+	visible map[int]bool
+	members []int
+}
+
+// hidden reports whether the group must be answered as missing: it has
+// members and none is visible to the caller, or it has none and the
+// caller does not own it. A caller who sees every connection sees every
+// group. Every cluster-group route applies this one rule, so an empty
+// group is visible to its owner and to callers who see every
+// connection, and to nobody else whatever permissions they hold (issue
+// #705).
+func (v clusterGroupVisibility) hidden(isOwner bool) bool {
+	if v.all {
+		return false
+	}
+	return membersHidden(v.members, v.visible) ||
+		(len(v.members) == 0 && !isOwner)
+}
+
+// ownsClusterGroup reports whether username, when set, is the group's
+// recorded owner.
+func ownsClusterGroup(username string, group *database.ClusterGroup) bool {
+	return username != "" && group.OwnerUsername.Valid &&
+		group.OwnerUsername.String == username
+}
+
+// emptyGroupOwnerName returns the name the cluster-group reads match a
+// group's owner against: the context username, which an API token
+// carries as its owner's. A token narrowed to some connections gets "",
+// so it is never treated as an owner and an empty group stays hidden
+// from it; the write routes refuse such a token before their lookup
+// instead.
+func (h *ClusterHandler) emptyGroupOwnerName(r *http.Request) string {
+	if !h.rbacChecker.AllConnectionsInTokenScope(r.Context()) {
+		return ""
+	}
+	return auth.GetUsernameFromContext(r.Context())
+}
+
+// loadClusterGroupVisibility resolves the caller's visible connections
+// and, when those are restricted, the group's member connections,
+// writing 500 with failMsg and returning false when either fails. The
+// cluster-group handlers call it before they look the group up, so a
+// missing id, which has no members, runs the same queries as a group
+// the caller cannot see, which narrows the timing difference between
+// the two as well as giving them the same 404 (issue #649).
+func (h *ClusterHandler) loadClusterGroupVisibility(ctx context.Context,
+	w http.ResponseWriter, id int, failMsg string) (clusterGroupVisibility, bool) {
+
+	visible, allConnections, err := h.resolveVisibleConnections(ctx)
+	if err != nil {
+		log.Printf("[ERROR] Failed to resolve visible connections for cluster group %d: %v", id, err)
+		RespondError(w, http.StatusInternalServerError, failMsg)
+		return clusterGroupVisibility{}, false
+	}
+	v := clusterGroupVisibility{all: allConnections, visible: visible}
+	if allConnections {
+		return v, true
+	}
+	v.members, err = h.datastore.GetConnectionIDsForGroup(ctx, id)
+	if err != nil {
+		log.Printf("[ERROR] Failed to check cluster group visibility (id=%d): %v", id, err)
+		RespondError(w, http.StatusInternalServerError, failMsg)
+		return clusterGroupVisibility{}, false
+	}
+	return v, true
+}
+
 // filterGroupsByVisibility delegates to the package-level helper.
-func (h *ClusterHandler) filterGroupsByVisibility(ctx context.Context, groups []database.ClusterGroup, visible map[int]bool) ([]database.ClusterGroup, error) {
-	return filterGroupsByVisibilityFn(ctx, h.datastore, groups, visible)
+func (h *ClusterHandler) filterGroupsByVisibility(ctx context.Context, groups []database.ClusterGroup, visible map[int]bool, owner string) ([]database.ClusterGroup, error) {
+	return filterGroupsByVisibilityFn(ctx, h.datastore, groups, visible, owner)
 }
 
 // handleClusterSubpath handles /api/v1/clusters/{id}
@@ -484,7 +554,8 @@ func (h *ClusterHandler) listClusterGroups(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !allConnections {
-		filtered, err := h.filterGroupsByVisibility(ctx, groups, visible)
+		filtered, err := h.filterGroupsByVisibility(ctx, groups, visible,
+			h.emptyGroupOwnerName(r))
 		if err != nil {
 			log.Printf("[ERROR] Failed to filter cluster groups by visibility: %v", err)
 			RespondError(w, http.StatusInternalServerError, "Failed to filter cluster groups")
@@ -500,30 +571,23 @@ func (h *ClusterHandler) getClusterGroup(w http.ResponseWriter, r *http.Request,
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// Visibility first, so a missing id and a hidden group cost the
+	// same queries (issue #649); a group with no members is visible only
+	// to its owner among restricted callers (issue #705).
+	v, ok := h.loadClusterGroupVisibility(ctx, w, id, "Failed to load cluster group")
+	if !ok {
+		return
+	}
+
 	group, err := h.datastore.GetClusterGroup(ctx, id)
 	if err != nil {
 		log.Printf("[ERROR] Cluster group not found (id=%d): %v", id, err)
 		RespondError(w, http.StatusNotFound, "Cluster group not found")
 		return
 	}
-
-	visible, allConnections, err := h.resolveVisibleConnections(ctx)
-	if err != nil {
-		log.Printf("[ERROR] Failed to resolve visible connections for cluster group %d: %v", id, err)
-		RespondError(w, http.StatusInternalServerError, "Failed to load cluster group")
+	if v.hidden(ownsClusterGroup(h.emptyGroupOwnerName(r), group)) {
+		RespondError(w, http.StatusNotFound, "Cluster group not found")
 		return
-	}
-	if !allConnections {
-		ok, err := h.groupHasVisibleConnection(ctx, id, visible)
-		if err != nil {
-			log.Printf("[ERROR] Failed to check cluster group visibility (id=%d): %v", id, err)
-			RespondError(w, http.StatusInternalServerError, "Failed to load cluster group")
-			return
-		}
-		if !ok {
-			RespondError(w, http.StatusNotFound, "Cluster group not found")
-			return
-		}
 	}
 
 	RespondJSON(w, http.StatusOK, group)
@@ -567,7 +631,7 @@ func (h *ClusterHandler) createClusterGroup(w http.ResponseWriter, r *http.Reque
 	// mirrors updateClusterGroup's use of getUserInfoCompat and lets the
 	// owner-fallback authorization on update/delete apply to groups the
 	// user creates (issue #304).
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized, "Invalid or missing authentication token")
 		return
@@ -592,7 +656,7 @@ func (h *ClusterHandler) createClusterGroup(w http.ResponseWriter, r *http.Reque
 
 func (h *ClusterHandler) updateClusterGroup(w http.ResponseWriter, r *http.Request, id int) {
 	// Check user permissions
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized, "Invalid or missing authentication token")
 		return
@@ -600,10 +664,25 @@ func (h *ClusterHandler) updateClusterGroup(w http.ResponseWriter, r *http.Reque
 
 	hasManageConns := h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections)
 
+	// A group's definition decides which group-wide blackouts,
+	// overrides and grants reach its members, so a token must cover
+	// every connection to change it (issue #471). The check depends
+	// only on the caller, so it runs before the lookup and its refusal
+	// says nothing about whether the group exists.
+	if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker, h.denialRecorder) {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	// Get group to check ownership
+	// The visibility queries run before the lookup, so a missing id
+	// costs the same queries as a hidden group (issue #649).
+	v, ok := h.loadClusterGroupVisibility(ctx, w, id, "Failed to update cluster group")
+	if !ok {
+		return
+	}
+
 	existingGroup, err := h.datastore.GetClusterGroup(ctx, id)
 	if err != nil {
 		log.Printf("[ERROR] Cluster group not found for update (id=%d): %v", id, err)
@@ -611,42 +690,23 @@ func (h *ClusterHandler) updateClusterGroup(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Visibility comes before ownership, so that a group the caller
+	// cannot see gets the same 404 as a missing one rather than a 403
+	// that confirms it exists (issue #649). A group with no members is
+	// visible to its owner, who can still rename a group they have just
+	// created (issue #58), and to no other restricted caller, as for the
+	// GET: manage_connections does not make it visible (issue #705).
+	isOwner := ownsClusterGroup(username, existingGroup)
+	if v.hidden(isOwner) {
+		RespondError(w, http.StatusNotFound, "Cluster group not found")
+		return
+	}
+
 	// Permission check: manage_connections permission, or owner
-	isOwner := existingGroup.OwnerUsername.Valid && existingGroup.OwnerUsername.String == username
 	if !hasManageConns && !isOwner {
 		h.denialRecorder.refuse(w, r,
 			"You do not have permission to update this cluster group")
 		return
-	}
-
-	// A group's definition decides which group-wide blackouts,
-	// overrides and grants reach its members, so a token must cover
-	// every connection to change it (issue #471).
-	if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker, h.denialRecorder) {
-		return
-	}
-
-	// A caller who cannot see any of the group's members gets the same
-	// 404 as the GET. A group with no members is left to the owner and
-	// manage_connections check above, so its owner can still rename a
-	// group they have just created (issue #58).
-	visible, allConnections, err := h.resolveVisibleConnections(ctx)
-	if err != nil {
-		log.Printf("[ERROR] Failed to resolve visible connections for cluster group %d: %v", id, err)
-		RespondError(w, http.StatusInternalServerError, "Failed to update cluster group")
-		return
-	}
-	if !allConnections {
-		members, err := h.datastore.GetConnectionIDsForGroup(ctx, id)
-		if err != nil {
-			log.Printf("[ERROR] Failed to check cluster group visibility (id=%d): %v", id, err)
-			RespondError(w, http.StatusInternalServerError, "Failed to update cluster group")
-			return
-		}
-		if membersHidden(members, visible) {
-			RespondError(w, http.StatusNotFound, "Cluster group not found")
-			return
-		}
 	}
 
 	var req ClusterGroupRequest
@@ -678,13 +738,14 @@ func (h *ClusterHandler) updateClusterGroup(w http.ResponseWriter, r *http.Reque
 
 func (h *ClusterHandler) deleteClusterGroup(w http.ResponseWriter, r *http.Request, id int) {
 	// Issue #207: owner-fallback authorization. Admins with
-	// manage_connections can delete any group; the group's owner can
-	// delete their own group. Authorization is enforced early (before
-	// request decoding and any response body write). GetClusterGroup is
-	// necessarily called to verify ownership, so a callable user can
-	// still distinguish 404 vs 403, but unauthenticated and clearly
-	// unauthorized callers are rejected up front.
-	username, _, err := getUserInfoCompat(r, h.authStore)
+	// manage_connections can delete any group they can see; the group's
+	// owner can delete their own group. Authorization is enforced early
+	// (before any response body write). The ownership check needs the
+	// group row, so it follows the lookup and the visibility check: a
+	// group the caller cannot see answers 404 exactly as a missing one
+	// does, and only a visible group can draw the ownership 403 (issue
+	// #649).
+	username, _, err := getUserInfoCompat(r)
 	if err != nil {
 		RespondError(w, http.StatusUnauthorized,
 			"Invalid or missing authentication token")
@@ -694,8 +755,24 @@ func (h *ClusterHandler) deleteClusterGroup(w http.ResponseWriter, r *http.Reque
 	hasManageConns := h.rbacChecker.HasAdminPermission(r.Context(),
 		auth.PermManageConnections)
 
+	// Deleting a group cascades to its clusters and to the group-scope
+	// blackouts, schedules, probe configs, alert thresholds and channel
+	// overrides that reach its members, so a token must cover every
+	// connection to do it (issue #471). The check depends only on the
+	// caller, so it runs before the lookup.
+	if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker, h.denialRecorder) {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	// The visibility queries run before the lookup, so a missing id
+	// costs the same queries as a hidden group (issue #649).
+	v, ok := h.loadClusterGroupVisibility(ctx, w, id, "Failed to delete cluster group")
+	if !ok {
+		return
+	}
 
 	existingGroup, err := h.datastore.GetClusterGroup(ctx, id)
 	if err != nil {
@@ -704,39 +781,19 @@ func (h *ClusterHandler) deleteClusterGroup(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	isOwner := existingGroup.OwnerUsername.Valid &&
-		existingGroup.OwnerUsername.String == username
+	// An empty group is visible to its owner, who can therefore delete
+	// it, and hidden from every other restricted caller, as for the GET
+	// (issue #705).
+	isOwner := ownsClusterGroup(username, existingGroup)
+	if v.hidden(isOwner) {
+		RespondError(w, http.StatusNotFound, "Cluster group not found")
+		return
+	}
+
 	if !hasManageConns && !isOwner {
 		h.denialRecorder.refuse(w, r,
 			"You do not have permission to delete this cluster group")
 		return
-	}
-
-	// Deleting a group cascades to its clusters and to the group-scope
-	// blackouts, schedules, probe configs, alert thresholds and channel
-	// overrides that reach its members, so a token must cover every
-	// connection to do it (issue #471).
-	if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker, h.denialRecorder) {
-		return
-	}
-
-	visible, allConnections, err := h.resolveVisibleConnections(ctx)
-	if err != nil {
-		log.Printf("[ERROR] Failed to resolve visible connections for cluster group %d: %v", id, err)
-		RespondError(w, http.StatusInternalServerError, "Failed to delete cluster group")
-		return
-	}
-	if !allConnections {
-		ok, err := h.groupHasVisibleConnection(ctx, id, visible)
-		if err != nil {
-			log.Printf("[ERROR] Failed to check cluster group visibility (id=%d): %v", id, err)
-			RespondError(w, http.StatusInternalServerError, "Failed to delete cluster group")
-			return
-		}
-		if !ok {
-			RespondError(w, http.StatusNotFound, "Cluster group not found")
-			return
-		}
 	}
 
 	// Protect the default group from deletion
@@ -778,6 +835,31 @@ func (h *ClusterHandler) listClustersInGroup(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// Gate on parent-group visibility before reading the clusters, so
+	// the response mirrors getClusterGroup: callers who cannot see the
+	// group at all, or name one that does not exist, receive 404 rather
+	// than an empty list that leaks the group's existence, and a missing
+	// id costs the same queries as a hidden group (issues #649 and
+	// #705).
+	v, ok := h.loadClusterGroupVisibility(ctx, w, groupID, "Failed to filter clusters")
+	if !ok {
+		return
+	}
+	group, err := h.datastore.GetClusterGroup(ctx, groupID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			RespondError(w, http.StatusNotFound, "Cluster group not found")
+			return
+		}
+		log.Printf("[ERROR] Failed to load cluster group (id=%d): %v", groupID, err)
+		RespondError(w, http.StatusInternalServerError, "Failed to list clusters")
+		return
+	}
+	if v.hidden(ownsClusterGroup(h.emptyGroupOwnerName(r), group)) {
+		RespondError(w, http.StatusNotFound, "Cluster group not found")
+		return
+	}
+
 	clusters, err := h.datastore.GetClustersInGroup(ctx, groupID)
 	if err != nil {
 		log.Printf("[ERROR] Failed to list clusters in group %d: %v", groupID, err)
@@ -785,27 +867,8 @@ func (h *ClusterHandler) listClustersInGroup(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	visible, allConnections, err := h.resolveVisibleConnections(ctx)
-	if err != nil {
-		log.Printf("[ERROR] Failed to resolve visible connections for group %d: %v", groupID, err)
-		RespondError(w, http.StatusInternalServerError, "Failed to filter clusters")
-		return
-	}
-	if !allConnections {
-		// Gate on parent-group visibility before per-cluster filtering so
-		// the response mirrors getClusterGroup: callers who cannot see
-		// the group at all must receive 404 rather than an empty list
-		// that leaks the group's existence.
-		groupVisible, err := h.groupHasVisibleConnection(ctx, groupID, visible)
-		if err != nil {
-			log.Printf("[ERROR] Failed to check cluster group visibility (id=%d): %v", groupID, err)
-			RespondError(w, http.StatusInternalServerError, "Failed to filter clusters")
-			return
-		}
-		if !groupVisible {
-			RespondError(w, http.StatusNotFound, "Cluster group not found")
-			return
-		}
+	if !v.all {
+		visible := v.visible
 		ids := make([]int, 0, len(clusters))
 		for i := range clusters {
 			ids = append(ids, clusters[i].ID)
@@ -860,6 +923,10 @@ func (h *ClusterHandler) createClusterInGroup(w http.ResponseWriter, r *http.Req
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	if !h.requireVisibleTargetGroup(ctx, w, r, groupID, "Failed to create cluster") {
+		return
+	}
+
 	cluster, err := h.datastore.CreateCluster(ctx, groupID, req.Name, req.Description)
 	if err != nil {
 		log.Printf("[ERROR] Failed to create cluster %s in group %d: %v", req.Name, groupID, err)
@@ -912,7 +979,7 @@ func (h *ClusterHandler) updateCluster(w http.ResponseWriter, r *http.Request, i
 	// down still returns 404 for callers who cannot see the cluster, so
 	// the gate is layered on top of existing visibility filtering.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -966,6 +1033,10 @@ func (h *ClusterHandler) updateCluster(w http.ResponseWriter, r *http.Request, i
 		}
 	}
 
+	if req.GroupID != nil && !h.requireVisibleTargetGroup(ctx, w, r, *req.GroupID, "Failed to update cluster") {
+		return
+	}
+
 	cluster, err := h.datastore.UpdateClusterPartial(ctx, id, req.GroupID, req.Name, req.Description, req.ReplicationType)
 	if err != nil {
 		log.Printf("[ERROR] Failed to update cluster (id=%d): %v", id, err)
@@ -983,7 +1054,7 @@ func (h *ClusterHandler) deleteCluster(w http.ResponseWriter, r *http.Request, i
 	// manage_connections can delete; everyone else is rejected before
 	// any datastore read.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1045,7 +1116,7 @@ type AutoDetectedClusterRequest struct {
 func (h *ClusterHandler) updateAutoDetectedCluster(w http.ResponseWriter, r *http.Request, clusterID string) {
 	// Check user permissions - requires manage_connections permission
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: you do not have permission to modify auto-detected clusters")
 		return
 	}
@@ -1091,6 +1162,16 @@ func (h *ClusterHandler) updateAutoDetectedCluster(w http.ResponseWriter, r *htt
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// A caller who cannot see the cluster, or whose auto_cluster_key
+	// names a different cluster, gets the answer for a missing one; the
+	// target group must be visible too (issue #673).
+	if !h.requireVisibleAutoDetectedCluster(ctx, w, clusterID, autoKey, "Failed to update auto-detected cluster") {
+		return
+	}
+	if req.GroupID != nil && !h.requireVisibleTargetGroup(ctx, w, r, *req.GroupID, "Failed to update auto-detected cluster") {
+		return
+	}
+
 	// Update cluster record (name and/or group_id)
 	cluster, err := h.datastore.UpsertAutoDetectedCluster(ctx, autoKey, req.Name, req.Description, req.GroupID)
 	if err != nil {
@@ -1107,7 +1188,7 @@ func (h *ClusterHandler) updateAutoDetectedCluster(w http.ResponseWriter, r *htt
 // soft-deletes the cluster.
 func (h *ClusterHandler) deleteAutoDetectedCluster(w http.ResponseWriter, r *http.Request, clusterID string) {
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: you do not have permission to delete auto-detected clusters")
 		return
 	}
@@ -1121,6 +1202,12 @@ func (h *ClusterHandler) deleteAutoDetectedCluster(w http.ResponseWriter, r *htt
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	// A caller who cannot see the cluster gets the answer for a missing
+	// one (issue #673).
+	if !h.requireVisibleAutoDetectedCluster(ctx, w, clusterID, "", "Failed to delete auto-detected cluster") {
+		return
+	}
 
 	// For Spock clusters, the key is unambiguous
 	if strings.HasPrefix(clusterID, "cluster-spock-") {
@@ -1285,7 +1372,7 @@ func (h *ClusterHandler) addServerToCluster(w http.ResponseWriter, r *http.Reque
 	// Issue #207: server-attach is a system-topology mutation with no
 	// clear owner concept; apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1368,7 +1455,7 @@ func (h *ClusterHandler) handleRemoveServerFromCluster(w http.ResponseWriter, r 
 	// Issue #207: server-detach is a system-topology mutation with no
 	// clear owner concept; apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1445,23 +1532,12 @@ func (h *ClusterHandler) handleListClusters(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if !allConnections {
-		ids := make([]int, 0, len(clusters))
-		for i := range clusters {
-			ids = append(ids, clusters[i].ID)
-		}
-		membership, err := h.clusterConnectionMembership(ctx, ids)
+		clusters, err = filterClustersByVisibility(ctx, h.datastore, clusters, visible)
 		if err != nil {
 			log.Printf("[ERROR] Failed to resolve cluster membership for autocomplete: %v", err)
 			RespondError(w, http.StatusInternalServerError, "Failed to list clusters")
 			return
 		}
-		filtered := make([]database.ClusterSummary, 0, len(clusters))
-		for i := range clusters {
-			if clusterMembersVisible(membership[clusters[i].ID], visible) {
-				filtered = append(filtered, clusters[i])
-			}
-		}
-		clusters = filtered
 	}
 
 	RespondJSON(w, http.StatusOK, clusters)
@@ -1472,7 +1548,7 @@ func (h *ClusterHandler) handleCreateCluster(w http.ResponseWriter, r *http.Requ
 	// Issue #207: cluster creation has no notion of owner before
 	// creation, so apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1499,6 +1575,16 @@ func (h *ClusterHandler) handleCreateCluster(w http.ResponseWriter, r *http.Requ
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	// With no group_id the cluster goes into the default group, which
+	// every caller holding manage_connections may write to on purpose:
+	// requiring visibility of it would hide it from a restricted caller
+	// whose connections all sit in other groups, and they could then
+	// create no clusters at all. requireVisibleTargetGroup admits an
+	// explicit default group id for the same reason.
+	if req.GroupID != nil && !h.requireVisibleTargetGroup(ctx, w, r, *req.GroupID, "Failed to create cluster") {
+		return
+	}
 
 	clusterID, err := h.datastore.CreateManualCluster(ctx, req.Name, req.Description, req.ReplicationType, req.GroupID)
 	if err != nil {
@@ -1537,6 +1623,27 @@ func (h *ClusterHandler) handleClusterRelationships(w http.ResponseWriter, r *ht
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// Issue #678: a restricted caller sees only clusters with a visible
+	// member, and only relationships whose both ends are visible.
+	visible, allConnections, err := h.resolveVisibleConnections(ctx)
+	if err != nil {
+		log.Printf("[ERROR] Failed to resolve visible connections for cluster %d relationships: %v", clusterID, err)
+		RespondError(w, http.StatusInternalServerError, "Failed to get cluster relationships")
+		return
+	}
+	if !allConnections {
+		ok, err := h.clusterHasVisibleConnection(ctx, clusterID, visible)
+		if err != nil {
+			log.Printf("[ERROR] Failed to check cluster visibility (id=%d): %v", clusterID, err)
+			RespondError(w, http.StatusInternalServerError, "Failed to get cluster relationships")
+			return
+		}
+		if !ok {
+			RespondError(w, http.StatusNotFound, "Cluster not found")
+			return
+		}
+	}
+
 	relationships, err := h.datastore.GetClusterRelationships(ctx, clusterID)
 	if err != nil {
 		log.Printf("[ERROR] Failed to get cluster relationships (cluster=%d): %v", clusterID, err)
@@ -1544,11 +1651,98 @@ func (h *ClusterHandler) handleClusterRelationships(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if !allConnections {
+		relationships = filterRelationshipsByVisibility(relationships, visible)
+	}
+
 	if relationships == nil {
 		relationships = []database.NodeRelationship{}
 	}
 
 	RespondJSON(w, http.StatusOK, relationships)
+}
+
+// filterRelationshipsByVisibility keeps only the relationships whose
+// source and target connections are both in the visible set, so that a
+// hidden connection's id and name never cross the visibility boundary.
+func filterRelationshipsByVisibility(rels []database.NodeRelationship, visible map[int]bool) []database.NodeRelationship {
+	out := make([]database.NodeRelationship, 0, len(rels))
+	for _, rel := range rels {
+		if visible[rel.SourceConnectionID] && visible[rel.TargetConnectionID] {
+			out = append(out, rel)
+		}
+	}
+	return out
+}
+
+// hiddenRelationshipRefusal answers a rewrite or clear that would delete
+// a manual relationship to a connection the caller cannot see. It is a
+// fixed string, so the audit coalescer's key stays bounded.
+const hiddenRelationshipRefusal = "Permission denied: the connection has relationships to connections you cannot access"
+
+// visibleSourceInCluster reports whether a restricted caller may rewrite
+// or clear the manual relationships of a source connection: the source
+// must be visible and a member of the addressed cluster. A nil visible
+// map means unrestricted visibility. The targets of the rows a rewrite
+// or clear deletes are checked by the delete itself (see
+// refuseHiddenRelationship), so a row written concurrently is covered.
+//
+// It writes the response and returns false when the caller may not
+// proceed: 404 for a hidden source, so that the source's existence is
+// not disclosed, and 400 for a source outside the cluster. Membership
+// is checked first because a connection that moved clusters keeps its
+// rows in the old cluster, which may have no visible member, and a 403
+// there would confirm a hidden relationship in a cluster the caller
+// cannot see.
+func (h *ClusterHandler) visibleSourceInCluster(ctx context.Context, w http.ResponseWriter, clusterID, sourceID int, visible map[int]bool) bool {
+	if visible == nil {
+		return true
+	}
+	if !visible[sourceID] {
+		RespondError(w, http.StatusNotFound, "Connection not found")
+		return false
+	}
+	inCluster, err := h.datastore.IsConnectionInCluster(ctx, clusterID, sourceID)
+	if err != nil {
+		log.Printf("[ERROR] Failed to check source cluster membership (cluster=%d, conn=%d): %v", clusterID, sourceID, err)
+		RespondError(w, http.StatusInternalServerError, "Failed to validate relationships")
+		return false
+	}
+	if !inCluster {
+		RespondError(w, http.StatusBadRequest, "Source connection does not belong to this cluster")
+		return false
+	}
+	return true
+}
+
+// refuseHiddenRelationship answers 403, auditing the refusal, and
+// returns true when err reports that a rewrite or clear was rolled back
+// because it would have deleted a manual relationship to a connection
+// outside the caller's visible set.
+func (h *ClusterHandler) refuseHiddenRelationship(w http.ResponseWriter, r *http.Request, err error) bool {
+	if !errors.Is(err, database.ErrHiddenRelationship) {
+		return false
+	}
+	h.denialRecorder.refuse(w, r, hiddenRelationshipRefusal)
+	return true
+}
+
+// restrictedVisibleSet resolves the caller's visible connection set for
+// the relationship write routes. It returns a nil map for a caller with
+// unrestricted visibility and a non-nil map (possibly empty) otherwise,
+// as resolveVisibleConnectionSet does. On failure it writes a 500 and
+// returns false.
+func (h *ClusterHandler) restrictedVisibleSet(ctx context.Context, w http.ResponseWriter, clusterID int, failMsg string) (map[int]bool, bool) {
+	visible, allConnections, err := h.resolveVisibleConnections(ctx)
+	if err != nil {
+		log.Printf("[ERROR] Failed to resolve visible connections for cluster %d relationships: %v", clusterID, err)
+		RespondError(w, http.StatusInternalServerError, failMsg)
+		return nil, false
+	}
+	if allConnections {
+		return nil, true
+	}
+	return visible, true
 }
 
 // handleConnectionRelationships handles PUT and DELETE for
@@ -1571,13 +1765,8 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 	// Issue #207: topology relationships are a system-wide concern with
 	// no per-object owner; apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
-		return
-	}
-
-	var req SetRelationshipsRequest
-	if !DecodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -1590,6 +1779,21 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	// Issue #678: the admin permission is not enough on its own; a
+	// restricted caller must also see the source, and, checked by
+	// SetNodeRelationships below, every connection whose relationship
+	// the rewrite would delete. This runs before the body is decoded so
+	// a hidden source discloses nothing.
+	visible, ok := h.restrictedVisibleSet(ctx, w, clusterID, "Failed to validate relationships")
+	if !ok || !h.visibleSourceInCluster(ctx, w, clusterID, connID, visible) {
+		return
+	}
+
+	var req SetRelationshipsRequest
+	if !DecodeJSONBody(w, r, &req) {
+		return
+	}
 
 	// Validate that the source connection belongs to this cluster
 	sourceInCluster, err := h.datastore.IsConnectionInCluster(ctx, clusterID, connID)
@@ -1618,6 +1822,15 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 			return
 		}
 
+		// A target the caller cannot see is refused exactly as a target
+		// outside the cluster is, so the response does not disclose
+		// whether the hidden connection is a member.
+		if visible != nil && !visible[rel.TargetConnectionID] {
+			RespondError(w, http.StatusBadRequest,
+				"Target connection does not belong to this cluster")
+			return
+		}
+
 		// Validate that the target connection belongs to this cluster
 		targetInCluster, err := h.datastore.IsConnectionInCluster(ctx, clusterID, rel.TargetConnectionID)
 		if err != nil {
@@ -1633,7 +1846,10 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 	}
 
 	// Set the relationships for the source connection
-	if err := h.datastore.SetNodeRelationships(ctx, clusterID, connID, req.Relationships); err != nil {
+	if err := h.datastore.SetNodeRelationships(ctx, clusterID, connID, req.Relationships, visible); err != nil {
+		if h.refuseHiddenRelationship(w, r, err) {
+			return
+		}
 		log.Printf("[ERROR] Failed to set relationships (cluster=%d, conn=%d): %v", clusterID, connID, err)
 		RespondError(w, http.StatusInternalServerError, "Failed to set relationships")
 		return
@@ -1663,10 +1879,13 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 		}
 
 		if !reverseExists {
-			reverseRel := []database.RelationshipInput{
-				{TargetConnectionID: connID, RelationshipType: "replicates_with"},
+			// Insert only: replacing the target's manual relationships
+			// would delete its other rows, including any to connections
+			// the caller cannot see (issue #678).
+			reverseRel := database.RelationshipInput{
+				TargetConnectionID: connID, RelationshipType: "replicates_with",
 			}
-			if err := h.datastore.SetNodeRelationships(ctx, clusterID, rel.TargetConnectionID, reverseRel); err != nil {
+			if err := h.datastore.AddNodeRelationship(ctx, clusterID, rel.TargetConnectionID, reverseRel); err != nil {
 				log.Printf("[WARN] Failed to create reverse replicates_with relationship: %v", err)
 			}
 		}
@@ -1680,6 +1899,10 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if visible != nil {
+		relationships = filterRelationshipsByVisibility(relationships, visible)
+	}
+
 	if relationships == nil {
 		relationships = []database.NodeRelationship{}
 	}
@@ -1690,8 +1913,6 @@ func (h *ClusterHandler) setConnectionRelationships(w http.ResponseWriter, r *ht
 // handleDeleteRelationship handles DELETE
 // /api/v1/clusters/{id}/relationships/{relationshipId}
 func (h *ClusterHandler) handleDeleteRelationship(w http.ResponseWriter, r *http.Request, clusterID int, relationshipID int) {
-	_ = clusterID // clusterID is part of the URL for REST consistency
-
 	if r.Method != http.MethodDelete {
 		w.Header().Set("Allow", "DELETE")
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1701,7 +1922,7 @@ func (h *ClusterHandler) handleDeleteRelationship(w http.ResponseWriter, r *http
 	// Issue #207: topology relationships are a system-wide concern with
 	// no per-object owner; apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1714,6 +1935,33 @@ func (h *ClusterHandler) handleDeleteRelationship(w http.ResponseWriter, r *http
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	// Issue #678: a restricted caller may delete only a relationship in
+	// the addressed cluster whose both ends they can see. Anything else
+	// is answered as a missing relationship, so hidden rows stay hidden.
+	visible, ok := h.restrictedVisibleSet(ctx, w, clusterID, "Failed to delete relationship")
+	if !ok {
+		return
+	}
+	if visible != nil {
+		rels, err := h.datastore.GetClusterRelationships(ctx, clusterID)
+		if err != nil {
+			log.Printf("[ERROR] Failed to read relationships (cluster=%d): %v", clusterID, err)
+			RespondError(w, http.StatusInternalServerError, "Failed to delete relationship")
+			return
+		}
+		found := false
+		for _, rel := range filterRelationshipsByVisibility(rels, visible) {
+			if rel.ID == relationshipID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			RespondError(w, http.StatusNotFound, "Relationship not found")
+			return
+		}
+	}
 
 	if err := h.datastore.RemoveNodeRelationship(ctx, relationshipID); err != nil {
 		log.Printf("[ERROR] Failed to delete relationship (id=%d): %v", relationshipID, err)
@@ -1730,7 +1978,7 @@ func (h *ClusterHandler) clearConnectionRelationships(w http.ResponseWriter, r *
 	// Issue #207: topology relationships are a system-wide concern with
 	// no per-object owner; apply the plain admin gate.
 	if !h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections) {
-		RespondError(w, http.StatusForbidden,
+		h.denialRecorder.refuse(w, r,
 			"Permission denied: requires manage_connections permission")
 		return
 	}
@@ -1744,7 +1992,18 @@ func (h *ClusterHandler) clearConnectionRelationships(w http.ResponseWriter, r *
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	if err := h.datastore.ClearNodeRelationships(ctx, clusterID, connID); err != nil {
+	// Issue #678: a restricted caller must see the source and, checked
+	// by ClearNodeRelationships, every target whose manual relationship
+	// the clear would delete.
+	visible, ok := h.restrictedVisibleSet(ctx, w, clusterID, "Failed to clear relationships")
+	if !ok || !h.visibleSourceInCluster(ctx, w, clusterID, connID, visible) {
+		return
+	}
+
+	if err := h.datastore.ClearNodeRelationships(ctx, clusterID, connID, visible); err != nil {
+		if h.refuseHiddenRelationship(w, r, err) {
+			return
+		}
 		log.Printf("[ERROR] Failed to clear relationships (cluster=%d, conn=%d): %v", clusterID, connID, err)
 		RespondError(w, http.StatusInternalServerError, "Failed to clear relationships")
 		return

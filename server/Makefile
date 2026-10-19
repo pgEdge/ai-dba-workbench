@@ -17,12 +17,12 @@ BINARY := ai-dba-server
 
 # Minimum acceptable total statement coverage, in percent; the coverage
 # target fails below it. The project floor is 90% (see CLAUDE.md, Tests);
-# this default is pinned at the total measured on 15 October 2026
-# (86.0%, the lowest total across CI's PostgreSQL 14 to 18 matrix; 16
-# and later, and a local run on 18, measure 86.1%) so the gate holds the
-# line today, and it should be raised towards 90 as coverage grows.
-# Override for local experiments with `make coverage COVERAGE_MIN=80`.
-COVERAGE_MIN ?= 86.0
+# this default is pinned at the total measured on 16 October 2026
+# (88.0%, the lowest total across CI's PostgreSQL 14 to 18 matrix) so
+# the gate holds the line today, and it should be raised towards 90 as
+# coverage grows. Override for local experiments with
+# `make coverage COVERAGE_MIN=80`.
+COVERAGE_MIN ?= 90.2
 
 # Get absolute path to output directory
 ABS_BIN_DIR := $(abspath $(BIN_DIR))
@@ -47,9 +47,11 @@ openapi:
 # (DROP/CREATE the same tables), so running their test binaries concurrently
 # races.
 # -race enables the data-race detector; CI runs the same target.
+# -timeout 20m: internal/api alone takes up to ~8 minutes under -race on
+# CI, too close to go test's 10-minute default per-binary timeout.
 test:
 	@echo "Running tests..."
-	cd src && go test -race -p=1 -v ./...
+	cd src && go test -race -p=1 -timeout 20m -v ./...
 
 # Run linting
 lint:
@@ -78,7 +80,7 @@ fmt-check:
 # separate `test` target inside `test-all` and halve total test time.
 coverage:
 	@echo "Running tests with coverage..."
-	cd src && go test -race -p=1 -v -coverprofile=coverage.out ./...
+	cd src && go test -race -p=1 -timeout 20m -v -coverprofile=coverage.out ./...
 	cd src && go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report generated: src/coverage.html"
 	@cd src && total=$$(go tool cover -func=coverage.out | tail -1 | awk '{gsub(/%/, "", $$3); print $$3}'); \

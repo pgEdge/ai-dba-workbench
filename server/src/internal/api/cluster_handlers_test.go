@@ -333,7 +333,7 @@ func TestClusterHandler_CreateClusterGroup_NameAtLimit(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster-groups",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -1090,7 +1090,7 @@ func TestClusterHandler_UpdateAutoDetectedGroup_InvalidJSON(t *testing.T) {
 // DeleteClusterGroup, GetDefaultGroupID, UpsertGroupByAutoKey, and the
 // RBAC visibility helpers that run as part of deleteClusterGroup
 // (resolveVisibleConnections -> GetAllConnections, and
-// groupHasVisibleConnection -> getConnectionIDsForGroup, which joins
+// loadClusterGroupVisibility -> getConnectionIDsForGroup, which joins
 // connections to clusters). The clusters and connections tables are
 // created empty: the cluster_groups operations do not depend on rows in
 // either, and the visibility helpers tolerate an empty connections set
@@ -1128,6 +1128,7 @@ CREATE TABLE clusters (
     CONSTRAINT clusters_group_name_unique UNIQUE (group_id, name)
 );
 CREATE TABLE connections (
+    deleted_at TIMESTAMPTZ,
     id SERIAL PRIMARY KEY,
     owner_username VARCHAR(255),
     owner_token VARCHAR(255),
@@ -1204,6 +1205,11 @@ func newTestDatastore(t *testing.T) (*database.Datastore, *pgxpool.Pool, func())
 // the Authorization header (via withBearer) AND the user context (via
 // withUser). The returned userID lets callers do the latter.
 //
+// The user is not a superuser, so sees only some connections, and a
+// group with no members is visible to such a caller only when they own
+// it (issue #705); tests that update an empty group therefore create it
+// owned by "group_updater".
+//
 // Returns the handler, the auth store, the user's ID, the user's session
 // token, and a cleanup function for the auth store.
 func setupGroupUpdateHandler(t *testing.T, ds *database.Datastore) (*ClusterHandler, *auth.AuthStore, int64, string, func()) {
@@ -1229,6 +1235,22 @@ func withBearer(req *http.Request, token string) *http.Request {
 	return req
 }
 
+// withAuth sets the bearer header and authenticates it the way the
+// server's middleware does, so the request carries the context the
+// handler sees in production. The handlers read the caller from that
+// context rather than re-validating the header (issue #668). Context
+// helpers such as withSuperuser must be applied after this one, as the
+// authentication overwrites their keys.
+func withAuth(t *testing.T, store *auth.AuthStore, req *http.Request, token string) *http.Request {
+	t.Helper()
+	req = withBearer(req, token)
+	ctx, err := auth.AuthenticateRequest(req, store)
+	if err != nil {
+		t.Fatalf("authenticating test request: %v", err)
+	}
+	return req.WithContext(ctx)
+}
+
 // TestClusterHandler_UpdateClusterGroup_Integration_HappyPath exercises the
 // full create → PUT → verify flow for a numeric-ID cluster group. This is
 // the primary regression test for GitHub issue #58.
@@ -1241,7 +1263,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_HappyPath(t *testing.T) {
 
 	ctx := context.Background()
 	originalDesc := "original description"
-	created, err := ds.CreateClusterGroup(ctx, "Integration Original", &originalDesc)
+	created, err := ds.CreateClusterGroupWithOwner(ctx, "Integration Original", &originalDesc, strPtr("group_updater"), false)
 	if err != nil {
 		t.Fatalf("Failed to create cluster group: %v", err)
 	}
@@ -1254,7 +1276,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_HappyPath(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -1308,7 +1330,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_NameOnly(t *testing.T) {
 
 	ctx := context.Background()
 	origDesc := "keep me"
-	created, err := ds.CreateClusterGroup(ctx, "Name Only Original", &origDesc)
+	created, err := ds.CreateClusterGroupWithOwner(ctx, "Name Only Original", &origDesc, strPtr("group_updater"), false)
 	if err != nil {
 		t.Fatalf("Failed to create cluster group: %v", err)
 	}
@@ -1317,7 +1339,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_NameOnly(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -1360,7 +1382,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_MissingName(t *testing.T)
 	defer cleanupStore()
 
 	ctx := context.Background()
-	created, err := ds.CreateClusterGroup(ctx, "Needs Name", nil)
+	created, err := ds.CreateClusterGroupWithOwner(ctx, "Needs Name", nil, strPtr("group_updater"), false)
 	if err != nil {
 		t.Fatalf("Failed to create cluster group: %v", err)
 	}
@@ -1369,7 +1391,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_MissingName(t *testing.T)
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -1404,7 +1426,7 @@ func TestClusterHandler_UpdateClusterGroup_Integration_NotFound(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/999999", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -1426,9 +1448,11 @@ func TestClusterHandler_UpdateClusterGroup_Integration_NotFound(t *testing.T) {
 
 // TestClusterHandler_UpdateClusterGroup_Integration_Forbidden confirms that
 // an authenticated user with no manage_connections permission who is not
-// the owner of the target group is rejected with 403. The group in this
-// test is created with no owner, so the ownership branch also returns
-// false, meaning the combined "not owner and not privileged" rule fires.
+// the owner of the target group is refused. The group in this test has no
+// owner and no members, so the caller cannot see it and gets the same 404
+// as for a missing group rather than a 403 that confirms it exists (issue
+// #649); the 403 for a visible group is covered by
+// TestClusterGroupWritesHideInvisibleGroups.
 func TestClusterHandler_UpdateClusterGroup_Integration_Forbidden(t *testing.T) {
 	ds, _, cleanupDS := newTestDatastore(t)
 	defer cleanupDS()
@@ -1462,15 +1486,15 @@ func TestClusterHandler_UpdateClusterGroup_Integration_Forbidden(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
 	handler.handleClusterGroupSubpath(rec, req)
 
-	if rec.Code != http.StatusForbidden {
+	if rec.Code != http.StatusNotFound {
 		t.Errorf("Expected status %d, got %d. Body: %s",
-			http.StatusForbidden, rec.Code, rec.Body.String())
+			http.StatusNotFound, rec.Code, rec.Body.String())
 	}
 }
 
@@ -1969,6 +1993,7 @@ CREATE TABLE clusters (
 );
 
 CREATE TABLE connections (
+    deleted_at TIMESTAMPTZ,
     id SERIAL PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     cluster_id INTEGER REFERENCES clusters(id) ON DELETE SET NULL,
@@ -2200,8 +2225,11 @@ func TestClusterHandler_DeleteAutoDetectedCluster_WithPermission(t *testing.T) {
 		t.Fatalf("Failed to seed cluster: %v", err)
 	}
 
+	// Connection 99 does not exist, so only a caller who sees every
+	// connection may dismiss its cluster (issue #673); the restricted
+	// path is covered in cluster_write_visibility_auto_test.go.
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/clusters/server-99", nil)
-	req = withUser(req, userID)
+	req = withSuperuser(withUser(req, userID))
 	rec := httptest.NewRecorder()
 
 	handler.handleClusterSubpath(rec, req)
@@ -2345,7 +2373,7 @@ func TestClusterHandler_UpdateAutoDetectedGroup_Issue269_ValidName(t *testing.T)
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/group-auto", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2421,7 +2449,7 @@ func TestClusterHandler_CreateClusterGroup_Issue304_RecordsOwnerAndShared(t *tes
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster-groups",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2474,7 +2502,7 @@ func TestClusterHandler_CreateClusterGroup_Issue304_DefaultsSharedFalse(t *testi
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster-groups",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2556,7 +2584,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_ToggleShared(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut,
 			"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = withBearer(req, token)
+		req = withAuth(t, handler.authStore, req, token)
 		req = withUser(req, userID)
 		rec := httptest.NewRecorder()
 
@@ -2623,7 +2651,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_PreservesSharedWhenOmitted(t
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2650,9 +2678,10 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_PreservesSharedWhenOmitted(t
 }
 
 // TestClusterHandler_UpdateClusterGroup_Issue304_ForbiddenDoesNotShare
-// confirms that a non-owner without manage_connections is rejected with 403
-// and, crucially, that the is_shared flag is NOT changed as a side effect of
-// the denied request.
+// confirms that a non-owner without manage_connections is refused and,
+// crucially, that the is_shared flag is NOT changed as a side effect of the
+// denied request. The group has no members, so the caller cannot see it and
+// is refused with 404 rather than 403 (issue #649).
 func TestClusterHandler_UpdateClusterGroup_Issue304_ForbiddenDoesNotShare(t *testing.T) {
 	ds, pool, cleanupDS := newTestDatastore(t)
 	defer cleanupDS()
@@ -2691,15 +2720,15 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_ForbiddenDoesNotShare(t *tes
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
 	handler.handleClusterGroupSubpath(rec, req)
 
-	if rec.Code != http.StatusForbidden {
+	if rec.Code != http.StatusNotFound {
 		t.Fatalf("Expected status %d, got %d. Body: %s",
-			http.StatusForbidden, rec.Code, rec.Body.String())
+			http.StatusNotFound, rec.Code, rec.Body.String())
 	}
 
 	// The denied request must not have shared the group.
@@ -2725,7 +2754,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_InvalidName(t *testing.T) {
 	defer cleanupStore()
 
 	ctx := context.Background()
-	created, err := ds.CreateClusterGroup(ctx, "Valid Original", nil)
+	created, err := ds.CreateClusterGroupWithOwner(ctx, "Valid Original", nil, strPtr("group_updater"), false)
 	if err != nil {
 		t.Fatalf("Failed to create cluster group: %v", err)
 	}
@@ -2734,7 +2763,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_InvalidName(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(created.ID), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2765,7 +2794,7 @@ func TestClusterHandler_CreateClusterGroup_Issue304_DuplicateNameError(t *testin
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster-groups",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 
@@ -2791,7 +2820,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_DuplicateNameError(t *testin
 	if _, err := ds.CreateClusterGroup(ctx, "Existing Name", nil); err != nil {
 		t.Fatalf("Failed to seed first group: %v", err)
 	}
-	target, err := ds.CreateClusterGroup(ctx, "Target Group", nil)
+	target, err := ds.CreateClusterGroupWithOwner(ctx, "Target Group", nil, strPtr("group_updater"), false)
 	if err != nil {
 		t.Fatalf("Failed to seed target group: %v", err)
 	}
@@ -2800,7 +2829,7 @@ func TestClusterHandler_UpdateClusterGroup_Issue304_DuplicateNameError(t *testin
 	req := httptest.NewRequest(http.MethodPut,
 		"/api/v1/cluster-groups/"+strconv.Itoa(target.ID), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = withBearer(req, token)
+	req = withAuth(t, handler.authStore, req, token)
 	req = withUser(req, userID)
 	rec := httptest.NewRecorder()
 

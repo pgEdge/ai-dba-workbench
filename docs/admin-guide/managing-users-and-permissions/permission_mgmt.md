@@ -122,11 +122,11 @@ permissions available:
 
 | Permission | Description |
 |---|---|
-| `manage_connections` | Allows creating, editing, and deleting monitored database connections. |
+| `manage_connections` | Allows creating monitored database connections, and editing and deleting those that you can see. |
 | `manage_groups` | Allows creating, editing, and deleting groups and their memberships. |
 | `manage_permissions` | Allows granting and revoking privileges on groups. |
 | `manage_users` | Allows creating, editing, and deleting user accounts and service accounts. |
-| `manage_token_scopes` | Allows viewing and modifying token scope restrictions. |
+| `manage_token_scopes` | Allows viewing every token, narrowing or deleting any token a superuser does not own, and creating or widening the scope of the holder's own tokens. |
 | `manage_blackouts` | Allows creating, editing, and deleting maintenance blackout windows. |
 | `manage_probes` | Allows configuring probe frequency, retention, and enabled state. |
 | `manage_alert_rules` | Allows configuring alert rule defaults and per-connection overrides. |
@@ -162,7 +162,7 @@ every tool in the table:
 
 | Group | Tool | Description |
 |---|---|---|
-| Monitored Database | `query_database` | Executes SQL queries against a monitored database. |
+| Monitored Database | `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
 | Monitored Database | `get_schema_info` | Retrieves table and column information from a database. |
 | Monitored Database | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | Monitored Database | `similarity_search` | Performs vector similarity search using pgvector. |

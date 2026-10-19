@@ -35,6 +35,35 @@ GET handlers gate on visibility (`resolveVisibleConnections` +
 admin permission; that is a different surface and is documented in
 the issue-#35 regression test files.
 
+A Variant 1 gate is not a visibility check: a restricted caller holding
+`manage_connections` must still see what they mutate. The cluster
+relationship routes (issue #678) are the reference. After the admin
+gate and the token-scope gate, and before `DecodeJSONBody`,
+`restrictedVisibleSet` resolves the visible set (nil means
+unrestricted) and `visibleSourceInCluster` answers 404 for a hidden
+source and 400 for a source outside the addressed cluster (checked
+before any existing row is considered, since a moved connection keeps
+stale rows in its old cluster). The visible set is then passed to
+`SetNodeRelationships` / `ClearNodeRelationships` as `permitted`; the
+delete checks the targets in its own `RETURNING` list and rolls back
+with `database.ErrHiddenRelationship` if one is hidden, so a hidden row
+written concurrently cannot be lost (a pre-check followed by a separate
+delete would race). `refuseHiddenRelationship` turns that error into a
+403 through `h.denialRecorder.refuse`, so it is audited as
+`cluster.update clusters/{id}` like the token-scope refusal on the same
+routes; any new refusal on an audited handler must go through `refuse`,
+not `RespondError`. Auto-detected rows are never deleted, so they never
+cause the 403 (`TestIssue678_AutoDetectedHiddenRowDoesNotBlock`). A
+hidden requested target gets the
+same 400 as a non-member, a delete by id answers 404 unless the row is
+in the addressed cluster with both ends visible, and every response
+listing relationships goes through `filterRelationshipsByVisibility`
+(both ends visible), including `GET /connections/{id}/cluster`, whose
+cluster selector list goes through `filterClustersByVisibility` as
+`GET /clusters/list` does. Writes that add a row to a connection other than
+the source use the insert-only `AddNodeRelationship`, never the
+replacing `SetNodeRelationships`, so they cannot delete hidden rows.
+
 ## Variant 1: Plain Admin Gate
 
 Use this when the handler creates a new object (no owner yet), or
@@ -102,10 +131,12 @@ Use this for per-object mutations where the row has an
 `owner_username` column populated at creation time. A non-admin
 caller who owns the row may still mutate it; everyone else needs
 `PermManageConnections`. The reference is `updateClusterGroup` /
-`deleteClusterGroup` in `cluster_handlers.go`:
+`deleteClusterGroup` in `cluster_handlers.go`, whose order is: caller
+authentication, the caller-only token-scope check, the visibility
+load, the lookup, the visibility decision, then the ownership check:
 
 ```go
-username, _, err := getUserInfoCompat(r, h.authStore)
+username, _, err := getUserInfoCompat(r)
 if err != nil {
     RespondError(w, http.StatusUnauthorized,
         "Invalid or missing authentication token")
@@ -115,38 +146,104 @@ if err != nil {
 hasManageConns := h.rbacChecker.HasAdminPermission(r.Context(),
     auth.PermManageConnections)
 
+// Depends only on the caller, so it runs before the lookup and its
+// refusal says nothing about whether the row exists.
+if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker,
+    h.denialRecorder) {
+    return
+}
+
 ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 defer cancel()
 
+// Runs the same queries whether or not the row exists.
+v, ok := h.loadClusterGroupVisibility(ctx, w, id,
+    "Failed to <verb> <resource>")
+if !ok {
+    return
+}
+
 existing, err := h.datastore.Get<Resource>(ctx, id)
 if err != nil {
-    log.Printf("[ERROR] <resource> not found for <action> (id=%d): %v",
-        id, err)
     RespondError(w, http.StatusNotFound, "<Resource> not found")
     return
 }
 
-isOwner := existing.OwnerUsername.Valid &&
-    existing.OwnerUsername.String == username
+isOwner := ownsClusterGroup(username, existing)
+// 404 for a row the caller cannot see, identical to a missing one.
+if v.hidden(isOwner) {
+    RespondError(w, http.StatusNotFound, "<Resource> not found")
+    return
+}
 if !hasManageConns && !isOwner {
-    RespondError(w, http.StatusForbidden,
+    h.denialRecorder.refuse(w, r,
         "You do not have permission to <verb> this <resource>")
     return
 }
 ```
 
-`getUserInfoCompat` validates the bearer token against the auth
-store, while `HasAdminPermission` reads the user ID from the request
-context. Both must succeed: handler-level tests bypass the middleware
-that normally populates the context, so callers must set BOTH the
-`Authorization` header (via `withBearer`) AND the user context (via
-`withUser`).
+`getUserInfoCompat` reads the username from the request context that
+`auth.AuthenticateRequest` built, so a session and an API token are
+accepted alike (issue #668; it used to validate the bearer as a
+session token and answered 401 to every API token). Handler-level
+tests bypass the middleware, so build the context the way it does
+with `withAuth(t, store, req, rawToken)` in `cluster_handlers_test.go`,
+which takes a session token or a raw API token; apply context helpers
+such as `withSuperuser` after it. `TestConnectionLifecycleForEachCaller`
+runs create, update and delete as both kinds of caller.
 
-A 404 leak here is acceptable: callers who can authenticate but who
-do not own the row and lack `PermManageConnections` cannot distinguish
-"row exists but I can't touch it" from "row doesn't exist" because
-the 404 happens before the 403 check. That matches the existing
-issue-#35 visibility contract.
+Visibility MUST come before ownership (issue #649): a caller who
+cannot see the row gets the same 404 body as for a missing row, and
+no refusal is recorded for it; only a visible row the caller does
+not own draws the audited 403. `loadClusterGroupVisibility` resolves
+the caller's visible connections and, for a restricted caller, the
+group's members before the lookup, so a missing id (no members) and
+a hidden group run the same queries; `getClusterGroup` and
+`listClustersInGroup` use it in the same order, and both look the
+group up before deciding, so a missing id is 404 for every caller.
+
+One rule governs a group with no member connections on every route
+(issue #705): it is visible to its owner and to callers who see every
+connection, and to nobody else, whatever permissions they hold.
+`hidden(isOwner)` takes only ownership; never pass `hasManageConns`
+into it, which is what let a restricted `manage_connections` holder
+rename another user's empty group. The writes match the owner on
+`getUserInfoCompat`'s username (`ownsClusterGroup`). The reads
+(`getClusterGroup`, `listClustersInGroup`, and `listClusterGroups`
+through `filterGroupsByVisibilityFn`'s `owner` argument) use
+`emptyGroupOwnerName`, the context username, or "" for an API token
+narrowed to some connections, so a narrowed token never counts as its
+owner; the writes refuse such a token before the lookup instead.
+`requireVisibleTargetGroup` applies the same `hidden` rule.
+`TestClusterGroupEmptyGroupOneRule`,
+`TestClusterGroupListShowsOwnEmptyGroups`,
+`TestClusterGroupWritesHideInvisibleGroups` and
+`TestClusterGroupLookupsCostTheSameForHiddenAndMissing` in
+`cluster_group_visibility_test.go` lock this in; the last counts
+pool acquisitions through a `PrepareConn` hook.
+
+Connection update and delete (`updateConnection`, `deleteConnection`)
+follow the issue #677 model instead, through `loadConnectionForChange`:
+token scope first (audited 403), then a 404 "Connection not found",
+unaudited and identical to a missing id, when the caller cannot see
+the connection (`CanAccessConnection`), whether or not it holds
+`manage_connections` (issue #710, matching the cluster group handlers
+of issue #649); only then the ownership check, which
+`manage_connections` passes and whose 403 is audited through
+`h.refuse`. A superuser sees every live connection, so is unaffected.
+`CanAccessConnection` runs whether or not the row exists, so the work
+done does not reveal it either. For that
+to hold, `CanAccessConnection` reads the caller's group privileges
+before the sharing lookup, which fails for a missing id; keep that
+order, so a missing and a hidden connection run the same queries.
+`TestCanAccessConnectionReadsPrivilegesBeforeSharingLookup` in
+`internal/auth/access_order_test.go` locks in the order (a failed
+privileges read must stop before the sharing lookup runs), since the
+handler tests compare only status and body and pass with either order.
+`connection_write_visibility_test.go` locks in the byte-identical 404
+for sessions, API tokens and `manage_connections` holders, a manager
+changing a connection it can see, the superuser, and the owner of a
+group-restricted connection.
 
 Note on handler comments: the Variant 2 implementation must call
 `Get<Resource>` to read `owner_username` before it can decide
@@ -181,6 +278,43 @@ cluster's owner and should not be granted mutation rights.
 If a future schema change adds `owner_username` to the `clusters`
 table, migrate these two handlers to Variant 2.
 
+## Cluster Writes Check What They Point At (Issues #673, #708)
+
+The admin gate is not enough on writes that place a cluster; the
+caller must also see the target, and a hidden object answers exactly
+as a missing one. The helpers live in
+`server/src/internal/api/cluster_write_visibility.go`:
+
+- `requireVisibleTargetGroup` runs before a cluster is created in, or
+  moved into, a group (`createClusterInGroup`, `handleCreateCluster`,
+  `updateCluster`). A missing or hidden group is 404 "Cluster group not
+  found", and both paths run the same queries. An empty group is
+  visible only to its owner and to callers who see every connection,
+  through the same `clusterGroupVisibility.hidden` rule as the
+  cluster-group routes (issue #705). The owner match uses
+  `GetUsernameFromContext`, which for an API token is the token
+  owner's name; a narrowed token never gets that far only because
+  `requireAllConnectionsInTokenScope` runs first.
+- The default group (`is_default`) is always writable: a cluster with
+  no `group_id` lands there unchecked, and an explicit default
+  `group_id` passes `requireVisibleTargetGroup` too. Requiring
+  visibility would leave a restricted caller unable to create any
+  cluster.
+- `requireVisibleAutoDetectedCluster` guards PUT and DELETE on the
+  transient IDs. `server-{id}` is visible when connection `id` is, and
+  a supplied `auto_cluster_key` must be `binary:`, `standalone:` or
+  `logical:` plus that id. `cluster-spock-{prefix}` is visible when a
+  connection assigned to the `spock:{prefix}` row is
+  (`GetConnectionIDsForAutoClusterKey`, which reads the persisted
+  `connections.cluster_id`, so a Spock cluster with no row yet looks
+  hidden). Hidden is 404 "Cluster not found"; a PUT `group_id` then
+  goes through `requireVisibleTargetGroup`.
+
+Unrestricted callers skip all of this apart from the group lookup.
+The relationship routes are covered under "When To Gate" (issue #678).
+Tests: `cluster_write_visibility_test.go` and
+`cluster_write_visibility_auto_test.go`.
+
 ## System Alerts Have No Connection (Issue #582)
 
 Alerts with `alert_type = 'system'` carry a NULL `connection_id`
@@ -209,9 +343,14 @@ decisions. Acknowledge and unacknowledge go through
 guard, so a superuser or a `manage_alert_rules` holder passes, a
 token's admin scope bounds it, and every lookup error denies) and
 anything else to `CanAccessConnection`; `GetAlertConnectionID`
-returns `*int` for this. `handleSaveAnalysis` never saves on a system
-alert: it answers 403 when `CanSeeSystemAlerts` denies and 400
-otherwise, because the refusal concerns the alert, not the caller. No
+returns `*int` for this. All three mutations first run
+`AlertHandler.resolveVisibleAlert`, which answers a system alert that
+`CanSeeSystemAlerts` denies, or a connection alert outside
+`VisibleConnectionIDs`, with the same 404 as a missing alert (#677);
+only a visible alert reaches `canActOnAlert`, whose 403 is audited
+through the embedded `denialAuditor`. `handleSaveAnalysis` never saves
+on a visible system alert and answers 400, because the refusal
+concerns the alert, not the caller. No
 MCP tool mutates alerts, so there is no tool-side counterpart. The
 `get_alert_history` MCP tool uses the same gate. The timeline count
 queries in `timeline_queries.go` add `connection_id IS NOT NULL` and
@@ -245,13 +384,33 @@ every method guards `rc == nil || rc.authStore == nil`, so
 (issue #561). Call sites must therefore call the checker directly and
 never wrap the check in `if rbacChecker != nil { ... }`, which turns a
 missing checker into unrestricted access; handler constructors assign
-`checkPermission = RequireAdminPermission(...)` unconditionally. Any
+`checkPermission = requireAdminPermission(rbacChecker, &h.denialAuditor,
+auth.PermX)` unconditionally. Any
 new method on `RBACChecker` needs the same nil-receiver guard. The
-exceptions are `store_memory.go` and `query_database.go`, which test
-for nil explicitly and deny. In the tools package, tests that need to
+exception is `store_memory.go`, which tests for nil explicitly and
+denies. In the tools package, tests that need to
 get past the check use `asSuperuser(Tool(..., testRBACChecker(t), ...))`
 from `rbac_helpers_test.go`; nil-checker denial tests are in
 `nil_rbac_test.go`.
+
+### A marked connection is refused even to a superuser
+
+`CanAccessConnection`'s superuser bypass (`internal/auth/access.go`)
+still calls the checker's connection sharing lookup, which finds
+neither a missing connection nor one marked for deletion, so a
+superuser gets the same 403 as anyone else between a delete and its
+purge (issue #669). A checker built without a sharing lookup cannot
+make that test, so a handler that reads a connection's data must build
+its checker with one: the metric, latest-snapshot and
+performance-summary handlers go through `metricAccessChecker`, which
+uses the handler's `sharingLookupFn` when a test sets one and the
+datastore's lookup otherwise. Database-free handler tests set
+`sharingLookupFn: liveConnectionLookup` (`metrics_handlers_test.go`).
+Because the lookup refuses a missing connection first, a connection
+handler's own not-found branch after the access check is reachable only
+when the purge races the check; `connCovFixture.racingPurge`
+(`connection_handlers_rbac_coverage_test.go`) simulates that by
+swapping in a checker without the lookup.
 
 The overview stream in `internal/overview/handler.go` uses the empty
 scope key for the estate-wide feed, so a restricted caller must always
@@ -273,6 +432,26 @@ from `VisibleConnectionIDs`. The message never echoes the requested ID,
 so tests compare the missing and forbidden responses byte for byte
 (`connection_access_test.go`). `query_metrics`, `get_alert_rules` and
 the connection resolver use the same wording without suggestions.
+
+REST reads of a record tied to a server, cluster or group reuse
+`scopeVisibleToCaller` (`internal/api/rbac_visibility.go`) with the
+record's own not-found message, so a hidden target answers 404 exactly
+as a missing one; it applies the token scope through
+`VisibleConnectionIDs`. A route addressed by connection ID calls it
+before the query (probe override lists, `?connection_id=` on
+`/api/v1/probe-configs`); a route addressed by record ID loads the
+record first and then checks its target (`getProbeConfig`, via
+`probeConfigVisibilityTarget`, issue #647). An admin-gated write on such
+a record runs the same check after the permission gate and before the
+token-scope gate and the body decode, so neither a 403 nor the echoed
+record confirms a hidden one exists (`updateProbeConfig`, via
+`requireProbeConfigVisible`). The probe, alert and channel override
+writes do the same (see "Override Writes Check Visibility Before Token
+Scope" below). Estate-wide (global) rows
+stay readable by every caller. An unrestricted superuser session gets
+200 with an empty list for a missing connection ID, since nothing is
+hidden from it. `probe_config_visibility_test.go` holds the
+caller-by-scope matrix to extend.
 
 ### Denial test (no Postgres required)
 
@@ -367,7 +546,7 @@ For Variant 2 handlers, add an integration test that:
 
 1. Creates a fresh row owned by the caller (UPDATE
    `owner_username = $caller` if `CreateX` does not set it).
-2. Sends the mutating request with `withBearer` AND `withUser`.
+2. Sends the mutating request through `withAuth(t, store, req, token)`.
 3. Asserts 200/204 (allowed), then verifies the row was actually
    mutated/deleted via a follow-up datastore query.
 
@@ -476,9 +655,9 @@ or clearing a source's relationships deletes all of them first,
 whatever the target), and adding or removing a server goes through
 `requireConnectionsInTokenScope` for that connection. The cluster-group
 create, update and delete handlers resolve the caller through
-`getUserInfoCompat`, which accepts session tokens only, so an API
-token gets 401 there after the scope gate; the gate is kept in case
-API tokens are ever admitted. A write addressed by id (blackout or
+`getUserInfoCompat`, which reads the authenticated context and so
+admits API tokens (issue #668), making the scope gate reachable there.
+A write addressed by id (blackout or
 schedule update and delete) checks the stored record, and a schedule
 update checks the body as well, so a token cannot move a record into
 or out of its scope; `requireBlackoutInTokenScope` skips the database
@@ -552,24 +731,27 @@ exceeded "this token's access" (fixed so the denial audit coalesces).
   Ant's 05-10-2026 chain refused.
 - Membership add (`GroupWithinTokenScope`, ancestors included), user
   takeover (`UserWithinTokenScope`: password set, re-enable, delete,
-  `createToken` for that owner), new users
+  `createToken` for that owner; since #522 a caller who is not a
+  superuser reaches it only for its own owner), new users
   (`NewUserWithinTokenScope`): the principal's whole reach must fit.
 - Superuser create or promote, a token for a superuser owner, and
   create, rename or delete of a group named in the OIDC `group_map`:
   `TokenHoldsEverything`, a superuser's token unrestricted in every
-  kind (this also closed #522).
-- Token scope set (`TokenScopeChangeWithinCeiling`, self included):
+  kind.
+- Token scope set (`JudgeTokenScopeChange`, self included):
   only kinds present are judged; an entry the target does not already
   allow must be covered; narrowing an unrestricted kind is free; a
   connection entry kept, narrowed or dropped needs read on it.
-  Clear (`TokenScopeClearWithinCeiling`): for each kind the target is
+  Clear (`JudgeTokenScopeClear`): for each kind the target is
   restricted in, the owner's reach in that kind must fit. When the
   target's owner is a superuser, the target is bounded by its scope
   alone, so any widening (or any clear of a restricted target) also
   needs `holdsSuperuser()`: a session, or a superuser's token
   unrestricted in every kind. Both return `ErrTokenScopeUnreadable`
   (500 in the handler) when the stored scope, the target's owner or the
-  owner's reach cannot be read.
+  owner's reach cannot be read. There is no exported verdict-only
+  variant, so no handler can skip the snapshot; tests use the
+  unexported helpers in `token_ceiling_judge_helpers_test.go`.
 - Superuser-owned tokens: minting a token for a superuser owner, and
   setting, clearing or deleting a token whose owner is a superuser,
   need a superuser, for sessions and tokens alike. The owner is read in
@@ -593,13 +775,71 @@ exceeded "this token's access" (fixed so the denial audit coalesces).
   the unguarded owner-scoped `DeleteUserToken` returns on either store
   (deleted in #607; delete through `DeleteToken`). The
   ceiling checks still run first in the handler, so a token caller
-  widening or clearing a superuser's token, or minting for a superuser,
-  gets the ceiling's 403. `setTokenScope` writes all
+  widening or clearing a superuser's token gets the ceiling's 403, and
+  any caller who is not a superuser minting for a superuser gets
+  `refuseTokenForOtherOwner` (#522) before either check. `setTokenScope` writes all
   its kinds through one `ActorStore.SetTokenScope` transaction (one
   audit event per kind; any failure leaves every kind unchanged).
   Pinned by `internal/api/rbac_token_superuser_owner_test.go` and
   `internal/auth/token_superuser_owner_test.go` (owner promoted after
   the read, a concurrent promotion, atomicity).
+- Token ownership (#522): a caller who is not a superuser
+  (`RBACChecker.IsSuperuser`, so a superuser's token with any kind
+  narrowed counts as not one) may create a token only for the user it
+  acts as, and may widen or clear only tokens that user owns; to any
+  other token it may only narrow the scope, or delete it. `createToken`
+  calls `requireOwnTokenOwner` straight after the empty-owner check,
+  before the ceiling; another owner, or an unknown one, gets
+  `refuseTokenForOtherOwner` (403, recorded denial), and a failed
+  `GetUser` 500. The insert then goes through
+  `ActorStore.CreateTokenFor(..., tokenOwnerGuard(r))`, which refuses
+  with `ErrTokenNotOwned` (mapped to `refuseTokenForOtherOwner`) an
+  owner id, read in the insert's tx, other than the guard's user, so a
+  user recreated under the name in between gets nothing.
+  `ActorStore.CreateToken` is the unguarded wrapper (`AnyTokenOwner()`)
+  for the CLI and tests. Scope writes pass `tokenOwnerGuard(r)` (an
+  `auth.TokenOwnerGuard`: `AnyTokenOwner()` for a superuser and the
+  CLI, else `TokensOwnedBy(userID)`; the zero value owns nothing) to
+  `ActorStore.SetTokenScope` and `ClearTokenScope`, whose transaction
+  runs `guardTokenOwnerTx` (`token_owner_guard.go`) after the superuser
+  owner guard: it reads the owner and the stored scope in the tx (a
+  concurrent narrowing cannot be undone), refuses a clear, and refuses
+  a set for which `storedTokenScope.widens` is true, with
+  `auth.ErrTokenNotOwned`. `widens` is "narrow" exactly: every
+  connection entry at or below the stored level for it, every named
+  entry already held in a restricted kind, no wildcard over a
+  restricted kind, and no empty kind over a restricted one; omitted
+  kinds and unrestricted kinds never widen. `respondTokenWriteError`
+  maps `ErrTokenNotOwned` to `refuseTokenNotOwned` (403), and
+  `failAudit` skips it, so a refusal leaves only the coalesced denial
+  row. The ceiling reads the scope outside the write's tx, so
+  `requireTokenScopeChange` returns the `*auth.TokenScopeSnapshot` it
+  judged (`RBACChecker.JudgeTokenScopeChange` / `JudgeTokenScopeClear`;
+  nil for a session or `TokenHoldsEverything`) and the handler passes it
+  as the last argument of `SetTokenScope` / `ClearTokenScope`;
+  `guardJudgedTokenScopeTx` (`token_scope_snapshot.go`, last guard in
+  `beginGuardedTokenScopeChange`) re-reads the raw rows (connection id
+  and level, MCP identifier ids orphans included, admin permissions)
+  and refuses any difference with `ErrTokenScopeChanged`:
+  `refuseTokenScopeChanged`, 409, recorded denial, no failure row.
+  `tokenWriteChecked` (package var in `rbac_token_handlers.go`, nil in
+  the server) runs between the checks and the write so tests can race
+  them; tests that set it must not be parallel. Residuals, both read
+  outside the tx and neither an escalation: the owner's reach that
+  `JudgeTokenScopeClear` compares against, and the acting token's own
+  scope (the ceiling), so a token narrowed mid-request can still give a
+  sibling what it held when judged, which it could have copied there
+  beforehand anyway. The single-kind setters (`SetTokenConnectionScope` and friends)
+  are CLI-only and unguarded by owner; do not call them from a handler.
+  The ceiling still runs first for token callers, siblings with the
+  same owner included, so a narrowed token cannot mint or widen a
+  sibling beyond itself. Delete stays open to any holder of
+  `manage_token_scopes` (bar the superuser-owned rule below), and
+  `listTokens` still lists every token, since any holder may narrow or
+  revoke any of them. Pinned by `internal/api/rbac_token_ownership_test.go`,
+  `internal/api/rbac_token_write_race_test.go`,
+  `internal/auth/token_owner_guard_test.go` and
+  `internal/auth/token_scope_snapshot_test.go`.
 - Connection scope shape: `auth.ValidateScopedConnections` (store, HTTP
   and CLI alike) refuses a duplicate connection ID, a negative ID, an
   unknown level, and connection 0 (all connections) combined with any
@@ -612,7 +852,12 @@ exceeded "this token's access" (fixed so the denial audit coalesces).
   over a legacy `{0: read_write, 5: read}` raises connection 5 and needs
   every connection at read_write (`TestScopeChangeOverLegacyMixedScope`).
   Admin scope names must be known permissions or `*`
-  (`ValidateAdminPermissions`, `ErrUnknownAdminPermission`, 400).
+  (`ValidateAdminPermissions`, `ErrUnknownAdminPermission`, 400), and
+  MCP scope names registered identifiers or `*`
+  (`requireKnownMCPPrivileges` in the scope PUT, before the ceiling and
+  owner checks so an unknown name is a 400 rather than a 403 widening;
+  the store's `ErrUnknownMCPPrivilege` still catches one deleted in
+  between).
 - A user's reach counts group grants, public MCP items, every
   unrestricted connection the user can see, every connection their
   username owns (restricted or not, because `CanAccessConnection`,
@@ -626,8 +871,9 @@ exceeded "this token's access" (fixed so the denial audit coalesces).
   item and admin permission, so `principalReach.reachesEverything`
   makes a holder count as reaching everything in those kinds.
 - An empty MCP name list is not proof of an unrestricted MCP scope:
-  `GetTokenMCPScope` joins away orphaned rows, so `actorMCPScope` and
-  `loadStoredTokenScope` ask `AuthStore.HasTokenMCPScope`.
+  `GetTokenMCPScope` joins away orphaned rows, so `actorMCPScope` asks
+  `AuthStore.HasTokenMCPScope`, and `loadStoredTokenScope` (like
+  `storedTokenScopeTx`) counts the raw IDs `GetTokenScope` returns.
 - Every check fails closed on a nil checker, a nil store or a token
   context without an id.
 - Every token scope read in `auth/token_scope.go` first calls
@@ -654,25 +900,57 @@ adding a catalog entry with an explicit scope and column list; never
 add a credential column. A value that can hold a credential (the
 `pg_settings` value columns for `primary_conninfo` and similar, and
 secret entries in `pg_hba_file_rules.options`) is masked through
-`metricRedactions` and `innerSelectList` (`credentialSettingCondition`
-or `maskedOptions`), and `pg_hba_file_rules.error` is masked whole
-(`WholeColumns`/`MaskWhole`), inside the scoped subquery. Free-text columns that
+`metrics.ProbeRedactions` and `innerSelectList` (`metrics.MaskedSetting`
+or `metrics.MaskedOptions`), and `pg_hba_file_rules.error` is masked whole
+(`WholeColumns`/`metrics.MaskWhole`), inside the scoped subquery. Free-text columns that
 can quote a password (query text, Spock row images, connection errors,
 alert descriptions and AI analyses) are marked `RedactText` and pass
-through `redactedText`, which cuts the value to `maxTextLength`
-characters and applies `textRedactions`, whose patterns must stay
-within the regular expression syntax Go and PostgreSQL share, use
-greedy quantifiers only (the Go tests use `Longest`, as PostgreSQL
-takes the longest match), spell white space as the ASCII class `ws`,
-bound any repetition of comments, and have exactly one capturing
-group. A retyped column records its original type in `StoredType`,
-which `datastoreEntityKeys` uses.
+through `metrics.RedactedText`, which cuts the value to
+`redact.MaxTextLength` characters and builds its `regexp_replace` chain
+from `pkg/redact`'s `textRedactions` (also applied in Go by
+`redact.Text`, which the alerter uses on connection errors). Those
+patterns must stay within the regular expression syntax Go and
+PostgreSQL share, use greedy quantifiers only (`redact.Text` compiles
+them with `Longest`, as PostgreSQL takes the longest match), spell
+white space as the ASCII class `ws`, bound any repetition of comments,
+and have exactly one capturing group; their test inputs are
+`redacttest.Cases`. A retyped column records its original type in
+`StoredType`, which `datastoreEntityKeys` uses. The column masking
+rules live in `internal/metrics/redaction.go`, shared with
+`GET /api/v1/metrics/latest` and the latest-rows mode of
+`GET /api/v1/metrics/query` (`ReturnableColumns`,
+`MaskedProbeColumn`), `GET /api/v1/metrics/top-queries`
+(`RedactStatementText`) and the timeline's configuration change events.
+Statement text is lexed by `sqlredact.RedactQuery` as stored, never
+after `RedactedText`, since a quote the patterns move lets the lexer
+return the secret after it (#670): the latest routes select each
+`metrics.RawStatementColumns` entry under `RawStatementAlias` beside
+the masked column, which stays for `DISTINCT ON` and sorting, and
+`RedactProbeRows` masks from it and deletes it; top-queries selects
+`pss.query` as stored for `RedactStatementText`;
+`MaskedProbeColumn` and the timeline use `metrics.RedactedSetting`,
+which returns a connection string setting such as `primary_conninfo`
+as stored when the patterns leave it unchanged (as they leave a value
+the collector redacted) and whole as `********` otherwise, never partly
+rewritten, because the Go `pgsettings.RedactValue` post-pass sees the
+SQL's output and a rewritten quote can hide a password from it; the
+latest routes refuse `order_by` on setting value columns
+(`metrics.SortableColumn`). `query_datastore`, which has
+no Go post-pass, keeps `MaskedSetting` and masks it whole; any new route returning probe rows must use them
+and join `datastore_masking_routes_test.go`, and
+`TestCredentialTableReadersAreReviewed` (`metrics/source_guard_test.go`)
+fails on a SQL string literal that reads a credential table without
+them unless it is on its reviewed list.
 `TestMetricRedactionsMatchCollectorSchema` checks the real probe still
-has the columns each rule names.
+has the columns each `metrics.ProbeRedactions` rule names.
 `TestConfigurationSourcesMatchCollectorSchema` checks every catalog
 table, column and type against the collector's real schema, and fails
 on a collector column of a catalogued table that is neither catalogued
-nor listed in `catalogOmittedColumns`. The scope and time window go in
+nor listed in `catalogOmittedColumns`. A source's `LiveColumn`
+(`connections.deleted_at`) adds `<col> IS NULL` to the server's own
+conditions for every caller, a visible set of All included, and
+`datastoreConnectionsExist` treats a marked connection as missing
+(#669). The scope and time window go in
 an inner `(SELECT ... WHERE <scope> OFFSET 0) t` (`scopedFrom`), and
 the caller's filters, shape, ordering and paging apply outside it, so
 no caller predicate is evaluated against a row the caller may not see;
@@ -749,10 +1027,13 @@ coalescer, in `server/src/internal/auth/audit_denials.go`.
 `recordDenial` calls `AuthStore.RecordCoalescedDenial(actor, action,
 target, reason)`, whose `denialCoalescer` keeps an in-memory map keyed
 by `denialKey` (actor type, actor id, actor name, client IP, capped
-at `maxDenialIPLen`, action, capped at `maxDenialActionLen`, and
-reason; built by `denialKeyOf`), so that two tokens of one user, or
-one token used from two addresses, never suppress each other's
-denials. The key must never hold a value
+at `maxAuditIPLen` by `capAuditIP`, action, capped at
+`maxDenialActionLen`, and reason; built by `denialKeyOf`), so that
+two tokens of one user, or one token used from two addresses, never
+suppress each other's denials. `maxAuditIPLen` and `capAuditIP` (which
+cuts on a UTF-8 rune boundary) live in `audit_failures.go`, and
+`failureKeyOf` applies the same cap to the failure key (issue #651).
+The key must never hold a value
 the caller chooses without limit: the path is deliberately not in it,
 and `deniedRoute` maps an unrecognised method to `rbac.other` (only
 the nine standard methods get `rbac.<lowercase method>`), since
@@ -771,6 +1052,13 @@ suppressed behind a missing row. Entries sit on an intrusive list
 ordered by `firstSeen` (not `container/list`, whose element type
 assertions errcheck flags), so eviction walks from the oldest end and
 stays amortised O(1). The map is capped at `maxDenialKeys` (10 000).
+The list is the generic `evictionList` in `audit_eviction_list.go`,
+which the failure coalescer (`failureCoalescer`, capped at
+`maxFailureKeys`) shares; a state embeds `evictionLinks` and provides
+`links()` and `windowStart()`. Anything that changes a state's
+`firstSeen` must also move it on the list (`unlink` then `pushNewest`
+or `insertOrdered`), and tests check the invariant with
+`checkEvictionList`, so admit entries in time order in tests.
 
 A window whose repeats were never reported is written as a summary
 row carrying `window_closed`, `first_seen` and `last_seen` plus the
@@ -778,9 +1066,22 @@ window's fields, in three ways: when eviction at the cap drops it;
 on the five-minute cleanup tick (`runCleanupTick` in
 `cmd/mcp-server/server.go`), where `SweepCoalescedAudit` drains every
 closed window; and at shutdown, where `FlushCoalescedAudit` drains
-every window, open or not. `AuthStore.Close` calls the flush, and so
-does the SIGTERM handler's closer; the two can race, and whichever
-runs second finds nothing to write. Sweep and flush live in
+every window, open or not. `AuthStore.Close` calls the flush, from
+main's deferred `Server.Close`; `Server.serveHTTP` waits on the
+`shutdownHandle` (`cmd/mcp-server/shutdown.go`) until the HTTP drain
+has finished or `shutdownGracePeriod` lapsed, so that flush runs after
+the last in-flight handler has recorded (issue #650). Do not let the
+run path return before `waitForDrain`. `http.Server.Shutdown` cancels
+no request, so a handler that waits for its client, such as the
+overview SSE stream, must be ended through `mcp.HTTPConfig.OnShutdown`
+(`Server.newHTTPConfig`, which builds the config `Run` serves, sets it
+to `overviewHub.CloseAll` through `overviewStreamCloser`, and
+`TestNewHTTPConfigInstallsTheOverviewStreamCloser` locks that in), or
+every drain runs the full grace period.
+The SIGTERM handler's closer flushes too, but only as a fallback when
+main has not returned within `shutdownCleanupGrace` of the drain or a
+further signal arrives; whichever flush runs second finds nothing to
+write. Sweep and flush live in
 `internal/auth/audit_coalesce.go` and write the closed denial and
 failure summaries of one pass in a single transaction, putting the
 entries back if it fails (and logging them with `[ERROR]` if a flush
@@ -789,37 +1090,116 @@ the coalescer; any new denial path must go through `recordDenial` or
 `RecordCoalescedDenial`, or it loses the bound on how many rows one
 client can append. A handler outside `RBACHandler` records through
 `RBACHandler.RecordDenial`, injected as a function:
-`ConnectionHandler` takes it via `SetDenialRecorder` and refuses
-through `refuseOutOfTokenScope` (its `manage_connections` refusal on
-`PUT /connections/{id}/cluster` records too), and `ClusterHandler`,
+`ConnectionHandler` takes it via `SetDenialRecorder` into a
+`denialRecorder` field and refuses through `h.denialRecorder.refuse`
+(token scope, the `manage_connections` gate on create, the
+owner-or-`manage_connections` gates on update and delete, and the
+share gate; the `manage_connections` gate on
+`PUT /connections/{id}/cluster` uses `refuseTarget`, below), and
+`ClusterHandler`,
 `AlertRuleHandler`, `NotificationChannelHandler`, `BlackoutHandler`,
-`ProbeConfigHandler` and the three override handlers embed
+`ProbeConfigHandler`, the three override handlers and `MemoryHandler`
+(its `store_system_memory` gate on deleting a system-scoped memory,
+recorded as `memory.delete` on `memories/<id>`) embed
 `denialAuditor`, whose recorder they pass to
 `requireAllConnectionsInTokenScope`,
 `requireConnectionsInTokenScope`, `requireTargetInTokenScope` and
 `requireBlackoutTargetInTokenScope` (each refuses even with a nil
-recorder); `cmd/mcp-server/handlers.go` wires them in one loop.
-`ClusterHandler`'s cluster-group ownership and `manage_connections`
-403s record through `h.denialRecorder.refuse`, and
+recorder); `cmd/mcp-server/handlers.go` wires them in one loop, which
+`TestSetupHandlersWiresDenialRecorders` pins. Never copy such a
+handler by value: its gate holds a pointer to the original's
+embedded `denialAuditor`.
+Their `checkPermission` gate is
+`requireAdminPermission(rbacChecker, &h.denialAuditor, perm)` in
+`helpers.go`, which reads the recorder from the auditor at refusal
+time (the server installs it after construction, so capturing it at
+build time would record nothing) and refuses with
+`Permission denied: requires <perm> permission` (issue #648); never
+add a 403 for a missing permission that bypasses the recorder.
+`ClusterHandler`'s cluster-group ownership and every
+`manage_connections` 403 on the cluster and relationship routes
+record through `h.denialRecorder.refuse` (a group the caller cannot
+see answers 404 first and records nothing, issue #649), and
 `BlackoutHandler.refuseOutOfScope` records its 403 but not its 404
 for a record the token cannot see (issue #589).
-`deniedConnectionAction` names the `connection.update`,
+`deniedConnectionAction` names the `connection.create` (POST
+`/connections`, target `connections`), `connection.update`,
 `connection.delete` and `connection.cluster.update` actions, and
 `deniedAPIRoute` names `cluster.*`, `cluster_group.*`,
 `notification_channel.*`, `alert_rule.*`, `blackout.*`,
-`blackout_schedule.*` and `probe_config.*` (a write to a
-sub-resource is recorded as an update of its parent). Override
+`blackout_schedule.*`, `probe_config.*` and `memory.*` (a write to a
+sub-resource is recorded as an update of its parent, and any `GET`
+as `<resource>.read` on the object it names). Override
 writes (`PUT`/`DELETE /<kind>-overrides/{scope}/{id}/{item}`) go
 through `deniedScopedRoute`, which records `<kind>/<scope>/<id>` only
-for a known scope and a positive id, and never the free-text item.
+for a known scope and a positive id, and never the free-text item;
+it maps `GET /<kind>-overrides/context/{connId}/{item}` to
+`<resource>.read` on `<kind>/server/<connId>`. The route-level tests
+are in `admin_refusal_audit_test.go`, `refusal_audit_test.go` and,
+for memories, `memory_handlers_test.go`.
 `IPExtractor.ExtractIP` returns only a parseable address (forwarded
 entries go through `parseForwardedIP`, which strips a port), falling
 back to the direct peer address.
-`updateConnection` and `deleteConnection` call the session-only
-`getUserInfoCompat` first, so a real token gets 401 there; only the
-cluster move reaches an audited connection token-scope refusal, and
-the other two gates are defensive, so do not document them as
-reachable.
+`createConnection` calls `requireAllConnectionsInTokenScope` after the
+`manage_connections` gate, as cluster and cluster-group creation do,
+so a token scoped to part of the estate cannot add a shared connection;
+the refusal is recorded as `connection.create`
+(`TestCreateConnectionNeedsWholeTokenScope` in
+`connection_handlers_caller_test.go`).
+`updateConnection` and `deleteConnection` admit API tokens since
+issue #668, so their connection token-scope refusals are reachable and
+audited, as is the cluster move;
+`TestConnectionMutationHonoursTokenConnectionScope` and
+`TestConnectionScopeRefusalIsAudited` cover them.
+
+Connection-access refusals (`CanAccessConnection` or
+`canActOnAlert` says no) are audited too since issue #675, through
+`server/src/internal/api/access_denial_targets.go`. Their routes name
+the object outside the path (a query parameter or the body), so the
+refusing handler calls `denialRecorder.refuseConnection` or
+`refuseTarget`, which attach the action and a `connections/<id>` or
+`alerts/<id>` target to the request context; `deniedRoute` returns that
+before its path mapping. The reason passed is one of the fixed constants
+`connectionAccessDenied`, `connectionWriteDenied`, `alertAccessDenied`
+and `systemAlertManageDenied`, never the formatted response message,
+because the reason is in the coalescer key and an id in it would write a
+row per probed id. `alertRefusalReason` returns
+`systemAlertManageDenied` for a system alert (`connection_id` NULL),
+because acting on one needs `manage_alert_rules` rather than access to a
+connection, and the constant matches the reason `requirePermission`
+records; any other alert gets `alertAccessDenied`. The actions are the
+`deniedAction*` constants in that file (`connection.read`,
+`connection.query`, `metrics.read`, `server_info.read`,
+`alert.acknowledge` and so on).
+`MetricsHandler`, `LatestSnapshotHandler`, `PerfSummaryHandler`,
+`ServerInfoHandler` and `AlertHandler` embed `denialAuditor` and are in
+the wiring loop, which `TestSetupHandlersWiresDenialRecorders` pins.
+An alert mutation refuses, and records, only an alert the caller can
+see (`resolveVisibleAlert` answers a hidden one 404 with no row,
+issue #677), so the alert cases are not in `accessRefusalCases`, whose
+nil-store checker hides everything: `TestAlertRefusalsAreAudited` and
+`TestHiddenAlertIsNotAudited` in `alert_refusal_audit_test.go` cover
+them. `TestRefusalWritesOneAuditRow` (`admin_refusal_audit_test.go`)
+runs each alert and override write refusal through the real
+`RecordDenial` and asserts one row with its action and target, and
+none for a hidden target.
+`GET /connections/current` is audited as `connection.read` even
+though the client reads it on every load; the coalescer bounds it. The
+tests are in `access_denial_targets_test.go`.
+
+MCP tools record refusals through `tools.DenialRecorder`
+(`internal/tools/denial_recorder.go`), built by
+`NewDenialRecorder(p.authStore)` in `registerDatastoreTools`
+(`context_aware_provider.go`); it calls `RecordCoalescedDenial` with
+`auth.ActorFromContext(ctx)`, and `record.refuse(ctx, action, target,
+reason)` writes the row and returns the tool error. A nil recorder
+(no auth store) refuses without recording. `store_memory` records
+`memory.create` on `memories` with reason `Permission denied: requires
+store_system_memory permission` (issue #674). Action and target must
+be constants, never tool arguments. `denial_recorder_test.go` pins
+the tool, the real audit row, and the provider wiring
+(`TestProviderWiresStoreMemoryDenialRecorder`, which fails if the
+provider passes a nil recorder).
 
 Mutations in these handlers go through `h.actorStore(r)` rather than
 `h.authStore`, so the audit row names the acting user or token:
@@ -1272,3 +1652,20 @@ treats every connection as shared and unowned, as before;
 `TestConnectionAccessAndVisibilityAgree` in
 `internal/auth/connection_access_agreement_test.go` runs every case through
 both functions and fails if they disagree.
+
+## Override Writes Check Visibility Before Token Scope (Issue #672)
+
+The probe, alert and channel override `upsertOverride` and
+`deleteOverride` run, in order: the admin permission gate,
+`scopeVisibleToCaller` (404 with the same message as `listOverrides`),
+`requireTargetInTokenScope` (audited 403), then the body decode. A
+hidden scope must cost a caller nothing it could learn from a missing
+one, so keep visibility ahead of the token-scope 403 and the decode.
+Because `VisibleConnectionIDs` intersects with the token scope, a
+scoped token's out-of-scope server is hidden and gets 404; the 403
+remains for a visible target the token may not write (a read-only
+scope, or a cluster or group with any visible member). Cluster and
+group visibility queries the datastore, so tests need a real one
+(`newEstateGates` or `newCovFixture`); `runOverrideCoverage` in
+`coverage_fixture_test.go` asserts hidden equals missing for every
+override type and scope.

@@ -15,6 +15,7 @@ moved.
 | `server/src/internal/oidc/` | OIDC discovery, the authorisation request, ID-token verification, claim extraction and the sealed login-state cookie |
 | `server/src/internal/api/` | HTTP handlers; every mutating handler carries an authorisation gate (see `../golang-expert/rbac-patterns.md`) |
 | `server/src/internal/tools/` | MCP tools, including ones that execute SQL against monitored databases |
+| `server/src/internal/sqllex/` | Shared SQL lexer and side-effecting-function classifier used by the query endpoint and the MCP query tools. The read-only transaction is the defence against data writes; this classifier is the only defence against side-effecting functions such as `pg_terminate_backend`, which run inside a read-only transaction. `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
 | `server/src/internal/database/` | Datastore queries; identifier interpolation is allow-listed and quoted |
 | `server/src/internal/llmproxy/` | Outbound proxy to LLM providers with its own `authorize` step and provider API keys |
 | `pkg/crypto/` | Encryption of stored monitored-database passwords (AES-GCM) |
@@ -49,6 +50,14 @@ moved.
 - Monitored-database credentials are encrypted at rest with a
   server-side secret and only decrypted in the collector when a pool
   is opened.
+- Monitored pools built by `database.Client.ConnectTo` reset session
+  state with `DISCARD ALL` in `AfterRelease` (#709); any new
+  long-lived pool on a monitored database must set the same hook.
+  The pools are keyed by token and connection, and `DISCARD ALL` does
+  not close dblink or postgres_fdw connections nor undo `LOAD` or
+  extension backend state, so those can pass between calls by the
+  same token on the same connection for up to the pool's one-hour
+  `MaxConnLifetime` (see `../golang-expert/pool-session-reset.md`).
 - Clearing an alert is a security-relevant decision, because a false
   resolution hides a live problem: the `clearWhenAbsent` flag on each
   `metricRegistry` entry in
@@ -71,10 +80,28 @@ moved.
   `internal/api/perf_summary_handlers.go`, and `getConnection` in
   `internal/api/connection_handlers.go`). The exceptions answer 404 for
   a record the caller cannot see, as for one that does not exist:
-  clusters and cluster groups whose members the caller cannot see, the
+  clusters and cluster groups whose members the caller cannot see
+  (the cluster-group update and delete handlers check visibility
+  before ownership, so an unseen group never draws the ownership 403,
+  issue #649; their token-scope 403 runs before the lookup, so it does
+  not depend on whether the group exists; all four `/cluster-groups/{id}`
+  handlers load visibility before the lookup, so a missing and a hidden
+  group run the same queries; a group with no members is visible for
+  update to its owner and `manage_connections` holders, and for get,
+  list and delete only to callers who see every connection), another
+  user's conversation on every
+  `/api/v1/conversations/{id}` method, the
   target cluster of `PUT /api/v1/connections/{id}/cluster` (a missing
-  cluster id answers 404 too, not 500 from the foreign key), and
-  blackouts and blackout schedules outside a token's connection scope.
+  cluster id answers 404 too, not 500 from the foreign key),
+  blackouts and blackout schedules outside a token's connection scope,
+  probe configs: `GET /api/v1/probe-configs?connection_id=N`,
+  `GET /api/v1/probe-configs/{id}` and `PUT /api/v1/probe-configs/{id}`
+  answer 404 for a server, cluster or group config the caller cannot
+  see, PUT before the token scope or the body is checked (#647), and
+  `PUT` and `DELETE /api/v1/connections/{id}` for every caller,
+  `manage_connections` holders included (#677, #710; the permission
+  lets a caller change a connection it can see without owning it, not
+  reach one it cannot see).
   Judge an enumeration concern against the convention of the endpoint
   in question rather than assuming either model throughout.
 - The MCP tools that go through `resolveAccessibleConnection` in
@@ -105,9 +132,17 @@ moved.
   cluster's definition or relationships, need every connection in the
   token's scope; adding a server to or removing one from a cluster, or
   moving it between clusters, needs that connection at `read_write`.
-  The cluster-group create, update and delete routes accept session
-  tokens only (`getUserInfoCompat` answers 401 to an API token), and
-  carry the same all-connections gate in case that ever changes.
+  The cluster-group create, update and delete routes, and connection
+  create, update and delete, accept API tokens acting as their owner
+  (since #668 `getUserInfoCompat` reads the identity the auth wrapper
+  put in the context, never the bearer directly); the cluster-group
+  routes and connection create need every connection in the token's
+  scope.
+- A connection marked for deletion (`connections.deleted_at`, #669) is
+  as inaccessible as a missing one, to a superuser too
+  (`CanAccessConnection` asks the sharing lookup even on the superuser
+  path), and every `query_datastore` source drops its rows for every
+  caller until the background purge removes them.
 - Grants made with an API token are bounded by the token's effective
   access, its owner's privileges narrowed by its scope, per connection
   and level, MCP item and admin permission (ruling of 06-10-2026;
@@ -132,7 +167,33 @@ moved.
   a read-level token with `manage_permissions` can revoke another
   group's read_write. Known gaps, which do not widen anyone's reach:
   revoking a group's MCP privileges or admin permissions, editing or
-  disabling a user, and deleting a token are not ceiling-gated.
+  disabling a user, and deleting a token are not ceiling-gated. Token
+  deletion stays open to any holder of `manage_token_scopes` (bar the
+  superuser-owned rule below), deliberately, since revoking narrows.
+- `manage_token_scopes` is not a route to another user's access
+  (#522). A caller who is not a superuser (`RBACChecker.IsSuperuser`)
+  may create a token only for the user it acts as, and may widen or
+  clear only that user's tokens; to any other token it may only narrow
+  the scope (every kind a subset of the stored one) or delete it. The
+  handler checks the owner name first (`requireOwnTokenOwner`, 403
+  `refuseTokenForOtherOwner`), and the store re-checks inside the write
+  transaction: `TokenOwnerGuard` (`AnyTokenOwner()` for a superuser and
+  the CLI, `TokensOwnedBy(userID)` otherwise; the zero value owns
+  nothing) is passed to `ActorStore.CreateTokenFor`, which compares the
+  owner id the insert reads, and to `SetTokenScope` / `ClearTokenScope`,
+  whose `guardTokenOwnerTx` refuses a widening or clear of a token the
+  guard does not own; both return `ErrTokenNotOwned`. Scope writes
+  validate MCP names against the registered set first
+  (`requireKnownMCPPrivileges`, 400). The ceiling (#528) still bounds
+  token callers, siblings included, and its judgement is pinned to the
+  write: the handler passes the `TokenScopeSnapshot` it judged, and
+  `guardJudgedTokenScopeTx` refuses with `ErrTokenScopeChanged` (409)
+  if the stored rows differ in the write's transaction. The owner's
+  reach a clear is judged against is still read outside it. The
+  single-kind setters (`SetTokenConnectionScope`, `SetTokenMCPScope`,
+  `SetTokenMCPScopeByNames`, `SetTokenAdminScope`) and
+  `ActorStore.CreateToken` apply neither guard and are CLI-only; a
+  handler calling one is a finding.
 - A token owned by a superuser is bounded by its scope alone, so
   minting one, setting or clearing its scope, and deleting it, needs a
   superuser (session, or a superuser's token with an unrestricted admin
@@ -174,17 +235,17 @@ moved.
   files). A credential can also sit inside a value (pg_settings'
   `primary_conninfo` or `archive_command`, pg_hba_file_rules'
   `ldapbindpasswd=` and `radiussecrets=` options), which no column-name
-  check catches, so `metricRedactions` masks such values, chosen by
+  check catches, so `ProbeRedactions` masks such values, chosen by
   setting or option name against the broader `secretNamePatterns`, in
   the inner subquery, where the caller's filters cannot see the real
   value. Free-text columns (`pg_stat_activity.query`,
   `pg_stat_statements.query`, Spock exception and resolution
-  statements and row images, `connections.connection_error`,
-  `alerts.description` and `alerts.ai_analysis`) pass, in
-  `query_datastore` only, through `redactedText`: `left(value, 65536)`
-  under a chain of `regexp_replace` calls built from
+  statements and row images and, in `query_datastore` only,
+  `connections.connection_error`, `alerts.description` and
+  `alerts.ai_analysis`) pass through `RedactedText`:
+  `left(value, 65536)` under a chain of `regexp_replace` calls built from
   `textRedactions` (URI userinfo, JSON keys, ALTER SYSTEM SET of a
-  `credentialSettings` entry, quoted name and value as in `set_config`,
+  `pgsettings.CredentialSettings` entry, quoted name and value as in `set_config`,
   name=value, and name followed by a string constant, with secret names
   derived from `textSecretNamePatterns`, the column fragments plus API
   and access key names, without `key$`/`pass$`/`salt`, which over-mask
@@ -194,17 +255,23 @@ moved.
   `sqlBackslashQuoted`. Row images are masked as JSON text, where every
   backslash is doubled and a line break is `\n`, so each escape
   backslash (`escapeBackslash`) may be doubled and `blank` accepts
-  `\n`; `TestTextRedactionsInJSON` runs every case in that form and
-  requires the secret to be gone even for JSON inputs. White space is
-  the ASCII class `ws`, never `[[:space:]]`, so the engines agree. A
-  name may be followed by white space and at most two comments
-  (`sep`): a block comment must be closed and is bounded to 32 body
-  units, so a run of `/*` cannot make each match scan to the end of
-  the text (the 64 Ki cap bounds the rest; about 1 s worst case in
-  PostgreSQL, under the tools' 10 s `statement_timeout`). An unquoted
-  value after `=` is masked whatever it starts with (`--x`, `/*x*/x`);
-  comments after `=` are allowed only before a quoted value. `PASSWORD`
-  may be followed by `sep` or nothing, and may start a
+  `\n`; `TestTextInJSON` and `TestRedactedTextIntegration` run every
+  case in that form and require the secret to be gone even for JSON
+  inputs. White space is the ASCII class `ws`, never `[[:space:]]`, so
+  the engines agree. A name may be followed by white space and at most
+  two comments (`sep`, not nested): a block comment must be closed and
+  is bounded to 32 body units, so a run of `/*` cannot make each match
+  scan to the end of the text (for `Text` and `RedactedText` the 64 Ki
+  cap bounds the rest; about 1 s worst case in PostgreSQL, under the
+  tools' 10 s `statement_timeout`). `TextUncut` and `SettledUncut` have
+  no cap: their time is linear in the input, about 2.5 s per MiB per
+  pass for the worst `AdversarialInputs` (fifteen times that under
+  `-race`), and `MaskStoredText` replaces stored text over
+  `MaxRewriteLength` (1 MiB) whole instead of masking it;
+  `TestUncutAdversarial` runs them at 4 MiB, or 64 KiB under `-race`.
+  An unquoted value after `=` is masked whatever it starts with (`--x`,
+  `/*x*/x`); comments after `=` are allowed only before a quoted value.
+  `PASSWORD` may be followed by `sep` or nothing, and may start a
   quoted string (`'PASSWORD ''x'''` in a concatenated EXECUTE) when a
   separator follows it; an unquoted `$n` value is kept only when white
   space, a comma, a bracket, a semicolon, a double quote or a
@@ -216,21 +283,74 @@ moved.
   string constant form (quoted with either escape style, E'', U&'',
   dollar-quoted, truncated), keeps only capture group 1, and is applied
   through E'' literals so `standard_conforming_strings` cannot change
-  it; add every bypass input to `textRedactionCases`, which run in both
-  Go and PostgreSQL, plain and as JSON, record forms left unmasked in
-  `textRedactionKnownLimits`, and keep the 1 MiB adversarial inputs
-  fast in both engines and, in PostgreSQL, in both forms
-  (`datastore_text_redaction_test.go`). A dollar-quoted value that
+  it; add every bypass input to `redacttest.Cases`, which run in both
+  Go (`pkg/redact`) and PostgreSQL (`internal/metrics/redaction_test.go`),
+  and keep `redacttest.AdversarialInputs` fast in both. A dollar-quoted value that
   itself contains a `$name$` tag leaks its tail, since the patterns
   cannot use back-references. Row images retyped to text keep their
   stored type for entity-key selection (`StoredType`). The masking is best effort:
   query text and row images can still carry sensitive data or a
   password in an unrecognised form, and read access to a connection
   grants that visibility, as the user guide states.
-  `GET /api/v1/metrics/latest` returns probe columns without this
-  masking (not yet ruled on). Scope predicates must be applied before
-  any caller
-  predicate can be evaluated: the builder puts the scope and time
+  The free-text patterns themselves live in `pkg/redact` (with the
+  shared test inputs in `pkg/redact/redacttest`), so the alerter masks
+  `connections.connection_error` with `redact.Text` before it becomes an
+  alert description, notification or LLM prompt (#679). After the
+  evaluation loop, each pass also rewrites every other open (active or
+  acknowledged) connection alert holding maskable text, blackouts
+  included; it skips the alerts the loop raised or compared, and masks
+  with `redact.MaskStoredText` (`SettledUncut`, or the whole value
+  replaced over 1 MiB), which reapplies the patterns until the text
+  stops changing, for at most three passes, and logs an alert whose
+  text would still change on a fourth, because `Text` is not
+  idempotent (a second pass can take the quote after a masked value
+  into the next value; `TestSettledUncut` pins the cases) and the two
+  stages would otherwise rewrite the same alert on every pass. Collector
+  migration 27 masks the stored descriptions of all connection alerts
+  once, with `MaskStoredText` too. Unlike `Text`, `TextUncut` and
+  `SettledUncut` do not cut the value to `MaxTextLength` (Go's engine is
+  linear), so a rewrite in place never loses the end of a long
+  description; use them, never `Text`, for any in-place rewrite. The server masks `alerts.description`
+  and `alerts.ai_analysis` with `RedactedText` in `GET /api/v1/alerts`,
+  and the description in the timeline fired and cleared summaries
+  (`get_alert_history` reads the description but does not return it).
+  The SQL rules live in `internal/metrics/redaction.go` and apply on every
+  route returning credential-bearing metrics: `query_datastore`,
+  `GET /api/v1/metrics/latest` (#670) and the latest-rows mode of
+  `GET /api/v1/metrics/query` (through `ReturnableColumns` and
+  `MaskedProbeColumn`, which uses `RedactedSetting`), the statement text of
+  `GET /api/v1/metrics/top-queries` (`RedactedText`), and the old and
+  new values of configuration-change events on
+  `GET /api/v1/timeline/events` (`RedactedSetting`, which returns a
+  connection string setting such as `primary_conninfo` as stored when
+  `RedactedText` leaves it unchanged, as it leaves one the collector
+  redacted, and whole as `********` otherwise, never partly rewritten,
+  and masks the whole of any other credential setting;
+  `query_datastore` keeps `MaskedSetting`, which masks both whole;
+  changes are detected on the raw values, and `get_timeline_events`
+  lists no details). The latest routes and the timeline then run a Go
+  `pgsettings.RedactValue` pass (`metrics.RedactProbeRows`,
+  `redactTimelineEvents`) over what the SQL returned, so that pass sees
+  the string SQL already rewrote: a partial SQL rewrite that takes a
+  quote moves libpq's quote boundaries and can hide a password from it,
+  which is why `RedactedSetting` is all or nothing for connection
+  strings. For the same reason the latest routes refuse `order_by` on a
+  setting value column (`SortableColumn`: `setting`, `reset_val`,
+  `boot_val`), since the sort runs before the Go pass.
+  `datastore_masking_routes_test.go` runs the masked probes through all
+  of them, so add a new route there. `TestCredentialTableReadersAreReviewed`
+  in `internal/metrics/source_guard_test.go` checks each SQL string
+  literal: one naming `pg_settings`, `pg_hba_file_rules`,
+  `pg_stat_activity`, `pg_stat_statements`, `spock_exception_log`,
+  `spock_resolutions` or `pg_stat_replication` fails unless the
+  function (or package-level constant) holding it calls a masking
+  helper or is a reviewed allow-list entry, and one naming a probe
+  table chosen at run time (`metrics.%s`, `"metrics." + ...`) fails
+  unless its function calls `ReturnableColumns` or `MaskedProbeColumn`
+  or is reviewed. A function that masks one value and returns another
+  raw still passes, so review what each helper-using function returns.
+  Scope predicates must be applied before any caller predicate can be
+  evaluated: the builder puts the scope and time
   window in an inner `OFFSET 0` subquery the planner cannot merge, and
   the caller's filters outside it, because a caller expression that
   errors on some values (a LIKE pattern ending in an escape, a bad
@@ -268,7 +388,27 @@ moved.
   caller chooses without limit, such as the request path, a resource
   id or a non-standard HTTP method, or a client mints a fresh key, and
   so a fresh audit row, per request. Such values belong in the row's
-  bounded `targets` list instead.
+  bounded `targets` list instead. The failure-audit key (`failureKey`
+  in `internal/auth/audit_failures.go`, which coalesces failed changes
+  by authenticated callers) and `denialKey` both bound the client
+  address through `capAuditIP` (`maxAuditIPLen`, 64 bytes, cut on a
+  UTF-8 boundary); never copy `Actor.IP` into a key without it.
+- Every REST 403 for a missing admin permission is audited (since
+  `#648`): `requireAdminPermission` in `internal/api/helpers.go`
+  records through the handler's `denialAuditor`, and the cluster and
+  connection handlers refuse through `h.denialRecorder.refuse`. A new
+  permission 403 written with a bare `RespondError` is an audit gap.
+  Recording needs an auth store: without one the server wires no
+  recorder and `RBACHandler.recordDenial` writes nothing, though the
+  request is still refused. Connection-access 403s are audited too
+  (since `#675`), through `refuseConnection` and `refuseTarget` in
+  `internal/api/access_denial_targets.go`, which attach the action and
+  target (`connections/<id>`, `alerts/<id>`) to the request; refusing
+  to act on a system alert records the `manage_alert_rules` reason
+  (`alertRefusalReason`). The one refusal deliberately left unaudited
+  is the MCP `store_memory` tool's `store_system_memory` refusal in
+  `internal/tools/store_memory.go`, which is an MCP tool error rather
+  than a REST 403.
 - A blanket superuser gate is the exception, because it names nothing
   to intersect against: `RBACChecker.IsSuperuser` returns false for a
   token whose admin scope has been narrowed, which is what

@@ -192,7 +192,7 @@
     "/alert-overrides/{scope}/{scopeId}/{ruleId}": {
       "put": {
         "summary": "Create or update alert override",
-        "description": "Creates or updates an alert threshold override at the specified scope for a rule",
+        "description": "Creates or updates an alert threshold override at the specified scope for a rule. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "upsertAlertOverride",
         "tags": [
           "Alert Overrides"
@@ -278,6 +278,26 @@
               }
             }
           },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Datastore not configured",
             "content": {
@@ -297,7 +317,7 @@
       },
       "delete": {
         "summary": "Delete alert override",
-        "description": "Removes an alert threshold override, reverting to the inherited or default value",
+        "description": "Removes an alert threshold override, reverting to the inherited or default value. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "deleteAlertOverride",
         "tags": [
           "Alert Overrides"
@@ -354,6 +374,26 @@
           },
           "403": {
             "description": "Permission denied, or the API token's connection scope does not cover the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
             "content": {
               "application/json": {
                 "schema": {
@@ -697,7 +737,7 @@
     "/alerts/acknowledge": {
       "post": {
         "summary": "Acknowledge an alert",
-        "description": "Acknowledges an alert with an optional message. An alert on a connection needs access to that connection; a system alert, which has no connection, needs a superuser or the manage_alert_rules admin permission, and an API token must also hold manage_alert_rules in its admin scope if it has one",
+        "description": "Acknowledges an alert with an optional message. An alert on a connection needs access to that connection; a system alert, which has no connection, needs a superuser or the manage_alert_rules admin permission, and an API token must also hold manage_alert_rules in its admin scope if it has one. An alert the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "acknowledgeAlert",
         "tags": [
           "Alerts"
@@ -751,7 +791,17 @@
             }
           },
           "403": {
-            "description": "Access denied",
+            "description": "Access denied to an alert the caller can see but may not change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -779,7 +829,7 @@
       },
       "delete": {
         "summary": "Unacknowledge an alert",
-        "description": "Removes acknowledgement from an alert. An alert on a connection needs access to that connection; a system alert needs a superuser or the manage_alert_rules admin permission, bounded by an API token's admin scope as for acknowledgement",
+        "description": "Removes acknowledgement from an alert. An alert on a connection needs access to that connection; a system alert needs a superuser or the manage_alert_rules admin permission, bounded by an API token's admin scope as for acknowledgement. An alert the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "unacknowledgeAlert",
         "tags": [
           "Alerts"
@@ -833,7 +883,7 @@
             }
           },
           "403": {
-            "description": "Access denied",
+            "description": "Access denied to an alert the caller can see but may not change",
             "content": {
               "application/json": {
                 "schema": {
@@ -843,7 +893,7 @@
             }
           },
           "404": {
-            "description": "Alert not found",
+            "description": "Alert not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -883,7 +933,7 @@
     "/alerts/analysis": {
       "put": {
         "summary": "Save AI analysis for alert",
-        "description": "Saves an AI-generated analysis for a specific alert, which needs access to the alert's connection. A system alert has no connection or metric to explain, so saving analysis on one is refused with 400 to every caller who may see system alerts, and with 403 to any caller who may not",
+        "description": "Saves an AI-generated analysis for a specific alert, which needs access to the alert's connection. A system alert has no connection or metric to explain, so saving analysis on one is refused with 400 to every caller who may see system alerts. An alert the caller cannot see, system or otherwise, is answered with 404, exactly as a missing one",
         "operationId": "saveAlertAnalysis",
         "tags": [
           "Alerts"
@@ -936,7 +986,27 @@
             }
           },
           "403": {
-            "description": "Access denied",
+            "description": "Access denied to an alert the caller can see but may not change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to save analysis",
             "content": {
               "application/json": {
                 "schema": {
@@ -2129,7 +2199,7 @@
     "/channel-overrides/{scope}/{scopeId}/{channelId}": {
       "put": {
         "summary": "Upsert channel override",
-        "description": "Creates or updates a channel override at the specified scope",
+        "description": "Creates or updates a channel override at the specified scope. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "upsertChannelOverride",
         "tags": [
           "Notification Channels"
@@ -2219,6 +2289,26 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2229,7 +2319,7 @@
       },
       "delete": {
         "summary": "Delete channel override",
-        "description": "Deletes a channel override at the specified scope",
+        "description": "Deletes a channel override at the specified scope. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "deleteChannelOverride",
         "tags": [
           "Notification Channels"
@@ -2291,6 +2381,26 @@
           },
           "403": {
             "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
             "content": {
               "application/json": {
                 "schema": {
@@ -2368,7 +2478,7 @@
     "/cluster-groups": {
       "get": {
         "summary": "List all cluster groups",
-        "description": "Returns all cluster groups",
+        "description": "Returns the cluster groups visible to the caller: those with a visible member connection. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "listClusterGroups",
         "tags": [
           "Cluster Groups"
@@ -2484,7 +2594,7 @@
     "/cluster-groups/{id}": {
       "get": {
         "summary": "Get cluster group by ID",
-        "description": "Returns a specific cluster group",
+        "description": "Returns a specific cluster group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "getClusterGroup",
         "tags": [
           "Cluster Groups"
@@ -2522,7 +2632,7 @@
             }
           },
           "404": {
-            "description": "Group not found",
+            "description": "Group not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -2540,7 +2650,7 @@
       },
       "put": {
         "summary": "Update a cluster group",
-        "description": "Updates a cluster group",
+        "description": "Updates a cluster group. Requires manage_connections permission or ownership of the cluster group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "updateClusterGroup",
         "tags": [
           "Cluster Groups"
@@ -2599,7 +2709,7 @@
             }
           },
           "403": {
-            "description": "Forbidden, or the API token's connection scope does not cover every connection",
+            "description": "Requires manage_connections permission or ownership of the cluster group, or the API token's connection scope does not cover every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -2627,7 +2737,7 @@
       },
       "delete": {
         "summary": "Delete a cluster group",
-        "description": "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group.",
+        "description": "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "deleteClusterGroup",
         "tags": [
           "Cluster Groups"
@@ -2668,7 +2778,7 @@
             }
           },
           "404": {
-            "description": "Group not found",
+            "description": "Group not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -2688,7 +2798,7 @@
     "/cluster-groups/{id}/clusters": {
       "get": {
         "summary": "List clusters in a group",
-        "description": "Returns all clusters belonging to a group",
+        "description": "Returns the clusters in a group that are visible to the caller. A missing group, or one the caller cannot see, is answered with 404. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "listGroupClusters",
         "tags": [
           "Cluster Groups"
@@ -2728,6 +2838,16 @@
               }
             }
           },
+          "404": {
+            "description": "Group not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Failed to list clusters",
             "content": {
@@ -2747,7 +2867,7 @@
       },
       "post": {
         "summary": "Create a cluster in a group",
-        "description": "Creates a new cluster within a group. Requires manage_connections permission.",
+        "description": "Creates a new cluster within a group. Requires manage_connections permission. A group the caller cannot see is answered with 404, as a missing one is.",
         "operationId": "createClusterInGroup",
         "tags": [
           "Cluster Groups"
@@ -2814,6 +2934,26 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Group not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to create cluster",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2871,7 +3011,7 @@
       },
       "post": {
         "summary": "Create a cluster",
-        "description": "Creates a new cluster, optionally assigned to a group. Requires manage_connections permission.",
+        "description": "Creates a new cluster, optionally assigned to a group; without group_id it goes into the default group. Requires manage_connections permission. A group the caller cannot see is answered with 404, as a missing one is; the default group is always writable.",
         "operationId": "createCluster",
         "tags": [
           "Clusters"
@@ -2920,6 +3060,16 @@
           },
           "403": {
             "description": "Requires manage_connections permission, or the API token's connection scope does not cover every connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Group not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3035,7 +3185,7 @@
       },
       "put": {
         "summary": "Update a cluster",
-        "description": "Updates cluster name, description, or group assignment. Requires manage_connections permission.",
+        "description": "Updates cluster name, description, or group assignment. Also accepts the transient auto-detected IDs server-{id} and cluster-spock-{prefix}, with an optional auto_cluster_key that must name the same cluster. Requires manage_connections permission. A cluster or group the caller cannot see is answered with 404, as a missing one is; the default group is always writable.",
         "operationId": "updateCluster",
         "tags": [
           "Clusters"
@@ -3104,7 +3254,7 @@
             }
           },
           "404": {
-            "description": "Cluster not found",
+            "description": "Cluster not found or not visible to the caller, or group not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3122,7 +3272,7 @@
       },
       "delete": {
         "summary": "Delete a cluster",
-        "description": "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission.",
+        "description": "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission. A cluster the caller cannot see is answered with 404, as a missing one is.",
         "operationId": "deleteCluster",
         "tags": [
           "Clusters"
@@ -3163,7 +3313,7 @@
             }
           },
           "404": {
-            "description": "Cluster not found",
+            "description": "Cluster not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3183,7 +3333,7 @@
     "/clusters/{id}/connections/{connId}/relationships": {
       "put": {
         "summary": "Set connection relationships",
-        "description": "Replaces the replication relationships for a connection within a cluster. Requires manage_connections permission.",
+        "description": "Replaces the replication relationships for a connection within a cluster and returns the cluster's relationships. Requires manage_connections permission; a caller without unrestricted visibility must also see the source connection, every requested target, and the target of every manual relationship the source already has.",
         "operationId": "setConnectionRelationships",
         "tags": [
           "Clusters"
@@ -3220,8 +3370,18 @@
           }
         },
         "responses": {
-          "204": {
-            "description": "Relationships updated"
+          "200": {
+            "description": "Relationships updated; the cluster's relationships visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid request",
@@ -3244,7 +3404,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_connections permission, the API token's connection scope does not cover the target, or the rewrite would delete a relationship to a connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -3254,7 +3414,7 @@
             }
           },
           "404": {
-            "description": "Cluster or connection not found",
+            "description": "Source connection not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3272,7 +3432,7 @@
       },
       "delete": {
         "summary": "Clear connection relationships",
-        "description": "Removes all replication relationships for a connection within a cluster. Requires manage_connections permission.",
+        "description": "Removes all manual replication relationships for a connection within a cluster. Requires manage_connections permission; a caller without unrestricted visibility must also see the source connection and the target of every manual relationship it has.",
         "operationId": "clearConnectionRelationships",
         "tags": [
           "Clusters"
@@ -3322,7 +3482,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_connections permission, the API token's connection scope does not cover the target, or the clear would delete a relationship to a connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -3332,7 +3492,7 @@
             }
           },
           "404": {
-            "description": "Cluster or connection not found",
+            "description": "Source connection not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3352,7 +3512,7 @@
     "/clusters/{id}/relationships": {
       "get": {
         "summary": "List cluster relationships",
-        "description": "Returns replication relationships for a cluster",
+        "description": "Returns replication relationships for a cluster. A caller without unrestricted visibility gets 404 for a cluster with no visible member, and sees only relationships whose source and target connections are both visible.",
         "operationId": "listClusterRelationships",
         "tags": [
           "Clusters"
@@ -3391,6 +3551,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Cluster not found or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3403,7 +3573,7 @@
     "/clusters/{id}/relationships/{relationshipId}": {
       "delete": {
         "summary": "Delete cluster relationship",
-        "description": "Deletes a specific cluster relationship. Requires manage_connections permission.",
+        "description": "Deletes a specific cluster relationship. Requires manage_connections permission; a caller without unrestricted visibility gets 404 unless the relationship belongs to the cluster and both of its connections are visible.",
         "operationId": "deleteClusterRelationship",
         "tags": [
           "Clusters"
@@ -3454,6 +3624,16 @@
           },
           "403": {
             "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Relationship not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -3722,7 +3902,7 @@
       },
       "post": {
         "summary": "Create a connection",
-        "description": "Creates a new database connection. Requires manage_connections permission.",
+        "description": "Creates a new database connection. Requires manage_connections permission; an API token also needs a connection scope covering every connection at read_write. A connection a token creates is owned by the token's owner.",
         "operationId": "createConnection",
         "tags": [
           "Connections"
@@ -3770,7 +3950,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission",
+            "description": "Requires manage_connections permission, or the API token's connection scope does not cover every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -4007,7 +4187,7 @@
       },
       "put": {
         "summary": "Update a connection",
-        "description": "Updates an existing connection",
+        "description": "Updates an existing connection. Requires ownership of the connection or the manage_connections permission. A connection the caller cannot see answers 404, exactly as a missing one does, even to a manage_connections holder.",
         "operationId": "updateConnection",
         "tags": [
           "Connections"
@@ -4066,7 +4246,7 @@
             }
           },
           "403": {
-            "description": "Forbidden",
+            "description": "The caller can see the connection but may not change it, or the API token's connection scope excludes it",
             "content": {
               "application/json": {
                 "schema": {
@@ -4076,7 +4256,7 @@
             }
           },
           "404": {
-            "description": "Connection not found",
+            "description": "Connection not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -4094,7 +4274,7 @@
       },
       "delete": {
         "summary": "Delete a connection",
-        "description": "Deletes a connection",
+        "description": "Deletes a connection. Requires ownership of the connection or the manage_connections permission. The connection disappears from every listing and its monitoring and alerting stop as soon as the request returns; the server then removes its collected metrics in the background, in bounded batches, and finally the connection row itself. A connection the caller cannot see answers 404, exactly as a missing one does, even to a manage_connections holder.",
         "operationId": "deleteConnection",
         "tags": [
           "Connections"
@@ -4112,7 +4292,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Connection deleted"
+            "description": "Connection deleted; its metrics are removed in the background"
           },
           "401": {
             "description": "Unauthorized",
@@ -4125,7 +4305,7 @@
             }
           },
           "403": {
-            "description": "Forbidden",
+            "description": "The caller can see the connection but may not delete it, or the API token's connection scope excludes it",
             "content": {
               "application/json": {
                 "schema": {
@@ -4135,7 +4315,7 @@
             }
           },
           "404": {
-            "description": "Connection not found",
+            "description": "Connection not found, or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -4155,7 +4335,7 @@
     "/connections/{id}/cluster": {
       "get": {
         "summary": "Get connection cluster assignment",
-        "description": "Returns the current cluster assignment for the connection together with the list of available clusters and any node relationships involving this connection.",
+        "description": "Returns the current cluster assignment for the connection together with the list of available clusters and any node relationships involving this connection. The cluster list includes only clusters with at least one connection the caller can see, and the relationships only those whose source and target connections are both visible to the caller.",
         "operationId": "getConnectionCluster",
         "tags": [
           "Connections"
@@ -4791,18 +4971,8 @@
               }
             }
           },
-          "403": {
-            "description": "Access denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
           "404": {
-            "description": "Conversation not found",
+            "description": "Conversation not found, or owned by another user",
             "content": {
               "application/json": {
                 "schema": {
@@ -5977,7 +6147,7 @@
     "/metrics/latest": {
       "get": {
         "summary": "Get latest probe snapshot",
-        "description": "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination",
+        "description": "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
         "operationId": "getLatestSnapshot",
         "tags": [
           "Metrics"
@@ -6028,7 +6198,7 @@
           {
             "name": "order_by",
             "in": "query",
-            "description": "Column to sort by (default: the first entity key column)",
+            "description": "Column to sort by (default: the first entity key column that can be sorted on); the setting, reset_val and boot_val columns of pg_settings are refused",
             "schema": {
               "type": "string"
             }
@@ -6201,7 +6371,7 @@
     "/metrics/query": {
       "get": {
         "summary": "Query metrics",
-        "description": "Queries time-series metrics for one or more connections",
+        "description": "Queries time-series metrics for one or more connections. When limit or order_by is given, the latest rows are returned with credentials masked, on a best-effort basis, as for /metrics/latest, and the setting, reset_val and boot_val columns of pg_settings cannot be named in order_by",
         "operationId": "queryMetrics",
         "tags": [
           "Metrics"
@@ -6497,7 +6667,7 @@
     "/metrics/top-queries": {
       "get": {
         "summary": "Get top queries",
-        "description": "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. A statement with no executions in the window is not reported",
+        "description": "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. A statement with no executions in the window is not reported. The query text is cut to 65,536 characters, and passwords in known forms in it are masked as ******** on a best-effort basis; a password in another form is returned as stored",
         "operationId": "getTopQueries",
         "tags": [
           "Metrics"
@@ -7510,7 +7680,7 @@
     "/probe-configs": {
       "get": {
         "summary": "List probe configurations",
-        "description": "Returns probe configurations, optionally filtered by connection ID",
+        "description": "Returns the global probe configurations, or with connection_id the configurations for that connection. A connection the caller cannot see answers 404, as a missing one does.",
         "operationId": "listProbeConfigs",
         "tags": [
           "Probe Configuration"
@@ -7539,8 +7709,28 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid connection_id parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Connection not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -7560,7 +7750,7 @@
     "/probe-configs/{id}": {
       "get": {
         "summary": "Get probe configuration",
-        "description": "Returns a specific probe configuration by ID",
+        "description": "Returns a specific probe configuration by ID. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does.",
         "operationId": "getProbeConfig",
         "tags": [
           "Probe Configuration"
@@ -7587,6 +7777,16 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid probe config ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -7598,7 +7798,7 @@
             }
           },
           "404": {
-            "description": "Probe config not found",
+            "description": "Probe config not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -7616,7 +7816,7 @@
       },
       "put": {
         "summary": "Update probe configuration",
-        "description": "Updates a probe configuration. Requires manage_probes permission.",
+        "description": "Updates a probe configuration. Requires manage_probes permission. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does, before the request body is read.",
         "operationId": "updateProbeConfig",
         "tags": [
           "Probe Configuration"
@@ -7685,7 +7885,7 @@
             }
           },
           "404": {
-            "description": "Probe config not found",
+            "description": "Probe config not found or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -7775,7 +7975,7 @@
     "/probe-overrides/{scope}/{scopeId}/{probeName}": {
       "put": {
         "summary": "Upsert probe override",
-        "description": "Creates or updates a probe override at the specified scope",
+        "description": "Creates or updates a probe override at the specified scope. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "upsertProbeOverride",
         "tags": [
           "Probe Configuration"
@@ -7865,6 +8065,26 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -7875,7 +8095,7 @@
       },
       "delete": {
         "summary": "Delete probe override",
-        "description": "Deletes a probe override at the specified scope",
+        "description": "Deletes a probe override at the specified scope. A scope the caller cannot see is answered with 404, exactly as a missing one",
         "operationId": "deleteProbeOverride",
         "tags": [
           "Probe Configuration"
@@ -7937,6 +8157,26 @@
           },
           "403": {
             "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Scope not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to check scope visibility",
             "content": {
               "application/json": {
                 "schema": {
@@ -9232,7 +9472,7 @@
     "/rbac/tokens": {
       "get": {
         "summary": "List all tokens",
-        "description": "Returns all API tokens with scope information. Requires manage_token_scopes permission.",
+        "description": "Returns all API tokens with scope information. Requires manage_token_scopes permission; every holder sees every token, since any holder may narrow or delete any token.",
         "operationId": "listTokens",
         "tags": [
           "RBAC Tokens"
@@ -9285,7 +9525,7 @@
       },
       "post": {
         "summary": "Create token",
-        "description": "Creates a new API token for the specified user. The raw token is returned only once.",
+        "description": "Creates a new API token for the specified user. The raw token is returned only once. A caller who is not a superuser may create a token only for the user it acts as: a session's user, or an API token's owner.",
         "operationId": "createToken",
         "tags": [
           "RBAC Tokens"
@@ -9333,7 +9573,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_token_scopes permission, or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session",
+            "description": "Requires manage_token_scopes permission; a caller who is not a superuser naming any owner but itself, or an owner that does not exist, is refused; or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session",
             "content": {
               "application/json": {
                 "schema": {
@@ -9343,7 +9583,7 @@
             }
           },
           "500": {
-            "description": "Failed to create token, including when the owner could not be read",
+            "description": "Failed to create token, including when the owner could not be read; \"Failed to get user\" when the owner could not be looked up for a caller who is not a superuser",
             "content": {
               "application/json": {
                 "schema": {
@@ -9500,7 +9740,7 @@
       },
       "put": {
         "summary": "Set token scope",
-        "description": "Sets scope restrictions for a token including connections, MCP privileges, and admin permissions. Each kind that is present replaces that kind's restriction, and a kind that is omitted or null is left unchanged. A kind with no entries is unrestricted, so an empty array would lift the restriction rather than deny everything; it is refused with 400, and DELETE is the way to clear a token's scope. An API token may change only within its own access, its own scope included: it may narrow its own scope but not widen it.",
+        "description": "Sets scope restrictions for a token including connections, MCP privileges, and admin permissions. Each kind that is present replaces that kind's restriction, and a kind that is omitted or null is left unchanged. A kind with no entries is unrestricted, so an empty array would lift the restriction rather than deny everything; it is refused with 400, and DELETE is the way to clear a token's scope. An API token may change only within its own access, its own scope included: it may narrow its own scope but not widen it. A caller who is not a superuser may widen only tokens owned by the user it acts as; a change to any other token must narrow it in every kind: each connection entry at or below the level the token already allows on that connection, and each MCP privilege and admin permission one the token already holds.",
         "operationId": "setTokenScope",
         "tags": [
           "RBAC Tokens"
@@ -9532,7 +9772,7 @@
             "description": "Scope updated"
           },
           "400": {
-            "description": "Invalid request, including an empty array for any scope kind; a connection scope that names a connection twice, has a negative connection ID or an unknown access level, or combines connection_id 0 (all connections) with any other entry; or an admin permission that is not a known permission name or \"*\"",
+            "description": "Invalid request, including an empty array for any scope kind; a connection scope that names a connection twice, has a negative connection ID or an unknown access level, or combines connection_id 0 (all connections) with any other entry; or an admin permission that is not a known permission name or \"*\"; or an MCP privilege that is not a registered identifier or \"*\"",
             "content": {
               "application/json": {
                 "schema": {
@@ -9552,7 +9792,17 @@
             }
           },
           "403": {
-            "description": "Requires manage_token_scopes permission, or the change grants access that exceeds the API token's access (its owner's privileges narrowed by its scope). Only the kinds present are judged: an entry the target token does not already allow must be within the caller's access, narrowing a kind that was unrestricted grants nothing, and keeping, narrowing or dropping a connection entry needs read access to that connection. The same rule applies to a token's own scope. A token owned by a superuser may be changed only by a superuser's session, or a superuser's token with an unrestricted admin scope, other than by that token itself, and an API token may widen such a token only when it is a superuser's token unrestricted in every scope kind",
+            "description": "Requires manage_token_scopes permission, or the change grants access that exceeds the API token's access (its owner's privileges narrowed by its scope). Only the kinds present are judged: an entry the target token does not already allow must be within the caller's access, narrowing a kind that was unrestricted grants nothing, and keeping, narrowing or dropping a connection entry needs read access to that connection. The same rule applies to a token's own scope. A token owned by a superuser may be changed only by a superuser's session, or a superuser's token with an unrestricted admin scope, other than by that token itself, and an API token may widen such a token only when it is a superuser's token unrestricted in every scope kind. A caller who is not a superuser is refused a change that widens a token owned by another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "For an API token caller, the target token's scope changed between the check of the change against the caller's access and the write; nothing was written, and the request may be retried",
             "content": {
               "application/json": {
                 "schema": {
@@ -9580,7 +9830,7 @@
       },
       "delete": {
         "summary": "Clear token scope",
-        "description": "Removes all scope restrictions from a token. An API token may clear a scope only when the target's owner's access lies within its own, its own scope included.",
+        "description": "Removes all scope restrictions from a token. Clearing widens the token, so a caller who is not a superuser may clear only tokens owned by the user it acts as. An API token may clear a scope only when the target's owner's access lies within its own, its own scope included.",
         "operationId": "clearTokenScope",
         "tags": [
           "RBAC Tokens"
@@ -9611,7 +9861,17 @@
             }
           },
           "403": {
-            "description": "Requires manage_token_scopes permission, or, for each kind the target token is restricted in, its owner's access in that kind exceeds the API token's access (its owner's privileges narrowed by its scope), or a connection entry the clear drops is one the caller cannot read. The same rule applies to a token's own scope. A token owned by a superuser may be cleared only by a superuser's session, or a superuser's token with an unrestricted admin scope, other than by that token itself, and by an API token only when it is a superuser's token unrestricted in every scope kind",
+            "description": "Requires manage_token_scopes permission, or, for each kind the target token is restricted in, its owner's access in that kind exceeds the API token's access (its owner's privileges narrowed by its scope), or a connection entry the clear drops is one the caller cannot read. The same rule applies to a token's own scope. A token owned by a superuser may be cleared only by a superuser's session, or a superuser's token with an unrestricted admin scope, other than by that token itself, and by an API token only when it is a superuser's token unrestricted in every scope kind. A caller who is not a superuser is refused the clear of a token owned by another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "For an API token caller, the target token's scope changed between the check of the clear against the caller's access and the write; nothing was cleared, and the request may be retried",
             "content": {
               "application/json": {
                 "schema": {
@@ -10154,7 +10414,7 @@
     "/timeline/events": {
       "get": {
         "summary": "List timeline events",
-        "description": "Returns timeline events within a time range",
+        "description": "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, or the whole of any other credential value, masked as ********",
         "operationId": "listTimelineEvents",
         "tags": [
           "Timeline"
@@ -11369,7 +11629,7 @@
           },
           "group_id": {
             "type": "integer",
-            "description": "Group ID to assign cluster to"
+            "description": "Group ID to assign cluster to. A new cluster without one goes into the default group, which any caller with manage_connections may write to whether or not they can see a connection in it."
           },
           "name": {
             "type": "string",
@@ -14207,7 +14467,7 @@
           },
           "query": {
             "type": "string",
-            "description": "Query text"
+            "description": "Query text, cut to 65,536 characters, with passwords in known forms masked as ******** on a best-effort basis; a password in another form is returned as stored"
           },
           "queryid": {
             "type": "string",

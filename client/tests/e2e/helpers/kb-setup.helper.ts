@@ -141,6 +141,47 @@ export function kbContainerDbPath(dbFile: string): string {
 }
 
 /**
+ * Directory the `pgedge-ai-kb-<provider>-<model>` RPM package installs its
+ * database into (see the pgedge-ai-kb package and rpm-kb-package.spec). In
+ * RPM mode the workbench container already carries this path, so the
+ * database is referenced in place rather than bind-mounted.
+ */
+export const RPM_KB_DIR = '/usr/share/pgedge/pgedge-ai-kb';
+
+/**
+ * Build the {@link KbResult} for an RPM-mode run.
+ *
+ * Docker mode fetches the database to a host directory bind-mounted at
+ * {@link KB_CONTAINER_DIR}; RPM mode instead installs the model-specific
+ * package, landing the database at `RPM_KB_DIR/<dbFile>`. Returning a
+ * KbResult here lets {@link buildServerKnowledgebaseBlock} point the
+ * generated `knowledgebase.database_path` at that model-specific file, so
+ * the server uses it instead of its stale hard-coded default — and instead
+ * of the generic base `kb.db` the older base package also installs.
+ *
+ * Returns null when the KB should stay inactive (AI disabled, or no/unknown
+ * E2E_EMBEDDING_MODEL), mirroring {@link setupKnowledgebase}.
+ */
+export function resolveRpmKbResult(
+    aiEnabled: boolean,
+    model: string | undefined,
+): KbResult | null {
+    if (!aiEnabled) {
+        return null;
+    }
+    const pkg = resolveKbPackage(model);
+    if (!pkg) {
+        return null;
+    }
+    return {
+        provider: pkg.provider,
+        model: (model ?? '').trim(),
+        dbFile: pkg.dbFile,
+        containerDbPath: `${RPM_KB_DIR}/${pkg.dbFile}`,
+    };
+}
+
+/**
  * Build the server-format `knowledgebase:` YAML block for a selected KB.
  *
  * The keys map 1:1 onto config.KnowledgebaseConfig

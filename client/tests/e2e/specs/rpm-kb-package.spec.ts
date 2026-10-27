@@ -94,30 +94,32 @@ test.describe('RPM Knowledge Base Package', () => {
             .filter((line) => line.length > 0);
 
         // -------------------------------------------------------
-        // Step 2: Assert exactly one .db file is present
+        // Step 2: Assert the selected model's kb file is present
         // -------------------------------------------------------
+        // The model-specific package (pgedge-ai-kb-<provider>-<model>) must
+        // install its database. We assert that file exists rather than that
+        // it is the ONLY .db present: current RPM sets also co-install the
+        // generic base `kb.db` from the older `pgedge-ai-kb` package, so more
+        // than one .db can legitimately appear. An upcoming RPM drops that
+        // base co-install; until then the server is pointed explicitly at the
+        // model file (see buildServerKnowledgebaseBlock), so its mere
+        // presence is the property this test needs to guarantee.
+        const targetDb = dbFiles.find(
+            (f) => path.basename(f) === expectedFile,
+        );
         expect(
-            dbFiles,
-            `Expected exactly 1 .db file in ${KB_DIR}, ` +
-            `but found ${dbFiles.length}: ${dbFiles.join(', ')}`,
-        ).toHaveLength(1);
+            targetDb,
+            `Expected kb file "${expectedFile}" for model "${embeddingModel}" ` +
+            `in ${KB_DIR}, but found: ${dbFiles.join(', ') || '(none)'}`,
+        ).toBeDefined();
 
         // -------------------------------------------------------
-        // Step 3: Assert the filename matches the expected file
+        // Step 3: Assert file permissions are 644
         // -------------------------------------------------------
-        const actualFilename = path.basename(dbFiles[0]);
-        expect(
-            actualFilename,
-            `Expected kb file "${expectedFile}" for model "${embeddingModel}", ` +
-            `but found "${actualFilename}"`,
-        ).toBe(expectedFile);
-
-        // -------------------------------------------------------
-        // Step 4: Assert file permissions are 644
-        // -------------------------------------------------------
+        const actualFilename = path.basename(targetDb!);
         const statOutput = execSync(
             `docker compose -f ${RPM_COMPOSE_FILE} exec -T workbench ` +
-            `stat -c '%a' ${dbFiles[0]}`,
+            `stat -c '%a' ${targetDb}`,
             { cwd: E2E_DIR, encoding: 'utf-8', env: COMPOSE_ENV },
         ).trim();
 

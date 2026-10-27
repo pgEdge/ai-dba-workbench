@@ -22,6 +22,7 @@ import { setupWorkbenchDocker, createAdminUserDocker } from './setup/workbench-d
 import { setupWorkbenchRPM, createAdminUserRPM } from './setup/workbench-rpm';
 import {
     setupKnowledgebase,
+    resolveRpmKbResult,
     buildServerKnowledgebaseBlock,
     type KbResult,
 } from '../helpers/kb-setup.helper';
@@ -86,10 +87,25 @@ async function globalSetup(_config: FullConfig): Promise<void> {
         repoChannel: e2eConfig.repoChannel,
     });
 
+    // RPM mode ships its own KB via the pgedge-ai-kb-<provider>-<model>
+    // package (setupKnowledgebase returns null for it), so resolve the
+    // in-container database path here. This makes the generated server
+    // config point knowledgebase.database_path at the model-specific file
+    // (e.g. kb-gemini-gemini-embedding-001.db) rather than the server's
+    // stale default or the generic base kb.db the base package also installs.
+    const effectiveKbResult =
+        kbResult ??
+        (e2eConfig.installMode === 'rpm'
+            ? resolveRpmKbResult(
+                  LLM_CONFIG.enabled,
+                  process.env['E2E_EMBEDDING_MODEL'],
+              )
+            : null);
+
     // -------------------------------------------------------
     // 0c. Generate configs (LLM injection + config/generated/)
     // -------------------------------------------------------
-    generateE2EConfigs(e2eDir, kbResult);
+    generateE2EConfigs(e2eDir, effectiveKbResult);
 
     // -------------------------------------------------------
     // 1. Start workbench stack (mode-specific)

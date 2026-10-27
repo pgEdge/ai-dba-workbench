@@ -19,6 +19,7 @@ import { ReplicationHelper } from '../../helpers/replication.helper';
 import { MonitoringPage } from '../../pages/MonitoringPage';
 import { ServerNavigatorPage } from '../../pages/ServerNavigatorPage';
 import { ChatPage } from '../../pages/ChatPage';
+import { AI_PROVIDER_LIMIT_PATTERN } from '../../helpers/ai.helper';
 import {
     ensureClusterAndPrimary,
     primeSystemMetrics,
@@ -85,6 +86,7 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
     search_knowledgebase: 'Searching knowledgebase',
     list_connections: 'Listing connections',
     execute_explain: 'Running EXPLAIN',
+    describe_datastore: 'Examining datastore sources',
     query_datastore: 'Querying datastore',
     read_resource: 'Reading resource',
     generate_embedding: 'Generating embedding',
@@ -199,6 +201,16 @@ function expectSuccessContains(
     name: string,
     substrings: string[],
 ): void {
+    // A provider usage/rate limit (e.g. "voyage (429)") is environmental,
+    // not a tool defect: skip rather than hard-fail, mirroring how the chat
+    // and analysis paths treat the same condition (skipIfAiProviderLimited /
+    // getChatResponseOrSkip).
+    if (result.isError && AI_PROVIDER_LIMIT_PATTERN.test(result.text ?? '')) {
+        test.skip(
+            true,
+            'AI provider usage/rate limit reached — environmental, not a defect',
+        );
+    }
     expect(
         result.isError,
         `${name}: tool must not report isError — tool text: ${result.text}`,
@@ -683,25 +695,69 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
         chatSignature: /baseline/i,
     },
 
+    describe_datastore: {
+        // describe_datastore (PR #638) lists the sources query_datastore can
+        // read, or one source's columns. With no arguments it returns the
+        // deterministic configuration sources (connections, alert_rules, ...)
+        // plus the discovered metric sources, under a "Datastore sources (N):"
+        // header, followed by the scoping-rules legend. See
+        // server/src/internal/tools/describe_datastore.go.
+        isEmbeddingTool: false,
+        runContract: async (ctx) => {
+            const res = await ctx.api.callMcpTool(
+                'describe_datastore',
+                {},
+                { cookie: ctx.adminCookie },
+            );
+            expectSuccessContains(res, 'describe_datastore', [
+                'Datastore sources (',
+                'source\tkind\ttime_column\tscoping\tdescription',
+                'connections',
+                'alert_rules',
+                'Scoping rules:',
+            ]);
+        },
+        buildChatPrompt: async () =>
+            'Using the describe_datastore tool, list the sources the ' +
+            'query_datastore tool can read from the monitoring datastore.',
+        chatSignature: /source|datastore/i,
+    },
+
     query_datastore: {
+        // query_datastore (PR #638) is a STRUCTURED-query tool: it no longer
+        // accepts SQL and builds the query itself from source/columns/filters.
+        // Ask for a few columns of the "connections" configuration source,
+        // scoped to the primary connection; the superuser can read every
+        // connection, so that row is returned deterministically. The response
+        // is "Datastore Query: <source>" then a "Results (rows 1-N):" TSV
+        // whose header is the requested column names. See
+        // server/src/internal/tools/query_datastore.go.
         isEmbeddingTool: false,
         runContract: async (ctx) => {
             const res = await ctx.api.callMcpTool(
                 'query_datastore',
-                { query: 'SELECT 1 AS one' },
+                {
+                    source: 'connections',
+                    columns: ['id', 'name', 'host', 'port'],
+                    connection_ids: [ctx.connId],
+                },
                 { cookie: ctx.adminCookie },
             );
             expectSuccessContains(res, 'query_datastore', [
-                'Datastore Query',
-                'SQL Query:',
-                'Results (1 rows):',
-                'one',
+                'Datastore Query: connections',
+                'Results (rows 1-',
+                'id\tname\thost\tport',
+                PRIMARY_SERVER.name,
             ]);
         },
-        buildChatPrompt: async () =>
-            'Run the SQL query "SELECT 1 AS one" against the monitoring ' +
-            'datastore (the ai_workbench store) and show the result.',
-        chatSignature: /\bone\b|datastore/i,
+        buildChatPrompt: async (ctx) =>
+            'Using the query_datastore tool, query the "connections" source ' +
+            `of the monitoring datastore for connection ${ctx.connId} and ` +
+            'show its name, host and port.',
+        chatSignature: new RegExp(
+            `${escapeRegExp(PRIMARY_SERVER.name)}|datastore`,
+            'i',
+        ),
     },
 
     get_blackouts: {

@@ -220,10 +220,15 @@ test.describe('Server Monitoring Dashboard', () => {
             // exists and regardless of role. Use getByLabel() to match it.
             // Values will be "--" when system_stats is not installed, but
             // the tiles are always rendered.
+            // The Disk Usage tile and its chart append the selected mount
+            // point when system_stats reports a real filesystem (e.g.
+            // "Disk Usage (/var/lib/postgresql)"), so an optional parenthetical
+            // suffix sits between the label and the KpiTile's ": value". With
+            // no mount the suffix is empty, so the pattern matches both.
             const kpiLabels: RegExp[] = [
                 /^CPU Usage:/i,
                 /^Memory Usage:/i,
-                /^Disk Usage:/i,
+                /^Disk Usage(?: \([^)]*\))?:/i,
                 /^Load Average:/i,
             ];
             for (const kpiLabel of kpiLabels) {
@@ -236,16 +241,21 @@ test.describe('Server Monitoring Dashboard', () => {
             // Verify all five chart panel titles are visible.
             // ChartPanel always renders its title Typography regardless of
             // whether system_stats data is present.
-            const chartTitles = [
+            // The disk chart title is "Disk Space Over Time" plus the selected
+            // mount point when one is reported, so match it with a pattern
+            // rather than exact text; the rest are stable literals.
+            const chartTitles: (string | RegExp)[] = [
                 'CPU Usage Over Time',
                 'Memory Usage Over Time',
-                'Disk Space',
+                /^Disk Space Over Time(?: \([^)]*\))?$/,
                 'Load Average Over Time',
                 'Network I/O',
             ];
             for (const chartTitle of chartTitles) {
                 await expect(
-                    page.getByText(chartTitle, { exact: true }),
+                    typeof chartTitle === 'string'
+                        ? page.getByText(chartTitle, { exact: true })
+                        : page.getByText(chartTitle),
                     `Chart panel title "${chartTitle}" should be visible`,
                 ).toBeVisible({ timeout: 10_000 });
             }

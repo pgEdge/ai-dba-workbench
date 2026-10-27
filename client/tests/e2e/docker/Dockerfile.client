@@ -22,8 +22,23 @@ RUN npm install -g npm@11
 # The macOS package-lock.json omits linux/arm64 optional packages
 # (npm bug github.com/npm/cli/issues/4828); deleting it before
 # install ensures npm resolves the correct platform binaries.
+#
+# That install still intermittently misses Vite 8's rolldown native
+# binding (the same npm optional-dependency bug), which fails `vite build`
+# non-deterministically — exactly the kind of coin-flip that breaks a
+# fresh image build. Verify the binding actually loads and reinstall once
+# if it is absent, so the build is reliable; if it is still missing after
+# the reinstall, fail loudly rather than proceeding to a broken build.
 COPY client/ ./
-RUN rm -rf node_modules package-lock.json && npm install
+RUN set -eux; \
+    rm -rf node_modules package-lock.json; \
+    npm install --no-audit --no-fund; \
+    if ! node -e "require('rolldown')" >/dev/null 2>&1; then \
+        echo "rolldown native binding missing after install — reinstalling"; \
+        rm -rf node_modules; \
+        npm install --no-audit --no-fund; \
+        node -e "require('rolldown')"; \
+    fi
 
 # Build the production bundle
 RUN npm run build

@@ -41,9 +41,6 @@ const TARGET_PROBES = [
 /** Lowered collection interval, in seconds. */
 const FAST_INTERVAL_SECONDS = 5;
 
-/** Times the marker query is executed; every layer must agree on this. */
-const MARKER_RUNS = 12;
-
 /**
  * Numeric comparison tolerances. The CI host is effectively idle, so
  * system-resource values are stable across the few seconds separating
@@ -88,7 +85,10 @@ function latestSeriesValue(
         return null;
     }
     for (let i = found.data.length - 1; i >= 0; i--) {
-        if (found.data[i].value !== 0) {
+        // Skip null buckets (the current, still-incomplete bucket
+        // aggregates to null) as well as empty (0) ones, so the latest
+        // real sample is returned rather than a trailing null.
+        if (found.data[i].value !== null && found.data[i].value !== 0) {
             return found.data[i].value;
         }
     }
@@ -154,7 +154,19 @@ test.describe('Cluster Stats Verification', () => {
     // identifier and short, so it lands within the 40-char aria-label the
     // GUI row exposes.
     const MARKER = `e2emk_${randomBytes(4).toString('hex')}`;
-    const MARKER_QUERY = `SELECT count(*) FROM ${MARKER}`;
+    // CROSS JOIN the 1-row marker table against a generate_series so the
+    // SELECT has a non-trivial total_exec_time and ranks by cost on the
+    // top-queries leaderboard, rather than last like a bare `SELECT count(*)`
+    // on a 1-row table. 500k rows keeps each run fast (~20-40ms) so the
+    // sustained background loop (see the Top Queries section below) can run
+    // many executions per 5s collection interval. The query is a pure,
+    // read-only SELECT (no volatile functions such as pg_sleep), so it
+    // passes the same read-only query_database path, and the marker table
+    // identifier survives verbatim in the pg_stat_statements normalised text
+    // (only literals are parameterised).
+    const MARKER_QUERY =
+        `SELECT count(*) FROM ${MARKER} ` +
+        'CROSS JOIN generate_series(1, 500000)';
 
     let adminCookie: string;
     let primaryConnId: number;
@@ -176,6 +188,13 @@ test.describe('Cluster Stats Verification', () => {
 
         const monitoring = new MonitoringPage(page);
         const serverNav = new ServerNavigatorPage(page);
+
+        // Background marker-load state. Started after the collector restart
+        // and stopped in the finally around the Top Queries verification, so
+        // the marker keeps a positive window delta on the leaderboard while
+        // both the API and the GUI read it.
+        let keepMarkerLoad = false;
+        let markerLoad: Promise<void> = Promise.resolve();
 
         // ----------------------------------------------------------
         // Setup: cluster, primary server, and connection id
@@ -202,7 +221,17 @@ test.describe('Cluster Stats Verification', () => {
         // Enable features: fast probes, extensions, workload
         // ----------------------------------------------------------
         await test.step('Enable target probes and lower their collection interval', async () => {
-            const configs = await api.getProbeConfigs(adminCookie);
+            // Request the CONNECTION-SCOPED (server-scope) probe-config rows
+            // by passing the connection id. The collector schedules each
+            // probe from the server-scope row, not the global one, so
+            // lowering the global interval has no effect; without the
+            // connection id pg_stat_statements keeps its 300s server-scope
+            // default and the marker is only snapshotted long after the
+            // collection wait below.
+            const configs = await api.getProbeConfigs(
+                adminCookie,
+                primaryConnId,
+            );
             for (const probeName of TARGET_PROBES) {
                 const cfg = configs.find((c) => c.name === probeName);
                 expect(
@@ -216,7 +245,7 @@ test.describe('Cluster Stats Verification', () => {
             }
         });
 
-        await test.step('Create marker table and generate a known workload', async () => {
+        await test.step('Create marker table and reset pg_stat_statements', async () => {
             // Ensure the monitoring extensions and the per-run marker
             // table exist on the primary. This runs as the postgres
             // superuser (docker exec psql), because the MCP query_database
@@ -232,7 +261,7 @@ test.describe('Cluster Stats Verification', () => {
                 `CREATE TABLE ${MARKER} (n int); ` +
                 `INSERT INTO ${MARKER} VALUES (1); ` +
                 // Reset pg_stat_statements AFTER the DDL so the marker
-                // table name only survives in the workload SELECT below.
+                // table name only survives in the sustained marker SELECT.
                 // Otherwise the DROP/CREATE/INSERT statements (each with
                 // calls=1) also contain the table name and the
                 // marker-row lookup could pick one of those instead of
@@ -240,17 +269,6 @@ test.describe('Cluster Stats Verification', () => {
                 // query_database tool cannot (read-only transaction).
                 'SELECT pg_stat_statements_reset();',
             );
-
-            // Drive the workload through the app's query_database path
-            // (a plain SELECT is permitted by the read-only transaction),
-            // so it is recorded and collected exactly like real traffic.
-            for (let i = 0; i < MARKER_RUNS; i++) {
-                await api.queryDatabase(
-                    adminCookie,
-                    primaryConnId,
-                    MARKER_QUERY,
-                );
-            }
         });
 
         await test.step('Restart the collector to pick up the new config', async () => {
@@ -260,25 +278,6 @@ test.describe('Cluster Stats Verification', () => {
         // ----------------------------------------------------------
         // Wait for a real collection cycle to store the data
         // ----------------------------------------------------------
-        await test.step('Wait for the marker query to be collected and stored', async () => {
-            await expect(async () => {
-                const res = await api.getTopQueries(adminCookie, {
-                    connectionId: primaryConnId,
-                    limit: 100,
-                });
-                const row = res.rows.find((r) => r.query.includes(MARKER));
-                expect(
-                    row,
-                    'Marker query should appear in stored top-queries',
-                ).toBeTruthy();
-                expect(
-                    row!.calls,
-                    'Marker call count should equal the number of executions',
-                ).toBe(MARKER_RUNS);
-                expect(row!.database_name).toBe(PRIMARY_SERVER.db);
-            }).toPass({ timeout: 150_000, intervals: [5_000] });
-        });
-
         await test.step('Wait for system_stats samples to be collected and stored', async () => {
             // The server-scoped pg_sys_* probes have no dimension columns,
             // so /api/v1/metrics/latest cannot serve them; confirm the
@@ -303,64 +302,120 @@ test.describe('Cluster Stats Verification', () => {
         });
 
         // ----------------------------------------------------------
-        // TOP QUERIES: GUI vs API vs stored table
+        // TOP QUERIES: sustained-load leaderboard, GUI vs API vs stored
         // ----------------------------------------------------------
-        await test.step('Verify Top Queries GUI matches the API and the stored table', async () => {
-            await selectPrimaryServer(page, monitoring, serverNav);
-            await monitoring.expandSection('Monitoring');
-            await monitoring.expandSection('Top Queries');
-            await monitoring.waitForTopQueriesLoad();
+        // The /api/v1/metrics/top-queries endpoint is a WINDOWED-DELTA
+        // leaderboard (see buildTopQueriesSQL in perf_summary_handlers.go):
+        // the reported calls/total_exec_time are the summed differences
+        // between consecutive collector snapshots, not a cumulative reading.
+        // A queryid that is collected but not EXECUTED during the window has
+        // a zero call delta and falls out of the result, so a one-time burst
+        // disappears once collection catches up. Drive the marker
+        // continuously in the background so every 5s snapshot shows a
+        // positive delta and the marker stays on the leaderboard for both the
+        // API read and the GUI (which auto-refreshes every 30s). The finally
+        // block always stops the loop, so a thrown assertion cannot leak it.
+        keepMarkerLoad = true;
+        markerLoad = (async (): Promise<void> => {
+            while (keepMarkerLoad) {
+                await api
+                    .queryDatabase(adminCookie, primaryConnId, MARKER_QUERY)
+                    .catch(() => undefined);
+                await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+        })();
 
-            // Read the GUI row (poll: the marker sorts to the top by
-            // total_exec_time thanks to pg_sleep, so it lands on page 1).
-            let guiRow!: Awaited<
-                ReturnType<MonitoringPage['readTopQueryRow']>
-            >;
-            await expect(async () => {
-                const row = monitoring.getTopQueryRowByText(MARKER).first();
-                await expect(
-                    row,
-                    'Marker query row should be visible in the GUI',
-                ).toBeVisible({ timeout: 5_000 });
-                guiRow = await monitoring.readTopQueryRow(row);
-                expect(guiRow.query).toContain(MARKER);
-            }).toPass({ timeout: 60_000, intervals: [3_000] });
-
-            // API row (exclude_collector mirrors the GUI's default toggle).
-            const apiRes = await api.getTopQueries(adminCookie, {
-                connectionId: primaryConnId,
-                limit: 100,
-                excludeCollector: true,
+        try {
+            await test.step('Wait for the marker query to surface on the leaderboard', async () => {
+                await expect(async () => {
+                    const res = await api.getTopQueries(adminCookie, {
+                        connectionId: primaryConnId,
+                        limit: 100,
+                    });
+                    const row = res.rows.find((r) =>
+                        r.query.includes(MARKER),
+                    );
+                    expect(
+                        row,
+                        'Marker query should surface on the top-queries leaderboard',
+                    ).toBeTruthy();
+                    // Windowed delta, not a cumulative total: assert positive.
+                    expect(
+                        row!.calls,
+                        'Marker window-delta call count should be positive',
+                    ).toBeGreaterThan(0);
+                    expect(row!.database_name).toBe(PRIMARY_SERVER.db);
+                }).toPass({ timeout: 150_000, intervals: [5_000] });
             });
-            const apiRow = apiRes.rows.find((r) => r.query.includes(MARKER));
-            expect(
-                apiRow,
-                'Marker query should be present in the top-queries API',
-            ).toBeTruthy();
 
-            // Stored ground truth: the marker's calls at the latest
-            // collection snapshot for this connection.
-            const storedCallsRaw = await store.queryScalar(
-                'SELECT calls FROM metrics.pg_stat_statements ' +
-                `WHERE connection_id = ${primaryConnId} ` +
-                `AND query LIKE '%${MARKER}%' ` +
-                'AND collected_at = (SELECT MAX(collected_at) ' +
-                'FROM metrics.pg_stat_statements ' +
-                `WHERE connection_id = ${primaryConnId})`,
-            );
-            expect(
-                storedCallsRaw,
-                'Marker row should exist in metrics.pg_stat_statements',
-            ).not.toBeNull();
-            const storedCalls = Number.parseInt(storedCallsRaw!, 10);
+            await test.step('Verify Top Queries GUI matches the API and the stored table', async () => {
+                await selectPrimaryServer(page, monitoring, serverNav);
+                await monitoring.expandSection('Monitoring');
+                await monitoring.expandSection('Top Queries');
+                await monitoring.waitForTopQueriesLoad();
 
-            // Assertions: GUI == API == stored, and all equal MARKER_RUNS.
-            expect(guiRow.database).toBe(PRIMARY_SERVER.db);
-            expect(guiRow.query).toContain(MARKER);
-            expect(guiRow.calls).toBe(apiRow!.calls);
-            expect(apiRow!.calls).toBe(storedCalls);
-            expect(guiRow.calls).toBe(MARKER_RUNS);
-        });
+                // Poll the GUI: sustained background load keeps the marker on
+                // the windowed leaderboard, and the dashboard auto-refreshes
+                // every 30s, so the row surfaces within a couple of refreshes.
+                let guiRow!: Awaited<
+                    ReturnType<MonitoringPage['readTopQueryRow']>
+                >;
+                await expect(async () => {
+                    const row = monitoring
+                        .getTopQueryRowByText(MARKER)
+                        .first();
+                    await expect(
+                        row,
+                        'Marker query row should be visible in the GUI',
+                    ).toBeVisible({ timeout: 5_000 });
+                    guiRow = await monitoring.readTopQueryRow(row);
+                    expect(guiRow.query).toContain(MARKER);
+                }).toPass({ timeout: 90_000, intervals: [3_000] });
+
+                // Fresh API read (exclude_collector mirrors the GUI toggle).
+                const apiRes = await api.getTopQueries(adminCookie, {
+                    connectionId: primaryConnId,
+                    limit: 100,
+                    excludeCollector: true,
+                });
+                const apiRow = apiRes.rows.find((r) =>
+                    r.query.includes(MARKER),
+                );
+                expect(
+                    apiRow,
+                    'Marker query should be present in the top-queries API',
+                ).toBeTruthy();
+
+                // Stored ground truth: the marker's cumulative row exists in
+                // metrics.pg_stat_statements. The stored table holds lifetime
+                // counters, so this is a presence check, not a comparison
+                // against the leaderboard's windowed delta.
+                const storedCallsRaw = await store.queryScalar(
+                    'SELECT calls FROM metrics.pg_stat_statements ' +
+                    `WHERE connection_id = ${primaryConnId} ` +
+                    `AND query LIKE '%${MARKER}%' ` +
+                    'AND collected_at = (SELECT MAX(collected_at) ' +
+                    'FROM metrics.pg_stat_statements ' +
+                    `WHERE connection_id = ${primaryConnId})`,
+                );
+                expect(
+                    storedCallsRaw,
+                    'Marker row should exist in metrics.pg_stat_statements',
+                ).not.toBeNull();
+
+                // The GUI reads the same windowed-delta leaderboard as the
+                // API, so both show the marker with a positive delta while
+                // load flows. The two reads sample different window instants,
+                // so assert presence and positivity, not exact equality.
+                expect(guiRow.database).toBe(PRIMARY_SERVER.db);
+                expect(guiRow.query).toContain(MARKER);
+                expect(guiRow.calls).toBeGreaterThan(0);
+                expect(apiRow!.calls).toBeGreaterThan(0);
+            });
+        } finally {
+            keepMarkerLoad = false;
+            await markerLoad;
+        }
 
         // ----------------------------------------------------------
         // SYSTEM STATS: GUI KPI tiles vs served vs stored

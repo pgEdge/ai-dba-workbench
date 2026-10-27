@@ -279,7 +279,13 @@ export class MonitoringPage extends BasePage {
      * getByLabel matches it whether or not the tile is clickable.
      */
     getKpiTile(label: string): Locator {
-        return this.page.getByLabel(new RegExp(`^${escapeRegExp(label)}:`));
+        // Some KPI tiles append a parenthetical to the label before the
+        // colon (e.g. "Disk Usage (/var/lib/postgresql):" — the selected
+        // mount point), so allow an optional " (...)" segment. Labels
+        // without one still match.
+        return this.page.getByLabel(
+            new RegExp(`^${escapeRegExp(label)}(?: \\([^)]*\\))?:`),
+        );
     }
 
     /**
@@ -296,15 +302,22 @@ export class MonitoringPage extends BasePage {
         const aria =
             (await this.getKpiTile(label).getAttribute('aria-label')) ?? '';
         const rest = aria
-            .replace(new RegExp(`^${escapeRegExp(label)}:\\s*`), '')
+            .replace(
+                new RegExp(`^${escapeRegExp(label)}(?: \\([^)]*\\))?:\\s*`),
+                '',
+            )
             .trim();
 
         if (rest === '' || rest.startsWith('--')) {
             return { raw: rest, value: null, unit: null };
         }
 
-        // rest looks like "12.3 %", "0.42", or "1,234 MB".
-        const match = rest.match(/^(-?[\d,]*\.?\d+)\s*(\S.*)?$/);
+        // rest looks like "12.3 %", "0.42", "1,234 MB", or a value with a
+        // trailing annotation the GUI appends, e.g.
+        // "45.2 %, 13.8 GB available (est.)". Capture only the leading unit
+        // token (up to the first space or comma) so the annotation does not
+        // leak into `unit`; the full text is still available as `raw`.
+        const match = rest.match(/^(-?[\d,]*\.?\d+)\s*([^\s,]+)?/);
         if (!match) {
             return { raw: rest, value: null, unit: null };
         }

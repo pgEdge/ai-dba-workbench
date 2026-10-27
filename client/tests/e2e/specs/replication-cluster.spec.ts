@@ -130,7 +130,11 @@ async function addServer(page: Page, cfg: ServerConfig): Promise<void> {
         // Fill connection details
         // Use getByRole for Name to avoid matching Username (substring issue)
         await page.getByRole('textbox', { name: 'Name', exact: true }).fill(cfg.name);
-        await page.getByLabel('Host').fill(cfg.host);
+        // Exact role match for Host: the monitoring panel behind the dialog
+        // renders a "Disk Usage (/etc/hostname): …" KPI tile and a mount-point
+        // selector whose "/etc/hostname" value both contain "host", so a loose
+        // getByLabel('Host') matches three elements (strict-mode violation).
+        await page.getByRole('textbox', { name: 'Host', exact: true }).fill(cfg.host);
         await page.getByLabel('Port').fill(String(cfg.port));
         await page.getByLabel('Maintenance Database').fill(cfg.db);
         await page.getByLabel('Username').fill(cfg.user);

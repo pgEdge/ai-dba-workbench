@@ -190,12 +190,31 @@ export class AnalysisDialog {
     ): Promise<RunQueryResult> {
         const dialog = this.root();
 
-        // Click the first Run button (IconButton wrapping PlayArrowIcon).
+        // Click the first Run button (IconButton wrapping PlayArrowIcon). The
+        // block validates its SQL client-side on mount, disabling Run behind a
+        // "Validating query" spinner until the EXPLAIN check settles, so wait
+        // that out before clicking.
         const runButton = dialog
             .locator('[data-testid="PlayArrowIcon"]')
             .first()
             .locator('xpath=ancestor::button[1]');
         await expect(runButton).toBeVisible({ timeout });
+        await expect(dialog.getByLabel('Validating query'))
+            .toHaveCount(0, { timeout })
+            .catch(() => undefined);
+
+        // A block that failed validation keeps Run disabled behind a
+        // "Run anyway" escape hatch. That is the product refusing to run SQL
+        // that did not pass EXPLAIN, not a defect: surface the validation
+        // message as the error rather than hanging on a disabled button.
+        if (!(await runButton.isEnabled().catch(() => false))) {
+            const validationError = await dialog
+                .locator('[data-testid="sql-validation-error"]')
+                .first()
+                .innerText()
+                .catch(() => null);
+            return { ok: false, rowCount: null, error: validationError };
+        }
         await runButton.click();
 
         // A write-statement confirmation may appear. NEVER execute it — the
@@ -253,9 +272,15 @@ export class AnalysisDialog {
         const total = await runIcons.count();
 
         for (let i = 0; i < total; i++) {
-            // No query should be mid-run, so the PlayArrowIcon set (and the
-            // nth index) is stable before we pick the next block.
+            // No query should be mid-run OR mid-validation, so the
+            // PlayArrowIcon set (and the nth index) is stable before we pick
+            // the next block. Each block now validates its SQL client-side on
+            // mount (an EXPLAIN check), swapping the PlayArrowIcon for a
+            // "Validating query" spinner and disabling Run until it settles.
             await expect(dialog.getByLabel('Running query'))
+                .toHaveCount(0, { timeout: perQueryTimeout })
+                .catch(() => undefined);
+            await expect(dialog.getByLabel('Validating query'))
                 .toHaveCount(0, { timeout: perQueryTimeout })
                 .catch(() => undefined);
 
@@ -263,7 +288,16 @@ export class AnalysisDialog {
                 .locator('[data-testid="PlayArrowIcon"]')
                 .nth(i)
                 .locator('xpath=ancestor::button[1]');
-            if (!(await btn.isVisible().catch(() => false))) {
+            // A block whose SQL fails client-side validation keeps its Run
+            // button DISABLED behind a "Run anyway" escape hatch (a
+            // `sql-validation-error` notice renders beneath it). That is the
+            // product deliberately refusing to run SQL that did not pass
+            // EXPLAIN, not a defect, so skip it exactly as a non-runnable $N
+            // template block (which renders no button) is skipped — running it
+            // anyway would only re-surface the same failure on execution. The
+            // validation spinner is already cleared above, so a still-disabled
+            // button is a settled validation failure, not a transient state.
+            if (!(await btn.isEnabled().catch(() => false))) {
                 continue;
             }
             await btn.scrollIntoViewIfNeeded().catch(() => undefined);

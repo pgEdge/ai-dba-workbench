@@ -300,13 +300,21 @@ test.describe('Primary Database Node', () => {
         });
 
         await test.step('Verify + acknowledge + restore via the GUI', async () => {
-            // Only this primary connection has an alert, and the StatusPanel
-            // is scoped to the selected server, so the single active row is
-            // unambiguous. We do NOT filter by the API title — the row shows
-            // a friendly-cased title, so the raw name never matches as text.
+            // The StatusPanel is scoped to the selected server, but the
+            // primary may carry MORE than one active alert: besides the
+            // connection_utilization alert this test generates, a real
+            // breach (e.g. "High Memory Usage" when the host sits above the
+            // default memory threshold) can fire naturally. Acking "the last
+            // active row" would then ack the wrong alert while we poll the
+            // generated one, which stays active. Scope every row lookup to
+            // the generated alert by its metric's leading token — the row
+            // renders a friendly-cased title (getFriendlyTitle) such as
+            // "Connection Utilization", of which "connection" is a stable,
+            // case-insensitive substring; the raw underscored name is not.
+            const alertTitleFilter = rule.metric_name.split(/[_.]/)[0];
             await selectPrimaryServer(page, monitoring, serverNav);
             await alerts.expandActive();
-            const row = alerts.getActiveAlertRow();
+            const row = alerts.getActiveAlertRow(alertTitleFilter);
             await expect(row, 'active alert row should render').toBeVisible({
                 timeout: 60_000,
             });
@@ -320,9 +328,12 @@ test.describe('Primary Database Node', () => {
                     connectionId: primaryConnId,
                 });
                 expect(apiAlerts.find((a) => a.id === alertId)?.status).toBe('acknowledged');
-            }).toPass({ timeout: 45_000, intervals: [2_000] });
+                // Ack propagation (GUI → API) can lag under full-run load; 45s
+                // was too tight across runs, so allow a longer, still-bounded
+                // window.
+            }).toPass({ timeout: 90_000, intervals: [2_000] });
 
-            const ackRow = alerts.getAcknowledgedAlertRow();
+            const ackRow = alerts.getAcknowledgedAlertRow(alertTitleFilter);
             await expect(ackRow, 'acknowledged row should render').toBeVisible({
                 timeout: 30_000,
             });

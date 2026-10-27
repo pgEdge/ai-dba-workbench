@@ -165,6 +165,24 @@ export interface MetricSeries {
     unit?: string;
 }
 
+/**
+ * The time-series envelope GET /api/v1/metrics/query answers with in its
+ * bucketed mode (mirrors `metrics.MetricsQueryResult` in
+ * server/src/internal/metrics/query.go). The named series moved under
+ * `series`; the window fields describe the range actually queried.
+ */
+export interface MetricsQueryResult {
+    probe_name: string;
+    connection_ids: number[];
+    time_range: string;
+    time_start: string;
+    time_end: string;
+    bucket_seconds: number;
+    buckets: number;
+    aggregation: string;
+    series: MetricSeries[];
+}
+
 /** Server capabilities from GET /api/v1/capabilities. */
 export interface CapabilitiesResponse {
     ai_enabled: boolean;
@@ -1053,12 +1071,16 @@ export class ApiHelper {
         if (params.metrics.length > 0) {
             sp.set('metrics', params.metrics.join(','));
         }
-        return this.request<MetricSeries[]>(
+        // The bucketed mode now answers with the MetricsQueryResult envelope
+        // rather than a bare array; the named series live under `series`.
+        // Unwrap it here so every caller keeps receiving MetricSeries[].
+        const result = await this.request<MetricsQueryResult>(
             'GET',
             `/api/v1/metrics/query?${sp.toString()}`,
             undefined,
             { cookie },
         );
+        return result.series ?? [];
     }
 
     // -----------------------------------------------------------

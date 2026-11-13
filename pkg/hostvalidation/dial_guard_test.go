@@ -59,8 +59,9 @@ func TestEmbeddedIPv4(t *testing.T) {
 }
 
 // TestGuardedDialContext_TranslatedMetadata checks that the floor holds
-// for the well-known NAT64 and SIIT forms of the metadata address under
-// a policy that permits everything, as allow_internal_networks does.
+// for the metadata and Azure WireServer addresses, and their mapped,
+// well-known NAT64, SIIT and 6to4 forms, under a policy that permits
+// everything, as allow_internal_networks does.
 func TestGuardedDialContext_TranslatedMetadata(t *testing.T) {
 	permitAll := func(string, net.IP) error { return nil }
 	dial := func(context.Context, string, string) (net.Conn, error) {
@@ -70,6 +71,11 @@ func TestGuardedDialContext_TranslatedMetadata(t *testing.T) {
 	for _, addr := range []string{
 		"[64:ff9b::a9fe:a9fe]:80",
 		"[::ffff:0:169.254.169.254]:80",
+		"168.63.129.16:80",
+		"168.63.129.16:32526",
+		"[::ffff:168.63.129.16]:80",
+		"[64:ff9b::a83f:8110]:80",
+		"[2002:a83f:8110::1]:80",
 	} {
 		_, err := GuardedDialContext(permitAll, nil, dial)(context.Background(), "tcp", addr)
 		if !errors.Is(err, ErrNoPermittedAddress) {
@@ -110,7 +116,7 @@ func TestLocalUseNAT64(t *testing.T) {
 
 	t.Run("metadata under every layout is refused", func(t *testing.T) {
 		for _, layout := range layouts {
-			for _, v4 := range []string{"169.254.169.254", "100.100.100.200", "169.254.0.1"} {
+			for _, v4 := range []string{"169.254.169.254", "100.100.100.200", "168.63.129.16", "169.254.0.1"} {
 				ip := localUseAddr(t, layout, v4)
 				if !IsAlwaysBlockedIP(ip) {
 					t.Errorf("IsAlwaysBlockedIP(%s) (%s under /%d) = false, want true", ip, v4, layout)
@@ -127,6 +133,10 @@ func TestLocalUseNAT64(t *testing.T) {
 			"64:ff9b:1:6464:64:c800::",   // 100.100.100.200 in the /48 layout
 			"64:ff9b:1:64:64:64c8::",     // 100.100.100.200 in the /56 layout
 			"64:ff9b:1:0:64:6464:c800:0", // 100.100.100.200 in the /64 layout
+			"64:ff9b:1::a83f:8110",       // 168.63.129.16 under 64:ff9b:1::/96
+			"64:ff9b:1:a83f:81:1000::",   // 168.63.129.16 in the /48 layout
+			"64:ff9b:1:a8:3f:8110::",     // 168.63.129.16 in the /56 layout
+			"64:ff9b:1:0:a8:3f81:1000:0", // 168.63.129.16 in the /64 layout
 			// A nonzero u-octet does not hide the /48 reading.
 			"64:ff9b:1:a9fe:ffa9:fe00::",
 		} {
@@ -254,6 +264,20 @@ func TestIsAlwaysBlockedIP(t *testing.T) {
 		{"fd00:ec2::22", false}, // adjacent to the metadata addresses
 		{"fd20:ce::253", false},
 		{"100.100.100.200", true},
+		{"::ffff:100.100.100.200", true},
+		{"::6464:64c8", true},
+		{"64:ff9b::6464:64c8", true},
+		{"2002:6464:64c8::1", true},
+		// Azure WireServer, in every form that embeds an IPv4 address.
+		{"168.63.129.16", true},
+		{"::ffff:168.63.129.16", true},
+		{"::ffff:0:168.63.129.16", true},
+		{"::a83f:8110", true},
+		{"64:ff9b::a83f:8110", true},
+		{"2002:a83f:8110::1", true},
+		{"168.63.129.15", false}, // adjacent to WireServer
+		{"168.63.129.17", false},
+		{"64:ff9b::a83f:8111", false},
 		// Ranges a monitored connection may legitimately use.
 		{"127.0.0.1", false},
 		{"::1", false},

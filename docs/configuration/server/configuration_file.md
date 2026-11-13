@@ -225,13 +225,16 @@ lets the server connect to an unspecified, link-local or cloud metadata
 address, and a save request that supplies such a `host` or `hostaddr` is
 refused; see
 [Checking Addresses at Connect Time](#checking-addresses-at-connect-time).
-That refusal also covers an address in `::/96`, `::ffff:0:0:0/96`,
-`64:ff9b::/96` or `2002::/16` that embeds an unspecified, link-local or cloud
-metadata IPv4 address. For an address in the local-use NAT64 prefix
-`64:ff9b:1::/48`, the server reads the IPv4 address at every RFC 6052 offset
-that a sub-prefix of the /48 can use (/48, /56, /64 and /96), and refuses the
-address if any reading is in `169.254.0.0/16` or is `100.100.100.200`. Zero,
-private and public readings pass this refusal, so an ordinary server such as
+The cloud metadata addresses are the link-local ranges together with
+`fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254`, `100.100.100.200` and the
+Azure WireServer address `168.63.129.16`. That refusal also covers an address
+in `::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96` or `2002::/16` that embeds an
+unspecified, link-local or cloud metadata IPv4 address. For an address in the
+local-use NAT64 prefix `64:ff9b:1::/48`, the server reads the IPv4 address at
+every RFC 6052 offset that a sub-prefix of the /48 can use (/48, /56, /64 and
+/96), and refuses the address if any reading is in `169.254.0.0/16` or is
+`100.100.100.200` or `168.63.129.16`. Zero, private and public readings pass
+this refusal, so an ordinary server such as
 `64:ff9b:1::c633:6407` still connects wherever `allow_internal_networks` or
 `allowed_hosts` permits it. Reading every offset occasionally refuses a
 legitimate destination: an IPv4 address of the form x.169.254.y behind a /48

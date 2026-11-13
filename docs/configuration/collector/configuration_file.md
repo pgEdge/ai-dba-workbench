@@ -273,12 +273,13 @@ collector refuses only the following fixed set of addresses:
 - The IPv4 link-local multicast range `224.0.0.0/24` and every IPv6 multicast
   address of link-local scope, such as `ff02::1`.
 - The cloud metadata addresses `fd00:ec2::254`, `fd00:ec2::23`,
-  `fd20:ce::254` and `100.100.100.200`.
+  `fd20:ce::254` and `100.100.100.200`, and the Azure WireServer address
+  `168.63.129.16`.
 - An address in `::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96` or `2002::/16`
   that embeds one of these IPv4 addresses.
 - An address in the local-use NAT64 prefix `64:ff9b:1::/48` whose IPv4
   address, read at any RFC 6052 offset within the prefix, is in
-  `169.254.0.0/16` or is `100.100.100.200`.
+  `169.254.0.0/16` or is `100.100.100.200` or `168.63.129.16`.
 
 The collector allows loopback and private addresses, because a collector
 routinely monitors servers on the same host or network. The server refuses

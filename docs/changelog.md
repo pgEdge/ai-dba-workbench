@@ -662,6 +662,14 @@ project adheres to
   cause. A wrong host or port therefore takes 10 seconds to report.
   (#850)
 
+- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
+  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
+  target for monitored connections, notification deliveries and test
+  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
+  The address is public, so it passed the internal network check; it
+  now joins the always-refused cloud metadata addresses, together with
+  the IPv6 forms that embed it.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

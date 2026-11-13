@@ -12,6 +12,7 @@ package database
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -887,6 +888,14 @@ func buildMonitoredConnectionParams(conn MonitoredConnection, databaseName strin
 	if err := checkMonitoredSSLPaths(conn, sslCertDir); err != nil {
 		return nil, err
 	}
+	// A half pair would connect with no client certificate at all,
+	// because addMonitoredSSLParams then sets sslcertmode=disable, so it
+	// is refused rather than silently dropping the one the user chose.
+	// The error names the fields but no path.
+	if err := connstring.CheckClientCertPair(nullString(conn.SSLCert), nullString(conn.SSLKey)); err != nil {
+		logger.Errorf("Connection %d: refusing a client certificate without its key, or a key without its certificate", conn.ID)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMonitoredConnString, err)
+	}
 	addMonitoredSSLParams(params, conn)
 
 	// Set application name to identify monitoring connections
@@ -970,4 +979,12 @@ func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if connstring.NeedsSSLCertModeDisable(params["sslcert"], params["sslkey"]) {
 		params[connstring.SSLCertModeKey] = connstring.SSLCertModeDisable
 	}
+}
+
+// nullString returns the value of v, or "" when it is NULL.
+func nullString(v sql.NullString) string {
+	if v.Valid {
+		return v.String
+	}
+	return ""
 }

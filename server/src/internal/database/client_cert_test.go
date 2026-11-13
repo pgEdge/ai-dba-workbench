@@ -16,15 +16,18 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/connstring"
 )
 
 // certDER returns the DER bytes of the PEM certificate at path.
@@ -94,12 +97,40 @@ func clientCertConn(host string, port int, certPath, keyPath string) *MonitoredC
 	return conn
 }
 
+// useHomeCertService writes a connection service file that names the
+// certificate and key from ~/.postgresql under the temporary HOME, and
+// asks for them with sslcertmode=require, then points PGSERVICEFILE and
+// PGSERVICE at it, as the service account's environment could.
+func useHomeCertService(t *testing.T) {
+	t.Helper()
+	home := os.Getenv("HOME")
+	path := filepath.Join(sslTestDir(t), "pg_service.conf")
+	data := "[monitor]\nsslcert=" + filepath.Join(home, ".postgresql", "postgresql.crt") +
+		"\nsslkey=" + filepath.Join(home, ".postgresql", "postgresql.key") +
+		"\nsslcertmode=require\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PGSERVICEFILE", path)
+	t.Setenv("PGSERVICE", "monitor")
+
+	// Only the service file sets sslcertmode, so this shows pgx reads it.
+	control, err := pgconn.ParseConfig("host=db.example.com sslmode=require")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control.SSLCertMode != "require" || len(control.TLSConfig.Certificates) != 1 {
+		t.Fatal("pgx did not apply the service file; the test no longer shows the risk")
+	}
+}
+
 // TestBuildConnectionStringIgnoresDefaultClientCert checks that a
 // monitored connection string uses a client certificate only when the
 // connection names both the certificate and the key, and never the
-// service account's ~/.postgresql files or PGSSLCERT and PGSSLKEY. Every
-// server path to a monitored database (MCP clients, the query and
-// validate endpoints, ListDatabases) parses this string with pgx.
+// service account's ~/.postgresql files, PGSSLCERT and PGSSLKEY, or a
+// service file named by PGSERVICE. Every server path to a monitored
+// database (MCP clients, the query and validate endpoints,
+// ListDatabases) parses this string with pgx.
 func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 	certDir := sslTestDir(t)
 	ownCert := filepath.Join(certDir, "own.crt")
@@ -110,13 +141,20 @@ func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 		certPath string
 		keyPath  string
 		envVars  bool
+		service  bool
+		wantMode string
 		wantOwn  bool
 	}{
-		{name: "no client certificate"},
-		{name: "environment variables", envVars: true},
-		{name: "certificate only", certPath: ownCert},
-		{name: "key only", keyPath: ownKey},
-		{name: "both named", certPath: ownCert, keyPath: ownKey, wantOwn: true},
+		{name: "no client certificate", wantMode: "disable"},
+		{name: "environment variables", envVars: true, wantMode: "disable"},
+		{name: "service file", service: true, wantMode: "disable"},
+		{name: "both named", certPath: ownCert, keyPath: ownKey, wantMode: "allow", wantOwn: true},
+		// The connection names no sslcertmode, so PGSSLCERTMODE and the
+		// service file still set it, but the certificate is its own.
+		{name: "both named with environment variables", certPath: ownCert, keyPath: ownKey,
+			envVars: true, wantMode: "require", wantOwn: true},
+		{name: "both named with service file", certPath: ownCert, keyPath: ownKey,
+			service: true, wantMode: "require", wantOwn: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -129,6 +167,9 @@ func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 				t.Setenv("PGSSLKEY", filepath.Join(home, ".postgresql", "postgresql.key"))
 				t.Setenv("PGSSLCERTMODE", "require")
 			}
+			if tt.service {
+				useHomeCertService(t)
+			}
 
 			ds := &Datastore{}
 			ds.SetSSLCertDir(certDir)
@@ -139,12 +180,8 @@ func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 				t.Fatalf("ParseConfig: %v", err)
 			}
 
-			wantMode := "disable"
-			if tt.wantOwn {
-				wantMode = "allow"
-			}
-			if cfg.ConnConfig.SSLCertMode != wantMode {
-				t.Errorf("SSLCertMode = %q, want %q", cfg.ConnConfig.SSLCertMode, wantMode)
+			if cfg.ConnConfig.SSLCertMode != tt.wantMode {
+				t.Errorf("SSLCertMode = %q, want %q", cfg.ConnConfig.SSLCertMode, tt.wantMode)
 			}
 			var certs []tls.Certificate
 			if cfg.ConnConfig.TLSConfig != nil {
@@ -161,6 +198,34 @@ func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 				}
 			} else if len(certs) != 0 {
 				t.Errorf("connection carries %d client certificates, want none", len(certs))
+			}
+		})
+	}
+}
+
+// TestBuildConnectionStringRefusesHalfClientCert checks that a stored
+// connection naming only one of sslcert and sslkey is refused, rather
+// than connecting without the certificate the user chose, and that the
+// error names no path.
+func TestBuildConnectionStringRefusesHalfClientCert(t *testing.T) {
+	certDir := sslTestDir(t)
+	ownCert := filepath.Join(certDir, "own.crt")
+	ownKey := filepath.Join(certDir, "own.key")
+	ds := &Datastore{}
+	ds.SetSSLCertDir(certDir)
+
+	for _, tc := range []struct{ name, cert, key string }{
+		{"certificate only", ownCert, ""},
+		{"key only", "", ownKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn, err := ds.BuildConnectionString(
+				clientCertConn("db.example.com", 5432, tc.cert, tc.key), "", "")
+			if !errors.Is(err, connstring.ErrIncompleteClientCert) {
+				t.Fatalf("BuildConnectionString() = %q, %v; want ErrIncompleteClientCert", dsn, err)
+			}
+			if strings.Contains(err.Error(), certDir) {
+				t.Errorf("error %q names a path", err)
 			}
 		})
 	}

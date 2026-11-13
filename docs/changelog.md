@@ -670,7 +670,8 @@ project adheres to
   `postgresql.key` (or `PGSSLCERT` and `PGSSLKEY`), so a user who can
   manage connections could have the Workbench authenticate with that
   certificate to a host of their choosing. A monitored connection now
-  presents a client certificate only when it names both files itself;
+  presents a client certificate only when it names both files itself,
+  and the server refuses a connection that names only one of them;
   the datastore connection is unchanged.
 
 ## [2.0.0-beta1] - 2026-11-12

@@ -884,6 +884,12 @@ func (d *Datastore) UpdateConnectionFull(ctx context.Context, id int, params Con
 // connection_security.ssl_cert_dir (SetSSLCertDir) for the same reason,
 // because pgx reads those files as soon as it parses the string. A
 // refused path returns ErrUnsafeSSLPath, whose text names no path.
+//
+// A row naming only one of sslcert and sslkey returns
+// connstring.ErrIncompleteClientCert. The string always carries
+// sslcertmode=disable unless both are named, so that pgx never completes
+// the pair from the service account's defaults, and a half pair would
+// otherwise connect silently without the certificate the user chose.
 func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) (string, error) {
 	hostaddr := ""
 	if conn.HostAddr.Valid {
@@ -895,6 +901,9 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	if err := d.checkStoredSSLPaths(conn); err != nil {
 		log.Printf("[WARN] connection %d: refusing stored SSL file path: %v", conn.ID, err)
 		return "", fmt.Errorf("connection %d: %w", conn.ID, ErrUnsafeSSLPath)
+	}
+	if err := connstring.CheckClientCertPair(validString(conn.SSLCert), validString(conn.SSLKey)); err != nil {
+		return "", fmt.Errorf("connection %d: %w", conn.ID, err)
 	}
 
 	// Use override database if specified, otherwise use connection's default
@@ -1120,4 +1129,12 @@ func isDatabaseDroppedError(err error) bool {
 // GetPool returns the underlying connection pool (for future metrics access)
 func (d *Datastore) GetPool() *pgxpool.Pool {
 	return d.pool
+}
+
+// validString returns the value of v, or "" when it is NULL.
+func validString(v sql.NullString) string {
+	if v.Valid {
+		return v.String
+	}
+	return ""
 }

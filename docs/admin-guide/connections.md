@@ -131,10 +131,23 @@ ending in `invalid connection parameters` against the connection.
 A monitored connection presents a client certificate only when it sets
 both `ssl_cert_path` and `ssl_key_path`. Neither component falls back
 to the `~/.postgresql/postgresql.crt` and `postgresql.key` files of the
-service account, or to the `PGSSLCERT` and `PGSSLKEY` environment
-variables, for a connection to a monitored server; a connection that
-sets only one of the two fields connects without a client certificate.
-The datastore connection keeps the standard PostgreSQL defaults.
+service account, to the `PGSSLCERT` and `PGSSLKEY` environment
+variables, or to a connection service file named by `PGSERVICE`, for a
+connection to a monitored server. The two fields must be set together:
+the server refuses a create or update request that would leave a
+connection with only one of them, and a connection stored that way
+before this rule fails to connect, with an error naming both fields,
+until you set the other field or clear both. The datastore connection
+keeps the standard PostgreSQL defaults.
+
+The client certificate rule does not affect the server certificate
+check. When a monitored connection sets no `ssl_root_cert_path`, both
+components still use the `~/.postgresql/root.crt` file of the service
+account or the `PGSSLROOTCERT` environment variable, as PostgreSQL
+clients do; when one of those exists, a connection with `ssl_mode` set
+to `require` also verifies the server certificate against it. The
+setting only makes the check stricter and sends nothing to the
+monitored server.
 
 Set the option on both components, keep the files at the same paths on
 the server and collector hosts, and make each directory, its contents

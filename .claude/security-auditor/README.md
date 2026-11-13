@@ -216,6 +216,21 @@ moved.
   directory and its contents are writable only by root or the service
   account: the path is resolved and then opened separately by pgx, so
   a writer there could swap a link in between (no `os.OpenRoot`).
+- Every path that builds a connection string for a monitored host must
+  set `sslcertmode=disable` unless the connection names both `sslcert`
+  and `sslkey` (`connstring.NeedsSSLCertModeDisable`). Otherwise pgx
+  completes the pair from `PGSSLCERT`/`PGSSLKEY`, a `PGSERVICE` service
+  file or `~/.postgresql/postgresql.{crt,key}` of the service account
+  and presents that certificate to a user-chosen host. The two
+  builders are `Datastore.BuildConnectionString` and the collector's
+  `addMonitoredSSLParams`; a new one must do the same, and
+  `monitoredConnStringKeys` must keep `sslcertmode`. A half pair is
+  refused (`connstring.CheckClientCertPair`): 400 from the REST create
+  and update handlers, judged on the values stored after the update,
+  and `ErrIncompleteClientCert` from both builders for older rows.
+  `~/.postgresql/root.crt` and `PGSSLROOTCERT` deliberately still
+  apply: they only tighten server verification and send nothing. The
+  datastore connection is operator-configured and keeps the defaults.
 - pgx `ParseConfig` errors must never reach a response: they quote the
   connection string with the password redacted only on a best-effort
   basis, and name SSL file paths. `Client.ConnectTo` returns

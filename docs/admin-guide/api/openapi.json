@@ -12699,11 +12699,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_mode": {
             "type": "string",
@@ -12840,11 +12840,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_mode": {
             "type": "string",

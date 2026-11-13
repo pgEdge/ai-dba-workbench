@@ -68,9 +68,24 @@ func TestMonitoredConnStringKeysMatchBuilder(t *testing.T) {
 		t.Fatalf("buildMonitoredConnectionParams: %v", err)
 	}
 
-	emitted := make([]string, 0, len(params))
+	// sslcertmode is emitted only when the connection names no client
+	// certificate of its own, so take the keys from that variant too.
+	noClientCert := conn
+	noClientCert.SSLCert = sql.NullString{}
+	noClientCert.SSLKey = sql.NullString{}
+	noCertParams, err := buildMonitoredConnectionParams(noClientCert, "override-db", "server-secret", certDir)
+	if err != nil {
+		t.Fatalf("buildMonitoredConnectionParams without a client certificate: %v", err)
+	}
+
+	emitted := make([]string, 0, len(params)+1)
 	for key := range params {
 		emitted = append(emitted, key)
+	}
+	for key := range noCertParams {
+		if !slices.Contains(emitted, key) {
+			emitted = append(emitted, key)
+		}
 	}
 	slices.Sort(emitted)
 	allowed := slices.Clone(monitoredConnStringKeys)

@@ -2600,7 +2600,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"?sslmode=require"},
+			wantContains:     []string{"?sslcertmode=disable&sslmode=require"},
 		},
 		{
 			name: "without ssl mode",
@@ -2723,6 +2723,8 @@ func TestBuildConnectionString(t *testing.T) {
 				"sslcert=%2Fetc%2Fssl%2Fclient.crt",
 				"sslkey=%2Fetc%2Fssl%2Fclient.key",
 			},
+			// A connection naming its own pair keeps its certificate.
+			wantNotContains: []string{"sslcertmode"},
 		},
 		{
 			name: "sslrootcert path with space is URL encoded",
@@ -2765,8 +2767,8 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"sslmode=require"},
-			wantNotContains:  []string{"sslrootcert", "sslcert", "sslkey"},
+			wantContains:     []string{"sslmode=require", "sslcertmode=disable"},
+			wantNotContains:  []string{"sslrootcert", "sslcert=", "sslkey"},
 		},
 		{
 			name: "ssl cert fields valid but empty are not appended",
@@ -2781,7 +2783,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantNotContains:  []string{"sslrootcert", "sslcert", "sslkey"},
+			wantNotContains:  []string{"sslrootcert", "sslcert=", "sslkey"},
 		},
 	}
 

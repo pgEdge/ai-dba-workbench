@@ -128,6 +128,14 @@ the option is unset, but never quotes the path. The collector does not
 monitor a connection that its own check refuses, and records an error
 ending in `invalid connection parameters` against the connection.
 
+A monitored connection presents a client certificate only when it sets
+both `ssl_cert_path` and `ssl_key_path`. Neither component falls back
+to the `~/.postgresql/postgresql.crt` and `postgresql.key` files of the
+service account, or to the `PGSSLCERT` and `PGSSLKEY` environment
+variables, for a connection to a monitored server; a connection that
+sets only one of the two fields connects without a client certificate.
+The datastore connection keeps the standard PostgreSQL defaults.
+
 Set the option on both components, keep the files at the same paths on
 the server and collector hosts, and make each directory, its contents
 and its parent directories writable only by root or the service

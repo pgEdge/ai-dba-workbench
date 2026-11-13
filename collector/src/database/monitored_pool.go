@@ -817,6 +817,7 @@ var monitoredConnStringKeys = []string{
 	"sslcert",
 	"sslkey",
 	"sslrootcert",
+	"sslcertmode",
 	"application_name",
 	"connect_timeout",
 }
@@ -941,7 +942,8 @@ func checkMonitoredSSLPaths(conn MonitoredConnection, sslCertDir string) error {
 }
 
 // addMonitoredSSLParams adds a monitored connection's TLS settings to
-// params, defaulting sslmode to prefer when none is configured.
+// params, defaulting sslmode to prefer when none is configured and
+// disabling the client certificate unless the connection names its own.
 func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if conn.SSLMode.Valid && conn.SSLMode.String != "" {
 		params["sslmode"] = conn.SSLMode.String
@@ -959,5 +961,13 @@ func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 
 	if conn.SSLRootCert.Valid && conn.SSLRootCert.String != "" {
 		params["sslrootcert"] = conn.SSLRootCert.String
+	}
+
+	// Without this pgx would complete a missing sslcert or sslkey from
+	// the service account's ~/.postgresql or PGSSLCERT/PGSSLKEY and send
+	// that certificate to the user-chosen host; see
+	// connstring.NeedsSSLCertModeDisable.
+	if connstring.NeedsSSLCertModeDisable(params["sslcert"], params["sslkey"]) {
+		params[connstring.SSLCertModeKey] = connstring.SSLCertModeDisable
 	}
 }

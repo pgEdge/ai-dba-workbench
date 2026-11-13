@@ -662,6 +662,17 @@ project adheres to
   cause. A wrong host or port therefore takes 10 seconds to report.
   (#850)
 
+- [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
+  (Medium): stop the server and the collector presenting the service account's
+  default PostgreSQL client certificate to monitored hosts. A
+  connection that did not set its own `ssl_cert_path` and
+  `ssl_key_path` fell back to `~/.postgresql/postgresql.crt` and
+  `postgresql.key` (or `PGSSLCERT` and `PGSSLKEY`), so a user who can
+  manage connections could have the Workbench authenticate with that
+  certificate to a host of their choosing. A monitored connection now
+  presents a client certificate only when it names both files itself;
+  the datastore connection is unchanged.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

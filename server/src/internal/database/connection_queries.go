@@ -953,6 +953,13 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	addParam("sslrootcert", conn.SSLRootCert)
 	addParam("sslcert", conn.SSLCert)
 	addParam("sslkey", conn.SSLKey)
+	// Without this pgx would complete a missing sslcert or sslkey from
+	// the service account's ~/.postgresql or PGSSLCERT/PGSSLKEY and send
+	// that certificate to the user-chosen host; see
+	// connstring.NeedsSSLCertModeDisable.
+	if connstring.NeedsSSLCertModeDisable(params.Get("sslcert"), params.Get("sslkey")) {
+		params.Set(connstring.SSLCertModeKey, connstring.SSLCertModeDisable)
+	}
 
 	// pgx v5.12.0 (pgconn/parse_url.go) strips exactly one leading '/'
 	// from the URL path, as libpq does, so "//name" would already reach

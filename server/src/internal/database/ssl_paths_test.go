@@ -222,7 +222,10 @@ func TestBuildConnectionStringHostileSSLValues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sslmode %q: url.ParseQuery: %v", h, err)
 		}
-		if len(q) != 1 || q.Get("sslmode") != conn.SSLMode.String {
+		// sslcertmode=disable is the only other key, since the
+		// connection names no client certificate.
+		if len(q) != 2 || q.Get("sslmode") != conn.SSLMode.String ||
+			q.Get("sslcertmode") != "disable" {
 			t.Errorf("sslmode %q: query = %v", h, q)
 		}
 		if _, err := pgconn.ParseConfig(dsn); err == nil ||

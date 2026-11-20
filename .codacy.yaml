@@ -67,11 +67,36 @@ engines:
   opengrep:
     exclude_paths:
       - 'alerter/src/internal/database/anomaly_queries.go'
+      # Test-only: the LSN difference check joins the fixed fragment
+      # from anomaly.LSNDiffBytesSQL over literal column names and
+      # binds both LSNs as $1 and $2.
+      - 'alerter/src/internal/database/coldfront_compat_test.go'
       - 'alerter/src/internal/engine/anomalies_test.go'
       - 'alerter/src/internal/engine/baselines_test.go'
       - 'collector/src/database/migration_v6_test.go'
+      # Test-only SQL joining literals with the constant
+      # coldfront.InsertRowsFunction or with pgx.Identifier-quoted names
+      # from the column specification or a generated role; no input.
+      - 'collector/src/database/coldfront_insert_test.go'
+      # Test-only SQL joining the constant role-schema name the test
+      # declares with the constant coldfront stub SQL; schema names are
+      # identifiers and cannot be bound, and no input is involved.
+      - 'collector/src/database/coldfront_integration_test.go'
       - 'collector/src/database/schema.go'
+      # Test-only SQL joining the constant coldfront.HelperSchema with
+      # the constant refusing-helper SQL; the connection ID is bound.
+      - 'collector/src/probes/change_tracking_refused_test.go'
       - 'server/src/internal/api/perf_summary_handlers.go'
+      # Test-only: the generic-plan check prepares the package's own
+      # comparison query (and a COALESCE rewrite of it) behind a fixed
+      # "PREPARE plan_probe AS " prefix; all values are bound.
+      - 'server/src/internal/metrics/anomaly_comparison_db_test.go'
+      # Test-only: statements assembled from the metrics package's own
+      # SQL helpers (AggregateExpr, EpochSeconds) and test constants.
+      - 'server/src/internal/metrics/portable_sql_test.go'
+      # Test-only DDL over compile-time identifiers quoted with
+      # QuoteIdentifier.
+      - 'server/src/internal/metrics/probe_view_db_test.go'
       - 'server/src/internal/tools/get_metric_baselines.go'
 
   # Codacy's ESLint8 ruleset enables eslint-plugin-xss and
@@ -88,7 +113,7 @@ engines:
   #     (no catastrophic backtracking risk).
   # Excluding these specific files preserves ESLint coverage of every
   # other production source file. The project's local ESLint runs
-  # against all of these paths in CI via `make lint`.
+  # against all of these paths in CI via `npm run lint` (ci-client.yml).
   #
   # Two unused-vars patterns also need to be disabled in the Codacy UI
   # (Code patterns page) because Codacy's ESLint8 ignores the project's

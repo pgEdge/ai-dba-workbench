@@ -14,12 +14,31 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/pgedge/ai-workbench/alerter/internal/config"
 	"github.com/pgedge/ai-workbench/alerter/internal/database"
 	"github.com/pgedge/ai-workbench/pkg/crypto"
 )
+
+// SendTimeout is the longest one notification send may take, from
+// connecting to the endpoint to its last reply. processNotification
+// applies it to every send, whatever other sends are under way.
+const SendTimeout = 30 * time.Second
+
+// recordTimeout bounds writing a send's outcome to its
+// notification_history row. The write has a context of its own, so a
+// send that used up its caller's deadline is still recorded.
+const recordTimeout = 10 * time.Second
+
+// DeliveryTimeout is how long SendAlertNotification owns the
+// notification_history rows it creates: it sends to every channel at
+// once, each send within SendTimeout, and then records each outcome
+// within recordTimeout. Until then the rows' next_retry_at keeps the
+// pending-retry worker off them; a row whose outcome was never recorded
+// (the alerter stopped, say) is retried once it passes.
+const DeliveryTimeout = SendTimeout + recordTimeout
 
 // Manager implements NotificationManager
 type Manager struct {
@@ -54,46 +73,11 @@ func NewManager(ds *database.Datastore, cfg *config.NotificationsConfig, debug b
 
 	renderer := NewTemplateRenderer()
 
-	httpClient := &http.Client{
-		Timeout: time.Duration(cfg.HTTPTimeoutSeconds) * time.Second,
-		Transport: &http.Transport{
-			MaxIdleConns:       cfg.HTTPMaxIdleConns,
-			IdleConnTimeout:    30 * time.Second,
-			DisableCompression: true,
-		},
-		// Never follow a redirect. This is set on the one client every
-		// notifier shares, because each channel type it serves has its
-		// own reason to need it:
-		//
-		//   - Telegram: net/http copies the previous request's full
-		//     URL into the Referer header of the redirected request,
-		//     and that URL is
-		//     https://api.telegram.org/bot<token>/sendMessage. A 3xx
-		//     would hand the live bot token to whatever host the
-		//     Location header names.
-		//   - Slack and Mattermost: the whole webhook URL is the
-		//     secret, and it would travel in Referer in exactly the
-		//     same way.
-		//   - The generic webhook: the endpoint host is validated
-		//     before the channel is stored, so following a Location
-		//     header would let a hostile endpoint bounce the request
-		//     at a private or metadata host and bypass that check.
-		//
-		// The cost is that a provider answering a delivery with a 3xx
-		// now fails that delivery instead of following it. That is the
-		// intended trade, and it makes delivery behave like the
-		// test-send path in
-		// server/src/internal/api/webhook_test_sender.go, which has
-		// always refused redirects.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	// Set defaults
-	if httpClient.Timeout == 0 {
-		httpClient.Timeout = 30 * time.Second
-	}
+	// Every delivery, HTTP and SMTP, connects through the same guarded
+	// dialer, so the address policy holds on the address actually
+	// connected to. See dial_guard.go.
+	dial := deliveryDialer(deliveryPolicy(cfg.AllowInternalNetworks), nil)
+	httpClient := newDeliveryHTTPClient(cfg, dial)
 
 	m := &Manager{
 		datastore:    ds,
@@ -111,7 +95,7 @@ func NewManager(ds *database.Datastore, cfg *config.NotificationsConfig, debug b
 	m.notifiers[database.ChannelTypeMattermost] = NewMattermostNotifier(httpClient, renderer)
 	m.notifiers[database.ChannelTypeTelegram] = NewTelegramNotifier(httpClient, renderer)
 	m.notifiers[database.ChannelTypeWebhook] = NewWebhookNotifier(httpClient, renderer)
-	m.notifiers[database.ChannelTypeEmail] = NewEmailNotifier(serverSecret, renderer)
+	m.notifiers[database.ChannelTypeEmail] = newEmailNotifierWithDialer(serverSecret, renderer, dial)
 
 	return m, nil
 }
@@ -146,9 +130,19 @@ func (m *Manager) SendAlertNotification(ctx context.Context, alert *database.Ale
 	// Build payload
 	payload := m.buildPayload(alert, notifType, serverName, serverHost, serverPort)
 
-	// Queue notification for each channel
+	// Create every channel's history row before sending to any of
+	// them, so that a slow channel cannot use up ctx before a later
+	// channel has a row (issue #836). Each row is owned by this call
+	// until ownedUntil: its next_retry_at keeps the pending-retry
+	// worker, which runs on its own schedule, from sending it a second
+	// time while the send below is under way.
+	ownedUntil := time.Now().Add(DeliveryTimeout)
+	type delivery struct {
+		history *database.NotificationHistory
+		channel *database.NotificationChannel
+	}
+	deliveries := make([]delivery, 0, len(channels))
 	for _, channel := range channels {
-		// Create history record
 		history := &database.NotificationHistory{
 			AlertID:          &alert.ID,
 			ChannelID:        &channel.ID,
@@ -157,6 +151,7 @@ func (m *Manager) SendAlertNotification(ctx context.Context, alert *database.Ale
 			Status:           database.NotificationStatusPending,
 			AttemptCount:     0,
 			MaxAttempts:      m.config.MaxRetryAttempts,
+			NextRetryAt:      &ownedUntil,
 			CreatedAt:        time.Now(),
 		}
 
@@ -164,10 +159,23 @@ func (m *Manager) SendAlertNotification(ctx context.Context, alert *database.Ale
 			m.log("ERROR: Failed to create notification history: %v", err)
 			continue
 		}
-
-		// Try to send immediately
-		m.processNotification(ctx, history, channel, payload)
+		deliveries = append(deliveries, delivery{history: history, channel: channel})
 	}
+
+	// Send to every channel at once, so that no channel waits on
+	// another. The sends end in time for their outcomes to be recorded
+	// before ownedUntil; processNotification records each with a
+	// context of its own, so a send that ran out of time becomes a
+	// failed attempt for the retry worker like any other.
+	sendCtx, cancel := context.WithDeadline(ctx, ownedUntil.Add(-recordTimeout))
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, d := range deliveries {
+		wg.Go(func() {
+			m.processNotification(sendCtx, d.history, d.channel, payload)
+		})
+	}
+	wg.Wait()
 
 	return nil
 }
@@ -334,26 +342,32 @@ func (m *Manager) processNotification(ctx context.Context, history *database.Not
 		history.Status = database.NotificationStatusFailed
 		errMsg := fmt.Sprintf("unknown channel type: %s", channel.ChannelType)
 		history.ErrorMessage = &errMsg
-		if err := m.datastore.UpdateNotificationHistory(ctx, history); err != nil {
-			m.log("ERROR: Failed to update notification history: %v", err)
-		}
+		m.recordOutcome(ctx, history)
 		return false
 	}
 
 	// Decrypt sensitive fields
 	m.decryptChannelSecrets(channel)
 
+	// Each attempt has its own deadline, covering the recipient lookup
+	// and the send, whatever ctx carries: the pending-retry and reminder
+	// workers pass a context with none, and without one a stalled
+	// datastore or endpoint would hold the worker indefinitely (the
+	// guarded dial would also give each address its full dial timeout).
+	sendCtx, cancel := context.WithTimeout(ctx, SendTimeout)
+
 	// For email channels, fetch recipients
 	if channel.ChannelType == database.ChannelTypeEmail {
-		recipients, err := m.datastore.GetEmailRecipients(ctx, channel.ID)
+		recipients, err := m.datastore.GetEmailRecipients(sendCtx, channel.ID)
 		if err != nil {
 			m.log("ERROR: Failed to get email recipients: %v", err)
 		}
 		channel.Recipients = recipients
 	}
 
-	// Send notification
-	err := notifier.Send(ctx, channel, payload)
+	// Send notification.
+	err := notifier.Send(sendCtx, channel, payload)
+	cancel()
 
 	now := time.Now()
 	if err == nil {
@@ -376,10 +390,21 @@ func (m *Manager) processNotification(ctx context.Context, history *database.Not
 		}
 	}
 
-	if updateErr := m.datastore.UpdateNotificationHistory(ctx, history); updateErr != nil {
-		m.log("ERROR: Failed to update notification history: %v", updateErr)
-	}
+	m.recordOutcome(ctx, history)
 	return err == nil
+}
+
+// recordOutcome writes history's outcome to its row. The write runs on
+// a context that ctx's cancellation and deadline do not reach, bounded
+// by recordTimeout instead, so a send that used up ctx is still
+// recorded rather than left for the retry worker to send again as if
+// it had never been attempted.
+func (m *Manager) recordOutcome(ctx context.Context, history *database.NotificationHistory) {
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	if err := m.datastore.UpdateNotificationHistory(recordCtx, history); err != nil {
+		m.log("ERROR: Failed to update notification history: %v", err)
+	}
 }
 
 // buildPayload creates a NotificationPayload from an alert

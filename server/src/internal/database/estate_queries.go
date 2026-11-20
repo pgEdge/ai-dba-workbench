@@ -12,7 +12,9 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -72,6 +74,12 @@ type EstateSnapshot struct {
 	ActiveBlackouts   []EstateBlackoutSummary `json:"active_blackouts"`
 	UpcomingBlackouts []EstateBlackoutSummary `json:"upcoming_blackouts"`
 	RecentEvents      []EstateEventSummary    `json:"recent_events"`
+	// RecentEventTotal counts every timeline event in the last 24
+	// hours, including those beyond the RecentEvents sample.
+	RecentEventTotal int `json:"recent_event_total"`
+	// RecentAlertEventTotal counts the alert fired, cleared and
+	// acknowledged events included in RecentEventTotal.
+	RecentAlertEventTotal int `json:"recent_alert_event_total"`
 }
 
 // ConnectionContext holds comprehensive system context for a monitored connection
@@ -127,9 +135,9 @@ type DiskContext struct {
 
 // GetEstateSnapshot gathers all data needed for an AI overview of the
 // estate. It returns a point-in-time snapshot of server status, alerts,
-// blackouts, and recent events. If individual sub-queries fail, partial
-// data is returned with what succeeded.
-func (d *Datastore) GetEstateSnapshot(ctx context.Context) (*EstateSnapshot, error) {
+// blackouts, and recent events. A sub-query that fails is logged and
+// its section left empty, so it always returns a snapshot.
+func (d *Datastore) GetEstateSnapshot(ctx context.Context) *EstateSnapshot {
 	snapshotCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -152,9 +160,9 @@ func (d *Datastore) GetEstateSnapshot(ctx context.Context) (*EstateSnapshot, err
 	d.gatherEstateBlackoutData(snapshotCtx, snapshot)
 
 	// Gather recent events from the last 24 hours
-	d.gatherEstateRecentEvents(snapshotCtx, snapshot)
+	d.gatherRecentEvents(snapshotCtx, snapshot, nil, "GetEstateSnapshot")
 
-	return snapshot, nil
+	return snapshot
 }
 
 // gatherEstateServerData populates server status counts and per-server
@@ -175,8 +183,8 @@ func (d *Datastore) gatherEstateServerData(ctx context.Context, snapshot *Estate
 
 	var servers []EstateServerSummary
 	for _, group := range groups {
-		for _, cluster := range group.Clusters {
-			flattenTopologyServers(cluster.Servers, &servers)
+		for i := range group.Clusters {
+			flattenTopologyServers(group.Clusters[i].Servers, &servers)
 		}
 	}
 
@@ -262,10 +270,20 @@ func (d *Datastore) gatherEstateAlertData(ctx context.Context, snapshot *EstateS
 // are not evaluated because that would require a cron expression
 // parser.
 func (d *Datastore) gatherEstateBlackoutData(ctx context.Context, snapshot *EstateSnapshot) {
+	d.gatherBlackoutData(ctx, snapshot, nil)
+}
+
+// gatherBlackoutData populates active and upcoming blackouts as
+// gatherEstateBlackoutData does. A non-empty connectionIDs keeps only
+// the blackouts that reach one of those connections, so that a scoped
+// snapshot never describes a blackout on a cluster, group or server
+// outside the scope.
+func (d *Datastore) gatherBlackoutData(ctx context.Context, snapshot *EstateSnapshot, connectionIDs []int) {
 	// Retrieve recent blackouts ordered by start_time DESC; future
 	// blackouts appear first, followed by currently active ones
 	result, err := d.ListBlackouts(ctx, BlackoutFilter{
-		Limit: 100,
+		ConnectionIDs: connectionIDs,
+		Limit:         100,
 	})
 	if err != nil {
 		logger.Errorf("GetEstateSnapshot: failed to get blackouts: %v", err)
@@ -292,32 +310,85 @@ func (d *Datastore) gatherEstateBlackoutData(ctx context.Context, snapshot *Esta
 	}
 }
 
-// gatherEstateRecentEvents populates recent events from the last 24
-// hours, focusing on restarts, configuration changes, and blackout
-// transitions. Events are returned in reverse chronological order
-// with a maximum of 20 entries.
-func (d *Datastore) gatherEstateRecentEvents(ctx context.Context, snapshot *EstateSnapshot) {
+// recentEventSampleLimit bounds how many events of each category the
+// snapshot carries as a sample for the AI overview prompt.
+const recentEventSampleLimit = 20
+
+// recentRestartEventTypes holds the restart event type, which is
+// sampled on its own so that no burst of other events can push a
+// restart out of the sample; restart detection in the overview
+// generator depends on seeing it.
+var recentRestartEventTypes = []string{
+	EventTypeRestart,
+}
+
+// recentChangeEventTypes are the timeline event types, other than
+// restarts and alert activity, that the AI overview reports as
+// recent events.
+var recentChangeEventTypes = []string{
+	EventTypeConfigChange,
+	EventTypeHBAChange,
+	EventTypeIdentChange,
+	EventTypeExtensionChange,
+	EventTypeBlackoutStarted,
+	EventTypeBlackoutEnded,
+}
+
+// recentAlertEventTypes are the alert activity event types that the
+// AI overview reports as recent events.
+var recentAlertEventTypes = []string{
+	EventTypeAlertFired,
+	EventTypeAlertCleared,
+	EventTypeAlertAcknowledged,
+}
+
+// gatherRecentEvents populates recent events from the last 24 hours,
+// covering every event type the Event Timeline shows. Restarts, other
+// change events (configuration, HBA, ident, extension and blackout
+// transitions) and alert events are each sampled up to
+// recentEventSampleLimit entries, merged in reverse chronological
+// order, and counted in full in RecentEventTotal and
+// RecentAlertEventTotal. A nil or empty connectionIDs covers the
+// whole estate. The caller names the public entry point for logging.
+func (d *Datastore) gatherRecentEvents(ctx context.Context, snapshot *EstateSnapshot, connectionIDs []int, caller string) {
 	now := time.Now().UTC()
 	dayAgo := now.Add(-24 * time.Hour)
 
-	result, err := d.GetTimelineEvents(ctx, TimelineFilter{
-		StartTime: dayAgo,
-		EndTime:   now,
-		EventTypes: []string{
-			EventTypeRestart,
-			EventTypeConfigChange,
-			EventTypeBlackoutStarted,
-			EventTypeBlackoutEnded,
-		},
-		Limit: 20,
-	})
-	if err != nil {
-		logger.Errorf("GetEstateSnapshot: failed to get timeline events: %v", err)
-		return
+	categories := []struct {
+		types []string
+		alert bool
+	}{
+		{types: recentRestartEventTypes},
+		{types: recentChangeEventTypes},
+		{types: recentAlertEventTypes, alert: true},
 	}
 
-	for i := range result.Events {
-		event := &result.Events[i]
+	var events []TimelineEvent
+	for _, category := range categories {
+		result, err := d.GetTimelineEvents(ctx, TimelineFilter{
+			StartTime:     dayAgo,
+			EndTime:       now,
+			ConnectionIDs: connectionIDs,
+			EventTypes:    category.types,
+			Limit:         recentEventSampleLimit,
+		})
+		if err != nil {
+			logger.Errorf("%s: failed to get timeline events: %v", caller, err)
+			continue
+		}
+		events = append(events, result.Events...)
+		snapshot.RecentEventTotal += result.TotalCount
+		if category.alert {
+			snapshot.RecentAlertEventTotal += result.TotalCount
+		}
+	}
+
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].OccurredAt.After(events[j].OccurredAt)
+	})
+
+	for i := range events {
+		event := &events[i]
 		snapshot.RecentEvents = append(snapshot.RecentEvents, EstateEventSummary{
 			EventType:  event.EventType,
 			ServerName: event.ServerName,
@@ -413,14 +484,13 @@ func (d *Datastore) buildScopedSnapshot(ctx context.Context, connectionIDs []int
 	// Gather alert data filtered to the given connections.
 	d.gatherScopedAlertData(snapshotCtx, snapshot, connectionIDs)
 
-	// Gather blackout data (estate-wide; filtered post-query is not
-	// possible because blackouts reference scopes, not connections
-	// directly). Include all blackouts so the LLM can note relevant
-	// maintenance windows.
-	d.gatherEstateBlackoutData(snapshotCtx, snapshot)
+	// Gather the blackouts that reach the given connections: estate
+	// blackouts, and server, cluster or group blackouts covering one of
+	// them. A blackout on anything else stays out of the snapshot.
+	d.gatherBlackoutData(snapshotCtx, snapshot, connectionIDs)
 
 	// Gather recent events filtered to the given connections.
-	d.gatherScopedRecentEvents(snapshotCtx, snapshot, connectionIDs)
+	d.gatherRecentEvents(snapshotCtx, snapshot, connectionIDs, "GetScopedSnapshot")
 
 	return snapshot
 }
@@ -497,6 +567,24 @@ func (d *Datastore) GetConnectionIDsForGroup(ctx context.Context, groupID int) (
 	return d.getConnectionIDsForGroup(ctx, groupID)
 }
 
+// GetAllConnectionIDs returns the ID of every connection that has not
+// been deleted, so that a write reaching every connection, such as an
+// estate-wide blackout, can check that the caller sees each of them.
+func (d *Datastore) GetAllConnectionIDs(ctx context.Context) ([]int, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	rows, err := d.pool.Query(ctx, `SELECT id FROM connections WHERE deleted_at IS NULL ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query connection ids: %w", err)
+	}
+	ids, err := scanAll(rows, func(r pgx.Rows, id *int) error { return r.Scan(id) })
+	if err != nil {
+		return nil, fmt.Errorf("failed to read connection ids: %w", err)
+	}
+	return ids, nil
+}
+
 // GetConnectionIDsForAutoClusterKey returns the IDs of the connections
 // assigned to the cluster with the given auto_cluster_key, so that the
 // API handlers can check a caller's visibility of an auto-detected
@@ -524,6 +612,32 @@ func (d *Datastore) GetConnectionIDsForAutoClusterKey(ctx context.Context, autoK
 	return ids, nil
 }
 
+// GetClusterGroupIDForAutoClusterKey returns the group of the cluster
+// with the given auto_cluster_key, so that the API handlers can tell
+// whether a PUT moves an auto-detected cluster. found is false when no
+// cluster has the key or the cluster has no group.
+func (d *Datastore) GetClusterGroupIDForAutoClusterKey(ctx context.Context, autoKey string) (groupID int, found bool, err error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var group *int
+	err = d.pool.QueryRow(ctx, `
+        SELECT group_id
+        FROM clusters
+        WHERE auto_cluster_key = $1
+    `, autoKey).Scan(&group)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to query cluster group for cluster key: %w", err)
+	}
+	if group == nil {
+		return 0, false, nil
+	}
+	return *group, true, nil
+}
+
 // gatherScopedServerData populates server status counts for a specific
 // set of connection IDs by walking the full topology and filtering.
 func (d *Datastore) gatherScopedServerData(ctx context.Context, snapshot *EstateSnapshot, connectionIDs []int) {
@@ -545,8 +659,8 @@ func (d *Datastore) gatherScopedServerData(ctx context.Context, snapshot *Estate
 
 	var allServers []EstateServerSummary
 	for _, group := range groups {
-		for _, cluster := range group.Clusters {
-			flattenTopologyServers(cluster.Servers, &allServers)
+		for i := range group.Clusters {
+			flattenTopologyServers(group.Clusters[i].Servers, &allServers)
 		}
 	}
 
@@ -605,41 +719,6 @@ func (d *Datastore) gatherScopedAlertData(ctx context.Context, snapshot *EstateS
 				Severity:   result.Alerts[i].Severity,
 			})
 		}
-	}
-}
-
-// gatherScopedRecentEvents populates recent events from the last 24
-// hours for a specific set of connection IDs.
-func (d *Datastore) gatherScopedRecentEvents(ctx context.Context, snapshot *EstateSnapshot, connectionIDs []int) {
-	now := time.Now().UTC()
-	dayAgo := now.Add(-24 * time.Hour)
-
-	result, err := d.GetTimelineEvents(ctx, TimelineFilter{
-		StartTime:     dayAgo,
-		EndTime:       now,
-		ConnectionIDs: connectionIDs,
-		EventTypes: []string{
-			EventTypeRestart,
-			EventTypeConfigChange,
-			EventTypeBlackoutStarted,
-			EventTypeBlackoutEnded,
-		},
-		Limit: 20,
-	})
-	if err != nil {
-		logger.Errorf("GetScopedSnapshot: failed to get timeline events: %v", err)
-		return
-	}
-
-	for i := range result.Events {
-		snapshot.RecentEvents = append(snapshot.RecentEvents, EstateEventSummary{
-			EventType:  result.Events[i].EventType,
-			ServerName: result.Events[i].ServerName,
-			OccurredAt: result.Events[i].OccurredAt,
-			Severity:   result.Events[i].Severity,
-			Title:      result.Events[i].Title,
-			Summary:    result.Events[i].Summary,
-		})
 	}
 }
 

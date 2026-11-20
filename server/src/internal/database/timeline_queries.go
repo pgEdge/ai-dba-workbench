@@ -152,14 +152,14 @@ func buildConnectionFilter(filter TimelineFilter) (string, []any, int) {
 		argNum++
 	}
 
+	// The list is bound as one text parameter (metrics.IntArrayExpr):
+	// the condition also filters metrics views, and a ColdFront datastore
+	// cannot type an IN list of integer parameters (issue #755).
 	if len(filter.ConnectionIDs) > 0 {
-		placeholders := make([]string, len(filter.ConnectionIDs))
-		for i, id := range filter.ConnectionIDs {
-			placeholders[i] = fmt.Sprintf("$%d", argNum)
-			args = append(args, id)
-			argNum++
-		}
-		conditions = append(conditions, fmt.Sprintf("connection_id IN (%s)", strings.Join(placeholders, ", ")))
+		conditions = append(conditions, fmt.Sprintf("connection_id = ANY(%s)",
+			metrics.IntArrayExpr(fmt.Sprintf("$%d", argNum))))
+		args = append(args, metrics.IntListArg(filter.ConnectionIDs))
+		argNum++
 	}
 
 	if len(conditions) == 0 {
@@ -364,13 +364,20 @@ func buildCountQuery(connCondition, timeCondition, typeCondition string, filter 
 	return fmt.Sprintf("SELECT %s AS total_count", strings.Join(countQueries, " + "))
 }
 
-// timelineLiveConnectionCondition keeps a connection marked for deletion
-// out of the event counts, as the event queries keep it out by joining
-// live connections, so TotalCount matches the events it totals (issue
-// #668). The count builders rewrite connection_id with their own table
-// alias, which is why the subquery names no column of that spelling;
-// connections.id is NOT NULL, so NOT IN is safe here.
-const timelineLiveConnectionCondition = "connection_id NOT IN (SELECT id FROM connections WHERE deleted_at IS NOT NULL)"
+// timelineLiveConnectionCondition keeps the events of any connection that
+// is not live out of the event counts, as the event queries keep them out
+// by joining live connections, so TotalCount matches the events it
+// totals (issue #668). That covers a connection marked for deletion and
+// also one the purge has already removed: on a pgEdge ColdFront
+// datastore a metrics view has no foreign key to connections (issue
+// #755), so a row written after the purge's last sweep of the view, or
+// one a failed sweep left, outlives its connection row, and a test for
+// marked rows alone (NOT IN the marked IDs) would still count it.
+// The count builders rewrite connection_id with their own table alias,
+// which is why the subquery names no column of that spelling. It names
+// connections unqualified and joins no catalog, so DuckDB can plan it
+// when the statement also reads metrics views.
+const timelineLiveConnectionCondition = "connection_id IN (SELECT id FROM connections WHERE deleted_at IS NULL)"
 
 // buildWhereClause combines conditions into a WHERE clause
 func buildWhereClause(connCondition, timeCondition, extraCondition string) string {
@@ -393,6 +400,12 @@ func buildWhereClause(connCondition, timeCondition, extraCondition string) strin
 // buildConfigChangeQuery creates the subquery for configuration changes.
 // Uses LAG() window functions directly on value columns to detect changes
 // in a single table scan without self-joins.
+//
+// A string literal passed as a jsonb_build_object value, here and in the
+// HBA and extension change queries, is cast to text: on a pgEdge
+// ColdFront datastore the JSON builders are rewritten for DuckDB, which
+// cannot resolve an untyped literal ("could not determine polymorphic
+// type because input has type unknown", issue #755).
 func buildConfigChangeQuery(whereClause string) string {
 	// Build filter for the outer query (uses changes.connection_id, changes.collected_at)
 	outerWhere := strings.ReplaceAll(whereClause, "event_time", "changes.collected_at")
@@ -425,7 +438,7 @@ func buildConfigChangeQuery(whereClause string) string {
                     'name', changes.name,
                     'old_value', %[4]s,
                     'new_value', %[5]s,
-                    'change_type', 'modified'
+                    'change_type', 'modified'::text
                 ) ORDER BY changes.name)
             )::TEXT AS details
         FROM (
@@ -543,7 +556,7 @@ func buildHBAChangeQuery(whereClause string) string {
                     'prev_user_name', changes.prev_user_name,
                     'prev_address', changes.prev_address,
                     'prev_auth_method', changes.prev_auth_method,
-                    'change_type', 'modified'
+                    'change_type', 'modified'::text
                 ) ORDER BY changes.rule_number)
             )::TEXT AS details
         FROM (
@@ -628,68 +641,102 @@ func buildHBAChangeCountQuery(whereClause string) string {
 	}(), extraFilter)
 }
 
-// buildIdentChangeQuery creates the subquery for ident mapping changes
-// Excludes initial collection (first snapshot) since that's not really a "change"
-func buildIdentChangeQuery(whereClause string) string {
+// identSnapshotMappings is the SQL expression that collects the
+// mappings of one stored pg_ident.conf snapshot, ordered by map number,
+// so that consecutive snapshots can be compared. It reads from the
+// table alias given as its argument.
+func identSnapshotMappings(alias string) string {
+	return fmt.Sprintf(`jsonb_agg(jsonb_build_object(
+                    'map_name', %[1]s.map_name,
+                    'sys_name', %[1]s.sys_name,
+                    'pg_username', %[1]s.pg_username
+                ) ORDER BY %[1]s.map_number)`, alias)
+}
+
+// identPreviousSnapshotJoin is the LATERAL join that fetches, as
+// prev.mappings, the mappings of the snapshot stored immediately before
+// cur.collected_at for cur.connection_id. It looks back across the
+// whole table rather than only the requested time window, so the first
+// snapshot inside the window is still compared with its predecessor.
+// prev.mappings is NULL when there is no earlier snapshot.
+func identPreviousSnapshotJoin() string {
+	return fmt.Sprintf(`
+        LEFT JOIN LATERAL (
+            SELECT %s AS mappings
+            FROM metrics.pg_ident_file_mappings p
+            WHERE p.connection_id = cur.connection_id
+              AND p.collected_at = (
+                  SELECT MAX(collected_at)
+                  FROM metrics.pg_ident_file_mappings
+                  WHERE connection_id = cur.connection_id
+                    AND collected_at < cur.collected_at
+              )
+        ) prev ON TRUE`, identSnapshotMappings("p"))
+}
+
+// identCurrentSnapshots is the subquery, aliased cur by the caller,
+// that groups the stored ident mappings within whereClause into one row
+// per (connection_id, collected_at) snapshot.
+func identCurrentSnapshots(whereClause string) string {
 	tableWhere := strings.ReplaceAll(whereClause, "event_time", "i.collected_at")
 	tableWhere = strings.ReplaceAll(tableWhere, "connection_id", "i.connection_id")
 
 	return fmt.Sprintf(`
-        SELECT
-            'ident-' || i.connection_id || '-' || i.collected_at::TEXT AS id,
-            '%s' AS event_type,
-            i.connection_id,
-            COALESCE(c.name, 'Unknown') AS server_name,
-            i.collected_at AS event_time,
-            'info' AS severity,
-            'Ident Mappings Changed' AS title,
-            'Updated pg_ident.conf with ' || COUNT(*) || ' mappings' AS summary,
-            jsonb_build_object(
-                'mapping_count', COUNT(*),
-                'mappings', jsonb_agg(jsonb_build_object(
-                    'map_number', i.map_number,
-                    'map_name', i.map_name,
-                    'sys_name', i.sys_name,
-                    'pg_username', i.pg_username
-                ) ORDER BY i.map_number) FILTER (WHERE i.map_number IS NOT NULL)
-            )::TEXT AS details
-        FROM metrics.pg_ident_file_mappings i
-        JOIN connections c ON i.connection_id = c.id AND c.deleted_at IS NULL
-        %s
-        AND i.collected_at > (
-            SELECT MIN(collected_at)
-            FROM metrics.pg_ident_file_mappings
-            WHERE connection_id = i.connection_id
-        )
-        GROUP BY i.connection_id, i.collected_at, c.name
-    `, EventTypeIdentChange, func() string {
-		if tableWhere == "" {
-			return "WHERE 1=1"
-		}
-		return tableWhere
-	}())
+            SELECT i.connection_id, i.collected_at,
+                   COUNT(*) AS mapping_count,
+                   %s AS mappings,
+                   jsonb_agg(jsonb_build_object(
+                       'map_number', i.map_number,
+                       'map_name', i.map_name,
+                       'sys_name', i.sys_name,
+                       'pg_username', i.pg_username
+                   ) ORDER BY i.map_number) AS details
+            FROM metrics.pg_ident_file_mappings i
+            %s
+            GROUP BY i.connection_id, i.collected_at`, identSnapshotMappings("i"), tableWhere)
 }
 
-// buildIdentChangeCountQuery creates the count query for ident mapping changes
-// Excludes initial collection to match the main query
-func buildIdentChangeCountQuery(whereClause string) string {
-	tableWhere := strings.ReplaceAll(whereClause, "event_time", "collected_at")
-
+// buildIdentChangeQuery creates the subquery for ident mapping changes.
+// A snapshot is reported only when its mappings differ from those of
+// the connection's previous snapshot, so the initial collection and
+// any repeated identical snapshot (such as those written before the
+// collector's change tracking was fixed) produce no event.
+func buildIdentChangeQuery(whereClause string) string {
 	return fmt.Sprintf(`
-        SELECT COUNT(DISTINCT (i.connection_id, i.collected_at))
-        FROM metrics.pg_ident_file_mappings i
+        SELECT
+            'ident-' || cur.connection_id || '-' || cur.collected_at::TEXT AS id,
+            '%s' AS event_type,
+            cur.connection_id,
+            COALESCE(c.name, 'Unknown') AS server_name,
+            cur.collected_at AS event_time,
+            'info' AS severity,
+            'Ident Mappings Changed' AS title,
+            'Updated pg_ident.conf with ' || cur.mapping_count || ' mappings' AS summary,
+            jsonb_build_object(
+                'mapping_count', cur.mapping_count,
+                'mappings', cur.details
+            )::TEXT AS details
+        FROM (%s
+        ) cur
+        JOIN connections c ON cur.connection_id = c.id AND c.deleted_at IS NULL
         %s
-        AND i.collected_at > (
-            SELECT MIN(collected_at)
-            FROM metrics.pg_ident_file_mappings
-            WHERE connection_id = i.connection_id
-        )
-    `, func() string {
-		if tableWhere == "" {
-			return "WHERE 1=1"
-		}
-		return strings.ReplaceAll(tableWhere, "connection_id", "i.connection_id")
-	}())
+        WHERE prev.mappings IS NOT NULL
+          AND cur.mappings IS DISTINCT FROM prev.mappings
+    `, EventTypeIdentChange, identCurrentSnapshots(whereClause), identPreviousSnapshotJoin())
+}
+
+// buildIdentChangeCountQuery creates the count query for ident mapping
+// changes, applying the same previous-snapshot comparison as the main
+// query.
+func buildIdentChangeCountQuery(whereClause string) string {
+	return fmt.Sprintf(`
+        SELECT COUNT(*)
+        FROM (%s
+        ) cur
+        %s
+        WHERE prev.mappings IS NOT NULL
+          AND cur.mappings IS DISTINCT FROM prev.mappings
+    `, identCurrentSnapshots(whereClause), identPreviousSnapshotJoin())
 }
 
 // buildRestartQuery creates the subquery for server restarts (postmaster_start_time changes)
@@ -886,19 +933,27 @@ func buildAlertClearedQuery(whereClause string) string {
 //   - diff < 60       -> "Ns"
 //   - diff < 3600     -> "Nm Ms"
 //   - diff >= 3600    -> "Nh Mm"
+//
+// The divisions are written as floor(n::float8 / d)::BIGINT rather than
+// n / d. The timeline's UNION also reads metrics views, so on a pgEdge
+// ColdFront datastore DuckDB runs the whole statement, and DuckDB's /
+// is a floating-point division even between integers, which turned
+// 125 seconds into "2.0833333333333335m 5s" (issue #755). The floor
+// form gives the integer quotient on both datastores; the operands are
+// non-negative and far below 2^53, so float8 holds them exactly.
 const alertClearedDurationSQL = `
             CASE
                 WHEN GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) < 60 THEN
                     GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0)::TEXT || 's'
                 WHEN GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) < 3600 THEN
-                    (GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) / 60)::TEXT
+                    floor(GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0)::float8 / 60)::BIGINT::TEXT
                     || 'm '
                     || (GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) % 60)::TEXT
                     || 's'
                 ELSE
-                    (GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) / 3600)::TEXT
+                    floor(GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0)::float8 / 3600)::BIGINT::TEXT
                     || 'h '
-                    || ((GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) % 3600) / 60)::TEXT
+                    || floor((GREATEST(EXTRACT(EPOCH FROM (a.cleared_at - a.triggered_at))::BIGINT, 0) % 3600)::float8 / 60)::BIGINT::TEXT
                     || 'm'
             END
         `
@@ -1019,7 +1074,7 @@ func buildExtensionChangeQuery(whereClause string) string {
                     'version', changes.extversion,
                     'old_version', changes.prev_extversion,
                     'database', changes.database_name,
-                    'change_type', 'modified'
+                    'change_type', 'modified'::text
                 ) ORDER BY changes.extname)
             )::TEXT AS details
         FROM (

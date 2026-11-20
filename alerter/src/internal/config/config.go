@@ -16,8 +16,10 @@ import (
 	"math"
 	"os"
 
+	"github.com/pgedge/ai-workbench/pkg/anomaly"
 	"github.com/pgedge/ai-workbench/pkg/datastoreconfig"
 	"github.com/pgedge/ai-workbench/pkg/fileutil"
+	"github.com/pgedge/ai-workbench/pkg/llmsettings"
 	"gopkg.in/yaml.v3"
 )
 
@@ -192,31 +194,18 @@ type Tier1Config struct {
 // first.
 const DefaultAnomalyClearCount = 3
 
-// VarianceFloorConfig parameterises the hybrid variance floor.
-// effective_stddev = max(raw_stddev,
-//
-//	max(|mean| * RelativePct,
-//	     AbsoluteFloor))
-type VarianceFloorConfig struct {
-	RelativePct   float64 `yaml:"relative_pct"`
-	AbsoluteFloor float64 `yaml:"absolute_floor"`
-}
+// VarianceFloorConfig parameterises the hybrid variance floor. It is
+// the shared pkg/anomaly type, so the YAML keys and the scoring that
+// reads them have one definition.
+type VarianceFloorConfig = anomaly.VarianceFloorConfig
 
-// WarmupConfig holds per-period_type warmup thresholds for
-// tier-1 anomaly detection.
-type WarmupConfig struct {
-	All    PerPeriodWarmupConfig `yaml:"all"`
-	Hourly PerPeriodWarmupConfig `yaml:"hourly"`
-	Daily  PerPeriodWarmupConfig `yaml:"daily"`
-}
+// WarmupConfig holds per-period_type warmup thresholds for tier-1
+// anomaly detection; see anomaly.WarmupConfig.
+type WarmupConfig = anomaly.WarmupConfig
 
-// PerPeriodWarmupConfig gates a single period_type. Both checks
-// must pass for detection to proceed; either threshold at 0
-// disables that half of the gate.
-type PerPeriodWarmupConfig struct {
-	MinSamples   int `yaml:"min_samples"`
-	MinSpanHours int `yaml:"min_span_hours"`
-}
+// PerPeriodWarmupConfig gates a single period_type; see
+// anomaly.PeriodWarmup.
+type PerPeriodWarmupConfig = anomaly.PeriodWarmup
 
 // Tier2Config holds Tier 2 embedding similarity settings
 type Tier2Config struct {
@@ -285,8 +274,8 @@ func (c *Config) EffectiveLookbackDays() int {
 
 // UnreachableWarmupPeriods lists the warmup period types ("all",
 // "hourly", "daily") whose min_span_hours exceeds the lookback window
-// in hours. A baseline row of such a type can never pass isBaselineWarm
-// because its earliest_sample_at is never older than the lookback, so
+// in hours. A baseline row of such a type can never pass anomaly.IsWarm
+// (pkg/anomaly) because its earliest_sample_at is never older than the lookback, so
 // the selector silently falls through to the next tier. Callers log the
 // result rather than rejecting the configuration, because the shipped
 // example files once carried exactly this combination.
@@ -387,6 +376,15 @@ type NotificationsConfig struct {
 	// HTTPMaxIdleConns is the maximum number of idle HTTP connections
 	// Default: 10
 	HTTPMaxIdleConns int `yaml:"http_max_idle_conns"`
+
+	// AllowInternalNetworks permits notification deliveries (webhook,
+	// Slack, Mattermost, Telegram and SMTP) to private, loopback and
+	// other internal addresses, such as a mail relay or a self-hosted
+	// Mattermost on the local network. Unspecified, link-local and
+	// cloud metadata addresses stay refused either way. The check is
+	// made on every address the alerter actually connects to.
+	// Default: false (internal addresses are refused)
+	AllowInternalNetworks bool `yaml:"allow_internal_networks"`
 }
 
 // ResolveServerSecret loads the server secret used to decrypt
@@ -434,6 +432,11 @@ type OllamaConfig struct {
 	BaseURL        string `yaml:"base_url"`
 	EmbeddingModel string `yaml:"embedding_model"`
 	ReasoningModel string `yaml:"reasoning_model"`
+
+	// RequestSettings holds reasoning_effort, prompt_caching and
+	// extra_body, applied to the tier-3 reasoning client when this
+	// provider is llm.reasoning_provider.
+	RequestSettings llmsettings.Settings `yaml:",inline"`
 }
 
 // OpenAIConfig holds OpenAI provider settings
@@ -447,6 +450,11 @@ type OpenAIConfig struct {
 	// llm.decision_provider is "openai".
 	DecisionModel string `yaml:"decision_model"`
 	apiKey        string
+
+	// RequestSettings holds reasoning_effort, prompt_caching and
+	// extra_body, applied to the tier-3 reasoning client when this
+	// provider is llm.reasoning_provider.
+	RequestSettings llmsettings.Settings `yaml:",inline"`
 }
 
 // AnthropicConfig holds Anthropic provider settings
@@ -455,6 +463,11 @@ type AnthropicConfig struct {
 	BaseURL        string `yaml:"base_url"`
 	ReasoningModel string `yaml:"reasoning_model"`
 	apiKey         string
+
+	// RequestSettings holds reasoning_effort, prompt_caching and
+	// extra_body, applied to the tier-3 reasoning client when this
+	// provider is llm.reasoning_provider.
+	RequestSettings llmsettings.Settings `yaml:",inline"`
 }
 
 // VoyageConfig holds Voyage provider settings
@@ -472,6 +485,11 @@ type GeminiConfig struct {
 	EmbeddingModel string `yaml:"embedding_model"`
 	ReasoningModel string `yaml:"reasoning_model"`
 	apiKey         string
+
+	// RequestSettings holds reasoning_effort, prompt_caching and
+	// extra_body, applied to the tier-3 reasoning client when this
+	// provider is llm.reasoning_provider.
+	RequestSettings llmsettings.Settings `yaml:",inline"`
 }
 
 // TypeSafeConfig holds the settings of the TypeSafe provider, which serves
@@ -747,7 +765,31 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("anomaly.provider_health.failure_rate_window must be between 1 and %d",
 			MaxProviderFailureRateWindow)
 	}
+	if err := c.validateRequestSettings(); err != nil {
+		return err
+	}
 	return c.validateDecisionProvider()
+}
+
+// validateRequestSettings checks the reasoning_effort, prompt_caching and
+// extra_body settings of every provider section, whether or not that
+// provider is in use, so a mistake is caught before it is switched on.
+func (c *Config) validateRequestSettings() error {
+	sections := []struct {
+		name     string
+		settings llmsettings.Settings
+	}{
+		{"llm.openai", c.LLM.OpenAI.RequestSettings},
+		{"llm.anthropic", c.LLM.Anthropic.RequestSettings},
+		{"llm.gemini", c.LLM.Gemini.RequestSettings},
+		{"llm.ollama", c.LLM.Ollama.RequestSettings},
+	}
+	for _, s := range sections {
+		if err := s.settings.Validate(s.name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // validateDecisionProvider checks llm.decision_provider and, when one is

@@ -10,7 +10,10 @@
 
 import type React from 'react';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Box, Typography, CircularProgress, Alert } from '@mui/material';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import CircularProgress from '@mui/material/CircularProgress';
+import Alert from '@mui/material/Alert';
 import { apiFetch } from '../../utils/apiClient';
 import { pageHeadingSx, loadingContainerSx } from './styles';
 import { extractErrorMessage } from './_shared';
@@ -74,11 +77,19 @@ function buildQuery(filters: AuditFilters, limit: number, offset: number): strin
 async function readErrorMessage(response: Response): Promise<string> {
     const fallback = `Request failed with status ${String(response.status)}`;
     const body = await response.text();
+    return truncateMessage(parseErrorField(body) ?? (body || fallback));
+}
+
+/**
+ * Return the `error` field of a JSON error body, or undefined when the
+ * body is not JSON or carries no such field.
+ */
+function parseErrorField(body: string): string | undefined {
     try {
         const parsed = JSON.parse(body) as { error?: string };
-        return truncateMessage(parsed.error ?? body ?? fallback);
+        return parsed.error;
     } catch {
-        return truncateMessage(body || fallback);
+        return undefined;
     }
 }
 

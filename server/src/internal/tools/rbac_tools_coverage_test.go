@@ -53,7 +53,7 @@ CREATE TABLE alert_thresholds (
     enabled BOOLEAN
 );
 
-CREATE TABLE metrics.cov_probe (
+CREATE TABLE metrics.pg_sys_cpu_usage_info (
     connection_id INTEGER NOT NULL,
     collected_at TIMESTAMPTZ NOT NULL,
     database_name TEXT,
@@ -61,7 +61,7 @@ CREATE TABLE metrics.cov_probe (
     PRIMARY KEY (connection_id, collected_at)
 );
 
-CREATE TABLE metrics.cov_empty (
+CREATE TABLE metrics.pg_sys_cpu_info (
     connection_id INTEGER NOT NULL,
     collected_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (connection_id, collected_at)
@@ -162,21 +162,21 @@ func runToolCases(t *testing.T, tool Tool, cases []toolCase) {
 }
 
 func TestGetAlertHistoryTool_Coverage(t *testing.T) {
-	runToolCases(t, GetAlertHistoryTool(nil, testRBACChecker(t), nil), []toolCase{
+	runToolCases(t, GetAlertHistoryTool(nil, testRBACChecker(t), nil, nil), []toolCase{
 		{name: "nil pool", wantErr: true, want: "Datastore not configured"},
 	})
 
 	pool := newCoverageToolsPool(t)
 
 	// With no connections at all the error names none.
-	runToolCases(t, GetAlertHistoryTool(pool, testRBACChecker(t), nil), []toolCase{
+	runToolCases(t, GetAlertHistoryTool(pool, testRBACChecker(t), nil, nil), []toolCase{
 		{name: "unknown connection, none exist", args: map[string]any{"connection_id": float64(999)},
 			wantErr: true, want: "connection not found or not accessible. Use list_connections to see the connections you can access."},
 	})
 
 	connID := seedBaselineConnection(t, pool, "alerts-conn", true, "")
 	checker := testRBACChecker(t)
-	tool := GetAlertHistoryTool(pool, checker, sharedLister(connID))
+	tool := GetAlertHistoryTool(pool, checker, sharedLister(connID), nil)
 	restricted := restrictedUserContext()
 	runToolCases(t, tool, []toolCase{
 		{name: "no context", raw: true, wantErr: true, want: "Failed to query alerts"},
@@ -209,11 +209,11 @@ func TestGetAlertHistoryTool_Coverage(t *testing.T) {
 			wantErr: true, want: "Invalid 'offset'"},
 	})
 
-	runToolCases(t, GetAlertHistoryTool(pool, checker, failingLister()), []toolCase{
+	runToolCases(t, GetAlertHistoryTool(pool, checker, failingLister(), nil), []toolCase{
 		{name: "visibility failure", args: map[string]any{"__context": restricted},
 			wantErr: true, want: "Failed to resolve accessible connections"},
 	})
-	runToolCases(t, GetAlertHistoryTool(pool, privateChecker(t), sharedLister()), []toolCase{
+	runToolCases(t, GetAlertHistoryTool(pool, privateChecker(t), sharedLister(), nil), []toolCase{
 		// A signed-in user who sees no connection may still see system
 		// alerts (GitHub issue #582), so the query runs rather than
 		// short-circuiting; this pool has no alerts table.
@@ -227,20 +227,20 @@ func TestGetAlertHistoryTool_Coverage(t *testing.T) {
 }
 
 func TestGetBlackoutsTool_Coverage(t *testing.T) {
-	runToolCases(t, GetBlackoutsTool(nil, testRBACChecker(t), nil), []toolCase{
+	runToolCases(t, GetBlackoutsTool(nil, testRBACChecker(t), nil, nil), []toolCase{
 		{name: "nil pool", wantErr: true, want: "Datastore not configured"},
 	})
 
 	pool := newCoverageToolsPool(t)
 
-	runToolCases(t, GetBlackoutsTool(pool, testRBACChecker(t), nil), []toolCase{
+	runToolCases(t, GetBlackoutsTool(pool, testRBACChecker(t), nil, nil), []toolCase{
 		{name: "unknown connection, none exist", args: map[string]any{"connection_id": float64(999)},
 			wantErr: true, want: "connection not found or not accessible. Use list_connections to see the connections you can access."},
 	})
 
 	connID := seedBaselineConnection(t, pool, "blackouts-conn", true, "")
 	checker := testRBACChecker(t)
-	tool := GetBlackoutsTool(pool, checker, sharedLister(connID))
+	tool := GetBlackoutsTool(pool, checker, sharedLister(connID), nil)
 	runToolCases(t, tool, []toolCase{
 		{name: "no context", raw: true, wantErr: true, want: "Failed to query blackouts"},
 		{name: "invalid connection_id", args: map[string]any{"connection_id": "x"},
@@ -258,11 +258,11 @@ func TestGetBlackoutsTool_Coverage(t *testing.T) {
 			wantErr: true, want: "Failed to query blackouts"},
 	})
 
-	runToolCases(t, GetBlackoutsTool(pool, checker, failingLister()), []toolCase{
+	runToolCases(t, GetBlackoutsTool(pool, checker, failingLister(), nil), []toolCase{
 		{name: "visibility failure", args: map[string]any{"__context": restrictedUserContext()},
 			wantErr: true, want: "Failed to resolve accessible connections"},
 	})
-	runToolCases(t, GetBlackoutsTool(pool, privateChecker(t), sharedLister()), []toolCase{
+	runToolCases(t, GetBlackoutsTool(pool, privateChecker(t), sharedLister(), nil), []toolCase{
 		{name: "no visible connections", args: map[string]any{"__context": restrictedUserContext()},
 			want: "You do not have access to any connections"},
 		{name: "private connection denied", args: map[string]any{
@@ -272,7 +272,7 @@ func TestGetBlackoutsTool_Coverage(t *testing.T) {
 }
 
 func TestGetAlertRulesTool_Coverage(t *testing.T) {
-	runToolCases(t, GetAlertRulesTool(nil, testRBACChecker(t)), []toolCase{
+	runToolCases(t, GetAlertRulesTool(nil, testRBACChecker(t), nil), []toolCase{
 		{name: "nil pool", wantErr: true, want: "Datastore not configured"},
 	})
 
@@ -298,7 +298,7 @@ func TestGetAlertRulesTool_Coverage(t *testing.T) {
 		t.Fatalf("failed to seed alert threshold: %v", err)
 	}
 
-	runToolCases(t, GetAlertRulesTool(pool, privateChecker(t)), []toolCase{
+	runToolCases(t, GetAlertRulesTool(pool, privateChecker(t), nil), []toolCase{
 		{name: "no context denies a connection", raw: true, args: map[string]any{"connection_id": float64(7)},
 			wantErr: true, want: "connection not found or not accessible"},
 		{name: "restricted caller denied", args: map[string]any{
@@ -322,20 +322,20 @@ func TestGetAlertRulesTool_Coverage(t *testing.T) {
 func TestGetAlertRulesTool_QueryFailure(t *testing.T) {
 	pool, _, cleanup := newToolsTestPool(t)
 	defer cleanup()
-	runToolCases(t, GetAlertRulesTool(pool, testRBACChecker(t)), []toolCase{
+	runToolCases(t, GetAlertRulesTool(pool, testRBACChecker(t), nil), []toolCase{
 		{name: "query failure", wantErr: true, want: "Failed to query alert rules"},
 	})
 }
 
 func TestQueryMetricsTool_Coverage(t *testing.T) {
-	runToolCases(t, QueryMetricsTool(nil, testRBACChecker(t)), []toolCase{
+	runToolCases(t, QueryMetricsTool(nil, testRBACChecker(t), nil), []toolCase{
 		{name: "nil pool", wantErr: true, want: "Datastore not configured"},
 	})
 
 	pool := newCoverageToolsPool(t)
 	connID := seedBaselineConnection(t, pool, "metrics-conn", true, "")
 	if _, err := pool.Exec(context.Background(), `
-        INSERT INTO metrics.cov_probe (connection_id, collected_at, database_name, value_count)
+        INSERT INTO metrics.pg_sys_cpu_usage_info (connection_id, collected_at, database_name, value_count)
         VALUES ($1, NOW() - INTERVAL '10 minutes', 'postgres', 5),
                ($1, NOW() - INTERVAL '5 minutes', 'postgres', 9)`, connID); err != nil {
 		t.Fatalf("failed to seed probe rows: %v", err)
@@ -343,21 +343,21 @@ func TestQueryMetricsTool_Coverage(t *testing.T) {
 
 	conn := float64(connID)
 	withProbe := func(extra map[string]any) map[string]any {
-		args := map[string]any{"probe_name": "cov_probe", "connection_id": conn}
+		args := map[string]any{"probe_name": "pg_sys_cpu_usage_info", "connection_id": conn}
 		for k, v := range extra {
 			args[k] = v
 		}
 		return args
 	}
-	runToolCases(t, QueryMetricsTool(pool, privateChecker(t)), []toolCase{
+	runToolCases(t, QueryMetricsTool(pool, privateChecker(t), nil), []toolCase{
 		{name: "missing probe_name", wantErr: true, want: "Missing or invalid 'probe_name'"},
 		{name: "invalid probe_name", args: map[string]any{"probe_name": "bad-name"},
 			wantErr: true, want: "Invalid probe name"},
-		{name: "missing connection_id", args: map[string]any{"probe_name": "cov_probe"},
+		{name: "missing connection_id", args: map[string]any{"probe_name": "pg_sys_cpu_usage_info"},
 			wantErr: true, want: "Missing or invalid 'connection_id'"},
 		{name: "no context denies", raw: true, args: withProbe(nil),
 			wantErr: true, want: "connection not found or not accessible"},
-		{name: "unknown connection", args: map[string]any{"probe_name": "cov_probe", "connection_id": float64(999)},
+		{name: "unknown connection", args: map[string]any{"probe_name": "pg_sys_cpu_usage_info", "connection_id": float64(999)},
 			wantErr: true, want: "connection not found or not accessible"},
 		{name: "invalid time range", args: withProbe(map[string]any{"time_start": "garbage"}),
 			wantErr: true, want: "Invalid time range"},
@@ -371,7 +371,7 @@ func TestQueryMetricsTool_Coverage(t *testing.T) {
 			wantErr: true, want: "Invalid metric name"},
 		{name: "unknown metric", args: withProbe(map[string]any{"metrics": "missing"}),
 			wantErr: true, want: "Metric 'missing' not found"},
-		{name: "probe without metrics", args: map[string]any{"probe_name": "cov_empty", "connection_id": conn},
+		{name: "probe without metrics", args: map[string]any{"probe_name": "pg_sys_cpu_info", "connection_id": conn},
 			wantErr: true, want: "No numeric metrics found"},
 		{name: "filter on a missing column fails the query", args: withProbe(map[string]any{
 			"schema_name": "public", "table_name": "t"}),
@@ -379,7 +379,7 @@ func TestQueryMetricsTool_Coverage(t *testing.T) {
 		{name: "success", args: withProbe(map[string]any{
 			"metrics": "value_count", "aggregation": "MAX", "buckets": float64(4),
 			"database_name": "postgres", "time_start": "1h"}),
-			want: "Probe: cov_probe"},
+			want: "Probe: pg_sys_cpu_usage_info"},
 	})
 }
 

@@ -25,22 +25,25 @@ export default defineConfig({
             // local `make coverage` runs; 'json' and 'html' feed the
             // browser-viewable report under coverage/.
             reporter: ['text', 'json', 'html', 'lcov'],
+            // Vitest passes these straight to picomatch without the
+            // directory expansion it applies to coverage.include, so a
+            // bare 'src/test/' matches no file: use explicit globs.
             exclude: [
-                'node_modules/',
-                'src/test/',
+                'node_modules/**',
+                'src/test/**',
             ],
             // Coverage gate: the run fails when any total drops below
             // these floors. The project floor is 90% (CLAUDE.md,
             // Tests); the values below are pinned at the totals
-            // measured on 16 October 2026, set a little below the
+            // measured on 10 November 2026, set a little below the
             // measured totals because repeated runs on a loaded host
             // vary by a hundredth of a point, so the gate holds the
             // line today and is raised towards 90 as coverage grows.
             thresholds: {
-                lines: 93.0,
-                statements: 92.0,
-                functions: 90.5,
-                branches: 83.1,
+                lines: 94.7,
+                statements: 93.8,
+                functions: 92.6,
+                branches: 85.4,
             },
         },
     },

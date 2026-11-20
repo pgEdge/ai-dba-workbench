@@ -14,10 +14,13 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/pgedge/ai-workbench/pkg/connstring"
 	"github.com/pgedge/ai-workbench/pkg/fileutil"
+	"github.com/pgedge/ai-workbench/pkg/llmsettings"
 	"gopkg.in/yaml.v3"
 )
 
@@ -308,6 +311,15 @@ type OIDCConfig struct {
 	SuperuserGroup      string            `yaml:"superuser_group" json:"superuser_group"`
 	GroupMap            map[string]string `yaml:"group_map" json:"group_map"`
 
+	// AuthParams are extra parameters appended to the authorization
+	// request, for a provider that needs one to behave as the Workbench
+	// expects; Google, for example, issues a refresh token only when
+	// asked with access_type=offline. Validation refuses any parameter
+	// the Workbench sets itself (see reservedOIDCAuthParams), and the
+	// login handler reads the map on every request, so a reload applies
+	// it.
+	AuthParams map[string]string `yaml:"auth_params" json:"auth_params"`
+
 	// AllowUnprefixedStateCookie acknowledges that, behind a
 	// TLS-terminating reverse proxy with no http.trusted_proxies, the
 	// login state cookie cannot use the "__Host-" name prefix, and so a
@@ -317,6 +329,25 @@ type OIDCConfig struct {
 	// validateOIDCStateCookiePrefix. It is a pointer for the same reason
 	// ProvisionUsers is; read it through UnprefixedStateCookieAllowed.
 	AllowUnprefixedStateCookie *bool `yaml:"allow_unprefixed_state_cookie" json:"allow_unprefixed_state_cookie"`
+
+	// AllowAPITokens lets accounts that sign in through an identity
+	// provider own API tokens. An API token is checked against the
+	// Workbench's own database only, so a federated user's token keeps
+	// working after the provider removes the user, until it expires or
+	// is revoked; that is why the setting is off unless switched on
+	// (issue #742). It applies whether or not federated login is
+	// enabled, since accounts linked earlier remain federated, and a
+	// reload applies it. It is a pointer for the same reason
+	// ProvisionUsers is; read it through APITokensAllowed.
+	AllowAPITokens *bool `yaml:"allow_api_tokens" json:"allow_api_tokens"`
+}
+
+// APITokensAllowed returns the effective value of AllowAPITokens,
+// defaulting to false when the pointer is nil: an operator who has said
+// nothing has not accepted tokens that outlive the user's removal at the
+// identity provider.
+func (o OIDCConfig) APITokensAllowed() bool {
+	return o.AllowAPITokens != nil && *o.AllowAPITokens
 }
 
 // EffectiveClientSecret returns the OIDC client secret to use. An inline
@@ -461,6 +492,16 @@ type ConnectionSecurityConfig struct {
 	// Evaluated after AllowedHosts.
 	// Example: ["metadata.internal", "169.254.169.254"]
 	BlockedHosts []string `yaml:"blocked_hosts"`
+
+	// SSLCertDir is the directory that the sslcert, sslkey and
+	// sslrootcert files of every monitored connection must live in. The
+	// server reads those files itself when it connects, so an
+	// unrestricted path would let anyone who can create a connection
+	// make the server open any file it can read. Paths are checked when
+	// a connection is created or updated and again at connect time.
+	// Default: empty, which refuses every connection that names an SSL
+	// file (sslrootcert=system, the platform trust store, is allowed).
+	SSLCertDir string `yaml:"ssl_cert_dir"`
 }
 
 // BuildConnectionString creates a PostgreSQL connection string from DatabaseConfig
@@ -476,23 +517,62 @@ func (cfg *DatabaseConfig) BuildConnectionString() string {
 	// When no password is resolved, emit the username only (no ':' and
 	// no empty password component) so pgx can still fall back to .pgpass,
 	// preserving the previous behavior.
-	var userinfo string
+	userinfo := url.User(cfg.User)
 	if password := cfg.EffectivePassword(); password != "" {
-		userinfo = url.UserPassword(cfg.User, password).String()
-	} else {
-		userinfo = url.User(cfg.User).String()
+		userinfo = url.UserPassword(cfg.User, password)
 	}
 
-	connStr := fmt.Sprintf("postgres://%s", userinfo)
-
-	connStr += fmt.Sprintf("@%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-
-	// Add SSL mode
+	// url.URL escapes every component for its position: the path keeps
+	// a database name's '?', '#', '%' and spaces inside the path, and pgx
+	// (since v5.12) strips exactly one leading '/' and decodes every %XX
+	// escape, so the name arrives unchanged. The host list is built by
+	// uriHostList, which gives every host a port.
+	u := url.URL{
+		Scheme: "postgres",
+		User:   userinfo,
+		Host:   uriHostList(cfg.Host, cfg.Port),
+		Path:   "/" + cfg.Database,
+	}
 	if cfg.SSLMode != "" {
-		connStr += "?sslmode=" + cfg.SSLMode
+		// Encoded as a value, so that '&' or '=' cannot add parameters.
+		u.RawQuery = connstring.EncodeURIQuery(url.Values{"sslmode": {cfg.SSLMode}})
 	}
 
-	return connStr
+	return u.String()
+}
+
+// uriHostList turns database.host, which may be a comma-separated list
+// of hosts as libpq accepts, into the netloc list of a URI with a port
+// on every entry. pgx (since v5.11) pairs URI hosts and ports by
+// position, as libpq does, so "h1,h2:5433" would leave h1 on the default
+// port rather than database.port. An entry that carries its own valid
+// port, as "h1:5434" or "[2001:db8::1]:5434", keeps it; every other entry
+// gets port. JoinHostPort brackets an IPv6 address, so its colons cannot
+// be read as a port separator, and an address already in brackets has
+// them removed first rather than nested.
+func uriHostList(hosts string, port int) string {
+	defaultPort := strconv.Itoa(port)
+	entries := strings.Split(hosts, ",")
+	for i, entry := range entries {
+		if h, p, err := net.SplitHostPort(entry); err == nil {
+			if p == "" {
+				p = defaultPort
+			} else if n, convErr := strconv.Atoi(p); convErr != nil || n < 1 || n > 65535 {
+				// Not a port: leave the whole entry as the host, for
+				// pgx to refuse, rather than drop the text.
+				entries[i] = net.JoinHostPort(entry, defaultPort)
+				continue
+			}
+			entries[i] = net.JoinHostPort(h, p)
+			continue
+		}
+		h := entry
+		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+			h = h[1 : len(h)-1]
+		}
+		entries[i] = net.JoinHostPort(h, defaultPort)
+	}
+	return strings.Join(entries, ",")
 }
 
 // LoadPassword resolves the database password from PasswordFile when
@@ -603,6 +683,82 @@ type LLMConfig struct {
 	OpenAICustomHeaders    map[string]string `yaml:"openai_custom_headers"`    // Custom headers for OpenAI requests
 	GeminiCustomHeaders    map[string]string `yaml:"gemini_custom_headers"`    // Custom headers for Gemini requests
 	OllamaCustomHeaders    map[string]string `yaml:"ollama_custom_headers"`    // Custom headers for Ollama requests
+
+	// RequestSettings carries reasoning_effort, prompt_caching and
+	// extra_body, which sit directly under llm and apply to the chat
+	// proxy and the analysis clients alike. Validated by validateConfig.
+	RequestSettings llmsettings.Settings `yaml:",inline"`
+
+	// RateLimit caps how often each user may trigger LLM generations
+	// on the endpoints that adopt it.
+	RateLimit LLMRateLimitConfig `yaml:"rate_limit"`
+}
+
+// LLMRateLimitConfig holds per-user limits on LLM generations, grouped
+// by the endpoint family they govern. It guards the operator's LLM
+// account against accidental runaway cost, such as a client stuck in
+// a loop, rather than against hostile users.
+type LLMRateLimitConfig struct {
+	// Overview limits the AI Overview endpoints.
+	Overview OverviewRateLimitConfig `yaml:"overview"`
+}
+
+// Default per-user limits for AI Overview generations.
+const (
+	DefaultOverviewGenerationsPerHour     = 60
+	DefaultOverviewGenerationBurst        = 20
+	DefaultOverviewRefreshIntervalSeconds = 30
+)
+
+// OverviewRateLimitConfig holds the per-user limits for the AI Overview
+// endpoints. Each field is a pointer so that an omitted setting can be
+// told apart from an explicit 0; read the effective values through the
+// accessor methods, which apply the defaults.
+type OverviewRateLimitConfig struct {
+	// GenerationsPerHourPtr is the sustained number of summary
+	// generations each user may trigger per hour. An explicit 0
+	// disables the limit.
+	GenerationsPerHourPtr *int `yaml:"generations_per_hour"`
+
+	// BurstPtr is the number of generations a user may trigger in
+	// quick succession before the hourly rate applies.
+	BurstPtr *int `yaml:"burst"`
+
+	// RefreshIntervalSecondsPtr is the minimum number of seconds
+	// between forced refreshes (refresh=true) by one user. An explicit
+	// 0 disables the throttle.
+	RefreshIntervalSecondsPtr *int `yaml:"refresh_interval_seconds"`
+}
+
+// GenerationsPerHour returns the effective per-user hourly generation
+// limit, defaulting to DefaultOverviewGenerationsPerHour when the
+// setting was omitted or negative. An explicit 0 disables the limit.
+func (c OverviewRateLimitConfig) GenerationsPerHour() int {
+	if c.GenerationsPerHourPtr == nil || *c.GenerationsPerHourPtr < 0 {
+		return DefaultOverviewGenerationsPerHour
+	}
+	return *c.GenerationsPerHourPtr
+}
+
+// Burst returns the effective per-user generation burst, defaulting to
+// DefaultOverviewGenerationBurst when the setting was omitted or not
+// positive, since a burst below one would deny every generation.
+func (c OverviewRateLimitConfig) Burst() int {
+	if c.BurstPtr == nil || *c.BurstPtr <= 0 {
+		return DefaultOverviewGenerationBurst
+	}
+	return *c.BurstPtr
+}
+
+// RefreshIntervalSeconds returns the effective minimum interval
+// between one user's forced refreshes, defaulting to
+// DefaultOverviewRefreshIntervalSeconds when the setting was omitted
+// or negative. An explicit 0 disables the throttle.
+func (c OverviewRateLimitConfig) RefreshIntervalSeconds() int {
+	if c.RefreshIntervalSecondsPtr == nil || *c.RefreshIntervalSecondsPtr < 0 {
+		return DefaultOverviewRefreshIntervalSeconds
+	}
+	return *c.RefreshIntervalSecondsPtr
 }
 
 // DefaultLLMTemperature is the sampling temperature used when
@@ -794,6 +950,10 @@ func LoadConfig(configPath string, cliFlags CLIFlags) (*Config, error) {
 	// Override with command line flags (highest priority)
 	applyCLIFlags(cfg, cliFlags)
 
+	// Fill in the documented defaults for any connection field that
+	// neither the file nor the flags set
+	applyDatabaseDefaults(cfg.Database)
+
 	// Validate final configuration
 	if err := validateConfig(cfg); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
@@ -850,6 +1010,10 @@ type CLIFlags struct {
 	// Trace file flags
 	TraceFile    string
 	TraceFileSet bool
+
+	// Connection security flags
+	ConnectionSSLCertDir    string
+	ConnectionSSLCertDirSet bool
 }
 
 // defaultConfig returns configuration with hard-coded defaults
@@ -1037,8 +1201,14 @@ func mergeConfig(dest, src *Config) {
 	if len(src.HTTP.Auth.OIDC.GroupMap) > 0 {
 		dest.HTTP.Auth.OIDC.GroupMap = src.HTTP.Auth.OIDC.GroupMap
 	}
+	if len(src.HTTP.Auth.OIDC.AuthParams) > 0 {
+		dest.HTTP.Auth.OIDC.AuthParams = src.HTTP.Auth.OIDC.AuthParams
+	}
 	if src.HTTP.Auth.OIDC.AllowUnprefixedStateCookie != nil {
 		dest.HTTP.Auth.OIDC.AllowUnprefixedStateCookie = src.HTTP.Auth.OIDC.AllowUnprefixedStateCookie
+	}
+	if src.HTTP.Auth.OIDC.AllowAPITokens != nil {
+		dest.HTTP.Auth.OIDC.AllowAPITokens = src.HTTP.Auth.OIDC.AllowAPITokens
 	}
 
 	// Database - if source has database defined, use it
@@ -1139,6 +1309,45 @@ func mergeConfig(dest, src *Config) {
 	if src.LLM.CompactToolDescriptions != "" {
 		dest.LLM.CompactToolDescriptions = src.LLM.CompactToolDescriptions
 	}
+	if src.LLM.RequestSettings.ReasoningEffort != "" {
+		dest.LLM.RequestSettings.ReasoningEffort = src.LLM.RequestSettings.ReasoningEffort
+	}
+	if src.LLM.RequestSettings.PromptCaching != "" {
+		dest.LLM.RequestSettings.PromptCaching = src.LLM.RequestSettings.PromptCaching
+	}
+	if src.LLM.RequestSettings.ExtraBody != nil {
+		dest.LLM.RequestSettings.ExtraBody = src.LLM.RequestSettings.ExtraBody
+	}
+	// Custom header maps replace the destination map whole, as the
+	// other map and list settings do; headers from the environment are
+	// layered on top later, by LoadCustomHeaders and GetProviderHeaders.
+	if len(src.LLM.CustomHeaders) > 0 {
+		dest.LLM.CustomHeaders = src.LLM.CustomHeaders
+	}
+	if len(src.LLM.CustomHeadersFiles) > 0 {
+		dest.LLM.CustomHeadersFiles = src.LLM.CustomHeadersFiles
+	}
+	if len(src.LLM.AnthropicCustomHeaders) > 0 {
+		dest.LLM.AnthropicCustomHeaders = src.LLM.AnthropicCustomHeaders
+	}
+	if len(src.LLM.OpenAICustomHeaders) > 0 {
+		dest.LLM.OpenAICustomHeaders = src.LLM.OpenAICustomHeaders
+	}
+	if len(src.LLM.GeminiCustomHeaders) > 0 {
+		dest.LLM.GeminiCustomHeaders = src.LLM.GeminiCustomHeaders
+	}
+	if len(src.LLM.OllamaCustomHeaders) > 0 {
+		dest.LLM.OllamaCustomHeaders = src.LLM.OllamaCustomHeaders
+	}
+	if src.LLM.RateLimit.Overview.GenerationsPerHourPtr != nil {
+		dest.LLM.RateLimit.Overview.GenerationsPerHourPtr = src.LLM.RateLimit.Overview.GenerationsPerHourPtr
+	}
+	if src.LLM.RateLimit.Overview.BurstPtr != nil {
+		dest.LLM.RateLimit.Overview.BurstPtr = src.LLM.RateLimit.Overview.BurstPtr
+	}
+	if src.LLM.RateLimit.Overview.RefreshIntervalSecondsPtr != nil {
+		dest.LLM.RateLimit.Overview.RefreshIntervalSecondsPtr = src.LLM.RateLimit.Overview.RefreshIntervalSecondsPtr
+	}
 
 	// Knowledgebase - merge if any KB fields are set
 	if src.Knowledgebase.DatabasePath != "" || src.Knowledgebase.Enabled {
@@ -1218,6 +1427,9 @@ func mergeConfig(dest, src *Config) {
 	}
 	if len(src.ConnectionSecurity.BlockedHosts) > 0 {
 		dest.ConnectionSecurity.BlockedHosts = src.ConnectionSecurity.BlockedHosts
+	}
+	if src.ConnectionSecurity.SSLCertDir != "" {
+		dest.ConnectionSecurity.SSLCertDir = src.ConnectionSecurity.SSLCertDir
 	}
 
 	// Builtins - merge individual settings (pointer fields preserve explicit false values)
@@ -1404,6 +1616,9 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.HTTP.Auth.AuditRetentionDaysPtr = intPtr(n)
 		}
 	}
+	if val := os.Getenv("PGEDGE_CONNECTION_SECURITY_SSL_CERT_DIR"); val != "" {
+		cfg.ConnectionSecurity.SSLCertDir = val
+	}
 }
 
 // applyCLIFlags overrides config with CLI flags if they were explicitly set
@@ -1475,6 +1690,37 @@ func applyCLIFlags(cfg *Config, flags CLIFlags) {
 	if flags.TraceFileSet {
 		cfg.TraceFile = flags.TraceFile
 	}
+
+	// Connection security
+	if flags.ConnectionSSLCertDirSet {
+		cfg.ConnectionSecurity.SSLCertDir = flags.ConnectionSSLCertDir
+	}
+}
+
+// applyDatabaseDefaults gives each unset host, port, database and
+// sslmode field of a datastore configuration its documented default, so
+// that a database section in the configuration file that omits one of
+// them behaves as the -db-* flags do (issue #860). It runs after the file
+// and the flags are merged, so either one still overrides the defaults.
+// A nil db (no datastore configured) is left alone. The pool idle time
+// and statement timeout need no default here: the datastore connection
+// code already treats an empty value as its default.
+func applyDatabaseDefaults(db *DatabaseConfig) {
+	if db == nil {
+		return
+	}
+	if db.Host == "" {
+		db.Host = "localhost"
+	}
+	if db.Port == 0 {
+		db.Port = 5432
+	}
+	if db.Database == "" {
+		db.Database = "postgres"
+	}
+	if db.SSLMode == "" {
+		db.SSLMode = "prefer"
+	}
 }
 
 // validateConfig checks if the configuration is valid
@@ -1494,7 +1740,20 @@ func validateConfig(cfg *Config) error {
 		return fmt.Errorf("database user is required (set via -db-user flag or config file)")
 	}
 
-	// OIDC configuration validation
+	if dir := cfg.ConnectionSecurity.SSLCertDir; dir != "" && !filepath.IsAbs(dir) {
+		return fmt.Errorf("connection_security.ssl_cert_dir must be an absolute path")
+	}
+
+	if err := cfg.LLM.RequestSettings.Validate("llm"); err != nil {
+		return err
+	}
+
+	// OIDC configuration validation. auth_params is checked whether or
+	// not federated login is enabled, so that a reload switching it on
+	// cannot be the first time a reserved parameter is noticed.
+	if err := validateOIDCAuthParams(cfg.HTTP.Auth.OIDC.AuthParams); err != nil {
+		return err
+	}
 	if cfg.HTTP.Auth.OIDC.IsEnabled() {
 		oidc := cfg.HTTP.Auth.OIDC
 		if oidc.Issuer == "" {
@@ -1656,25 +1915,9 @@ type configDataDir struct {
 // before the full config is loaded. It returns an empty string if the file
 // does not exist, is empty, or does not specify data_dir.
 func LoadConfigDataDir(configPath string) (string, error) {
-	if configPath == "" {
-		return "", nil
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", fmt.Errorf("failed to read config file: %w", err)
-	}
-
-	if len(data) == 0 {
-		return "", nil
-	}
-
 	var cfg configDataDir
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("failed to parse config file: %w", err)
+	if err := readConfigFileInto(configPath, &cfg); err != nil {
+		return "", err
 	}
 
 	return cfg.DataDir, nil
@@ -1694,28 +1937,68 @@ type configSecretFile struct {
 // when the file does not exist, is empty, or sets no secret_file, in
 // which case the caller falls back to the default search order.
 func LoadConfigSecretFile(configPath string) (string, error) {
+	var cfg configSecretFile
+	if err := readConfigFileInto(configPath, &cfg); err != nil {
+		return "", err
+	}
+
+	return cfg.SecretFile, nil
+}
+
+// configOIDCAllowAPITokens is a minimal struct for extracting just the
+// http.auth.oidc.allow_api_tokens setting from a config file.
+type configOIDCAllowAPITokens struct {
+	HTTP struct {
+		Auth struct {
+			OIDC struct {
+				AllowAPITokens *bool `yaml:"allow_api_tokens"`
+			} `yaml:"oidc"`
+		} `yaml:"auth"`
+	} `yaml:"http"`
+}
+
+// LoadConfigOIDCAllowAPITokens extracts just the
+// http.auth.oidc.allow_api_tokens setting from a config file, so that
+// the command line, which runs before the full configuration is loaded,
+// refuses an API token for a federated account exactly as the server
+// does. It returns false, the setting's default, when the file does not
+// exist, is empty, or does not set it.
+func LoadConfigOIDCAllowAPITokens(configPath string) (bool, error) {
+	var cfg configOIDCAllowAPITokens
+	if err := readConfigFileInto(configPath, &cfg); err != nil {
+		return false, err
+	}
+
+	allowed := cfg.HTTP.Auth.OIDC.AllowAPITokens
+	return allowed != nil && *allowed, nil
+}
+
+// readConfigFileInto parses a config file into out, a minimal struct
+// naming only the settings an early reader needs. It leaves out
+// untouched when the path is empty, or the file does not exist or is
+// empty.
+func readConfigFileInto(configPath string, out any) error {
 	if configPath == "" {
-		return "", nil
+		return nil
 	}
 
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return nil
 		}
-		return "", fmt.Errorf("failed to read config file: %w", err)
+		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
 	if len(data) == 0 {
-		return "", nil
+		return nil
 	}
 
-	var cfg configSecretFile
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("failed to parse config file: %w", err)
+	if err := yaml.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("failed to parse config file: %w", err)
 	}
 
-	return cfg.SecretFile, nil
+	return nil
 }
 
 // GetDefaultSecretPath returns the path to an existing default

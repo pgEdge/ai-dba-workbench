@@ -148,8 +148,14 @@ var partitionCandidatesQuery = sqlmarker.Tag(`
         ORDER BY c.relname
     `)
 
-// EnsurePartition creates a partition for the given week if it doesn't exist
+// EnsurePartition creates a partition for the given week if it doesn't
+// exist. Under ColdFront it does nothing: the metrics tables are views
+// over Iceberg tables that ColdFront partitions itself.
 func EnsurePartition(ctx context.Context, conn DatastoreQuerier, tableName string, timestamp time.Time) error {
+	if ColdFrontMetricsEnabled() {
+		return nil
+	}
+
 	nameSuffix, weekStart, weekEnd := weeklyPartitionBounds(timestamp)
 
 	partitionName := fmt.Sprintf("%s_%s", tableName, nameSuffix)
@@ -201,14 +207,21 @@ func EnsurePartition(ctx context.Context, conn DatastoreQuerier, tableName strin
 // Rows result set. Doing so surfaces as a "conn busy" error. The two
 // catalog queries used here are therefore fully drained and closed
 // before any DROP TABLE is issued against the same connection.
+//
+// Under ColdFront it drops nothing: ColdFront and the operator own the
+// lifecycle of the metrics data, and the Workbench performs no retention.
 func DropExpiredPartitions(ctx context.Context, conn DatastoreQuerier, tableName string, retentionDays int) (int, error) {
+	if ColdFrontMetricsEnabled() {
+		return 0, nil
+	}
+
 	// Calculate the cutoff timestamp
 	cutoff := time.Now().AddDate(0, 0, -retentionDays)
 
 	// For change-tracked probes (pg_settings, pg_hba_file_rules,
-	// pg_ident_file_mappings, pg_server_info) find the most recent
-	// partition with data for each connection. These partitions must
-	// never be dropped, regardless of age.
+	// pg_ident_file_mappings, pg_server_info, pg_extension) find the
+	// most recent partition with data for each connection. These
+	// partitions must never be dropped, regardless of age.
 	protectedPartitions, err := loadProtectedPartitions(ctx, conn, tableName)
 	if err != nil {
 		return 0, err
@@ -276,16 +289,17 @@ func loadProtectedPartitions(ctx context.Context, conn DatastoreQuerier, tableNa
 	protected := make(map[string]bool)
 
 	switch tableName {
-	case "pg_settings", "pg_hba_file_rules", "pg_ident_file_mappings", "pg_server_info":
+	case "pg_settings", "pg_hba_file_rules", "pg_ident_file_mappings", "pg_server_info",
+		"pg_extension":
 		// change-tracked; proceed
 	default:
 		return protected, nil
 	}
 
-	// tableName is one of the four change-tracked probe names matched by
+	// tableName is one of the five change-tracked probe names matched by
 	// the switch above, and protectedPartitionsQuery quotes it with
 	// pgx.Identifier; a relation cannot be bound as a placeholder.
-	//nosemgrep: go_sql_rule-concat-sqli -- table name is one of four internal probe names, sanitized by pgx.Identifier
+	//nosemgrep: go_sql_rule-concat-sqli -- table name is one of five internal probe names, sanitized by pgx.Identifier
 	rows, err := conn.Query(ctx, protectedPartitionsQuery(tableName))
 	if err != nil {
 		return nil, fmt.Errorf("failed to query protected partitions for %s: %w", tableName, err)

@@ -102,8 +102,10 @@ database. It holds two kinds of source:
 // structured, server-built query against one datastore source. Results
 // are limited to the connections rbacChecker reports the caller can
 // read, and to the columns the source catalog permits. visibilityLister
-// may be nil when no datastore is configured.
-func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visibilityLister auth.ConnectionVisibilityLister) Tool {
+// may be nil when no datastore is configured. record audits a refused
+// connection_ids entry as connection.read on the bare connections
+// target, since one call may name several IDs, and may be nil.
+func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visibilityLister auth.ConnectionVisibilityLister, record DenialRecorder) Tool {
 	return Tool{
 		Definition: mcp.Tool{
 			Name:               "query_datastore",
@@ -149,6 +151,8 @@ func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visib
 			sql, queryArgs, err := buildDatastoreQuery(src, req, vis, time.Now())
 			if err != nil {
 				if errors.Is(err, errConnectionNotAccessible) {
+					record.deny(ctx, deniedActionConnectionRead,
+						connectionsTarget, connectionAccessDenied)
 					return connectionNotAccessibleResponse(ctx, pool, rbacChecker, visibilityLister), nil
 				}
 				return mcp.NewToolError(err.Error())
@@ -164,6 +168,8 @@ func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visib
 					return mcp.NewToolError("Failed to resolve accessible connections")
 				}
 				if !exist {
+					record.deny(ctx, deniedActionConnectionRead,
+						connectionsTarget, connectionAccessDenied)
 					return connectionNotAccessibleResponse(ctx, pool, rbacChecker, visibilityLister), nil
 				}
 			}
@@ -177,6 +183,7 @@ func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visib
 			if errResp != nil {
 				return *errResp, nil
 			}
+			redactDatastoreStatements(qr, src)
 
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "Datastore Query: %s\n\n", src.Name)
@@ -209,6 +216,30 @@ const datastoreDefaultWindowHint = "No rows in the default window (the hour befo
 // statement timeout raises.
 const sqlstateQueryCanceled = "57014"
 
+// On pgEdge ColdFront, a statement timeout that fires while pg_duckdb
+// is executing a metrics view read is reported as an internal_error
+// (XX000) from DuckDB's executor whose message contains
+// duckdbQueryCanceledMarker (DuckDB's own spelling), not as 57014.
+const (
+	sqlstateInternalError     = "XX000"
+	duckdbQueryCanceledMarker = "Query cancelled" //nolint:misspell // DuckDB's message text
+)
+
+// isStatementTimeout reports whether err is a statement canceled by a
+// timeout: PostgreSQL's 57014, pg_duckdb's canceled-query error, or a
+// context deadline.
+func isStatementTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == sqlstateQueryCanceled ||
+		(pgErr.Code == sqlstateInternalError && strings.Contains(pgErr.Message, duckdbQueryCanceledMarker))
+}
+
 // Messages for a datastore statement that fails once it is running.
 const (
 	datastoreQueryFailedMsg  = "The query failed; check the filter values and column types."
@@ -224,8 +255,7 @@ const (
 func datastoreQueryErrorFormatter(source string) queryErrorFormatter {
 	return func(stage string, err error) string {
 		logging.Error("query_datastore_failed", "source", source, "stage", stage, "error", err)
-		var pgErr *pgconn.PgError
-		if (errors.As(err, &pgErr) && pgErr.Code == sqlstateQueryCanceled) || errors.Is(err, context.DeadlineExceeded) {
+		if isStatementTimeout(err) {
 			return datastoreQueryTimeoutMsg
 		}
 		return datastoreQueryFailedMsg
@@ -238,7 +268,7 @@ func datastoreConnectionsExist(ctx context.Context, pool *pgxpool.Pool, ids []in
 	var missing bool
 	err := pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM unnest($1::int[]) AS want(id)
-		                WHERE NOT EXISTS (SELECT 1 FROM public.connections c
+		                WHERE NOT EXISTS (SELECT 1 FROM connections c
 		                                  WHERE c.id = want.id AND c.deleted_at IS NULL))`,
 		ids).Scan(&missing)
 	if err != nil {

@@ -25,24 +25,19 @@ import {
 } from '@dnd-kit/core';
 import type { Theme } from '@mui/material/styles';
 import type { Cluster, Server } from './utils';
-import {
-    Box,
-    Typography,
-    IconButton,
-    Tooltip,
-    TextField,
-    InputAdornment,
-    Skeleton,
-    alpha,
-    useTheme,
-} from '@mui/material';
-import {
-    Search as SearchIcon,
-    Storage as ServerIcon,
-    Refresh as RefreshIcon,
-    Add as AddIcon,
-    Autorenew as AutorenewIcon,
-} from '@mui/icons-material';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import IconButton from '@mui/material/IconButton';
+import Tooltip from '@mui/material/Tooltip';
+import TextField from '@mui/material/TextField';
+import InputAdornment from '@mui/material/InputAdornment';
+import Skeleton from '@mui/material/Skeleton';
+import { alpha, useTheme } from '@mui/material/styles';
+import SearchIcon from '@mui/icons-material/Search';
+import ServerIcon from '@mui/icons-material/Storage';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import AddIcon from '@mui/icons-material/Add';
+import AutorenewIcon from '@mui/icons-material/Autorenew';
 import ServerDialog from '../ServerDialog';
 import GroupDialog from '../GroupDialog';
 import ClusterConfigDialog from '../ClusterConfigDialog';
@@ -50,6 +45,7 @@ import DeleteConfirmationDialog from '../DeleteConfirmationDialog';
 import AddMenu from '../AddMenu';
 import { apiFetch, apiGet } from '../../utils/apiClient';
 import { logger } from '../../utils/logger';
+import { getDbClusterId } from '../../utils/clusterHelpers';
 
 // Import sub-components
 import { STORAGE_KEYS } from './constants';
@@ -370,17 +366,30 @@ const ClusterNavigator: React.FC<ClusterNavigatorProps> = ({
         return map;
     }, [data]);
 
+    // Map each topology cluster ID to its numeric clusters.id, so that
+    // auto-detected clusters (whose IDs are server-{id} or
+    // cluster-spock-{prefix}) match their cluster blackouts. #809.
+    const clusterDbIdMap = useMemo(() => {
+        const map = new Map<string, number>();
+        data.forEach(group => {
+            group.clusters?.forEach(cluster => {
+                const dbId = getDbClusterId(cluster);
+                if (dbId !== undefined) {map.set(cluster.id, dbId);}
+            });
+        });
+        return map;
+    }, [data]);
+
     // Check if a cluster has a direct or inherited blackout
     const getClusterBlackoutStatus = useCallback((clusterId: string): { active: boolean; inherited: boolean } => {
-        // Parse numeric ID from cluster-{id} format
-        const numericId = parseInt(clusterId.replace('cluster-', ''), 10);
-        const directBlackout = !Number.isNaN(numericId) && activeBlackouts.some(
+        const numericId = clusterDbIdMap.get(clusterId);
+        const directBlackout = numericId !== undefined && activeBlackouts.some(
             b => b.scope === 'cluster' && b.cluster_id === numericId,
         );
         if (directBlackout) {return { active: true, inherited: false };}
         if (isEstateBlackedOut) {return { active: true, inherited: true };}
         return { active: false, inherited: false };
-    }, [activeBlackouts, isEstateBlackedOut]);
+    }, [activeBlackouts, isEstateBlackedOut, clusterDbIdMap]);
 
     // Check if a server has a direct or inherited blackout
     const getServerBlackoutStatus = useCallback((serverId: number): { active: boolean; inherited: boolean } => {

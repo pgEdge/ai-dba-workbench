@@ -568,6 +568,25 @@ func TestClusterOverridesAndUpserts_Integration(t *testing.T) {
 		if _, ok := overrides["logical:hidden"]; ok {
 			t.Errorf("Dismissed cluster appeared in overrides")
 		}
+		// Each override carries its row's ID (issue #809).
+		var binaryID int
+		if err := pool.QueryRow(ctx, "SELECT id FROM clusters WHERE auto_cluster_key = 'binary:1'").Scan(&binaryID); err != nil {
+			t.Fatalf("select binary:1 id: %v", err)
+		}
+		if got := overrides["binary:1"].ID; got != binaryID {
+			t.Errorf("binary:1 override ID = %d, want %d", got, binaryID)
+		}
+	})
+
+	t.Run("GetClusterOverrides reports a row it cannot scan", func(t *testing.T) {
+		// A NULL name cannot be scanned into a string. This runs on the
+		// per-test schema, which the cleanup drops.
+		mustExecClusterQueries(t, pool, "ALTER TABLE clusters ALTER COLUMN name DROP NOT NULL")
+		mustExecClusterQueries(t, pool, "UPDATE clusters SET name = NULL WHERE auto_cluster_key = 'binary:1'")
+		if _, err := ds.GetClusterOverrides(ctx); err == nil || !strings.Contains(err.Error(), "failed to scan") {
+			t.Errorf("GetClusterOverrides scan error = %v", err)
+		}
+		mustExecClusterQueries(t, pool, "UPDATE clusters SET name = 'renamed' WHERE auto_cluster_key = 'binary:1'")
 	})
 
 	t.Run("group auto keys", func(t *testing.T) {
@@ -855,4 +874,72 @@ func TestClusterQueries_ExistingClusterErrorPaths(t *testing.T) {
 	if err := ds.DismissAutoDetectedClusterKeys(ctx, []string{"spock:a"}); err == nil {
 		t.Errorf("DismissAutoDetectedClusterKeys: expected the detach to fail")
 	}
+}
+
+// TestDeleteCluster_StatementFailures covers the failed dismiss UPDATE
+// of an auto-detected cluster, the failed hard DELETE of a user-created
+// one, and a hard DELETE that removes no row, using triggers that raise
+// or skip the statement.
+func TestDeleteCluster_StatementFailures(t *testing.T) {
+	ds, pool, cleanup := newSyncAutoDetectedTestDatastore(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	mustExecClusterQueries(t, pool, `
+		CREATE OR REPLACE FUNCTION raise_on_clusters() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'injected clusters failure';
+		END $$;
+		CREATE OR REPLACE FUNCTION skip_on_clusters() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			RETURN NULL;
+		END $$;`)
+	// The functions outlive the tables the cleanup drops.
+	defer mustExecClusterQueries(t, pool, `
+		DROP FUNCTION IF EXISTS raise_on_clusters() CASCADE;
+		DROP FUNCTION IF EXISTS skip_on_clusters() CASCADE;`)
+
+	t.Run("dismiss update fails", func(t *testing.T) {
+		var id int
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO clusters (name, auto_cluster_key)
+			VALUES ('auto', 'spock:fail') RETURNING id`).Scan(&id); err != nil {
+			t.Fatalf("Failed to insert cluster: %v", err)
+		}
+		mustExecClusterQueries(t, pool, `
+			CREATE TRIGGER raise_on_update BEFORE UPDATE ON clusters
+			FOR EACH ROW EXECUTE FUNCTION raise_on_clusters()`)
+		defer mustExecClusterQueries(t, pool,
+			`DROP TRIGGER raise_on_update ON clusters`)
+		if err := ds.DeleteCluster(ctx, id); err == nil {
+			t.Error("DeleteCluster: expected the dismiss to fail")
+		}
+	})
+
+	t.Run("hard delete fails", func(t *testing.T) {
+		id := insertSyncTestCluster(t, pool, "user-fail")
+		mustExecClusterQueries(t, pool, `
+			CREATE TRIGGER raise_on_delete BEFORE DELETE ON clusters
+			FOR EACH ROW EXECUTE FUNCTION raise_on_clusters()`)
+		defer mustExecClusterQueries(t, pool,
+			`DROP TRIGGER raise_on_delete ON clusters`)
+		if err := ds.DeleteCluster(ctx, id); err == nil ||
+			errors.Is(err, ErrClusterNotFound) {
+			t.Errorf("DeleteCluster: error = %v, want the delete failure", err)
+		}
+	})
+
+	t.Run("hard delete removes nothing", func(t *testing.T) {
+		id := insertSyncTestCluster(t, pool, "user-skip")
+		mustExecClusterQueries(t, pool, `
+			CREATE TRIGGER skip_on_delete BEFORE DELETE ON clusters
+			FOR EACH ROW EXECUTE FUNCTION skip_on_clusters()`)
+		defer mustExecClusterQueries(t, pool,
+			`DROP TRIGGER skip_on_delete ON clusters`)
+		if err := ds.DeleteCluster(ctx, id); !errors.Is(err, ErrClusterNotFound) {
+			t.Errorf("DeleteCluster: error = %v, want %v", err, ErrClusterNotFound)
+		}
+	})
 }

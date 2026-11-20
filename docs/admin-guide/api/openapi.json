@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "AI DBA Workbench API",
-    "version": "1.0.0",
+    "version": "2.0.0-beta1",
     "description": "REST API for AI DBA Workbench - PostgreSQL monitoring and AI-assisted database administration"
   },
   "servers": [
@@ -269,7 +269,7 @@
             }
           },
           "403": {
-            "description": "Permission denied, or the API token's connection scope does not cover the target",
+            "description": "Permission denied, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -373,7 +373,7 @@
             }
           },
           "403": {
-            "description": "Permission denied, or the API token's connection scope does not cover the target",
+            "description": "Permission denied, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -578,7 +578,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_alert_rules permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_alert_rules permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -679,6 +679,22 @@
             }
           },
           {
+            "name": "active_start",
+            "in": "query",
+            "description": "Keep only alerts not cleared before this time (RFC3339); with active_end, alerts active at some instant in the range",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active_end",
+            "in": "query",
+            "description": "Keep only alerts triggered at or before this time (RFC3339); with active_start, alerts active at some instant in the range",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "description": "Maximum number of results (default 100)",
@@ -702,6 +718,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AlertListResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "active_start is after active_end",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1054,6 +1080,87 @@
           },
           "503": {
             "description": "Datastore not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/alerts/reasoning": {
+      "get": {
+        "summary": "Get Tier 3 reasoning for alert",
+        "description": "Explains why an anomaly alert's Tier 3 classification raised it. For a verdict from a reasoning model, the model's stored reasoning is returned. A decision model returns a probability rather than text, so the first request for such an alert asks the configured LLM for an explanation, stores it on the alert and returns it; later requests return the stored text. Concurrent first requests share one LLM call. Generation failures are reported as status unavailable rather than as an error, so the request may be retried. Any caller who can see the alert may read, and so trigger, its reasoning; an alert the caller cannot see is answered with 404, exactly as a missing one",
+        "operationId": "getAlertReasoning",
+        "tags": [
+          "Alerts"
+        ],
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "query",
+            "description": "Alert ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tier 3 reasoning, or why none is available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertReasoningResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid alert_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found, or not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed; the Allow header names GET"
+          },
+          "500": {
+            "description": "Failed to load the alert",
             "content": {
               "application/json": {
                 "schema": {
@@ -1423,7 +1530,17 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The target connection, cluster or group was not found or is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1481,7 +1598,7 @@
             }
           },
           "404": {
-            "description": "Schedule not found",
+            "description": "Schedule not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1558,7 +1675,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -1568,7 +1685,7 @@
             }
           },
           "404": {
-            "description": "Schedule not found",
+            "description": "Schedule not found, or its current target is not visible to the caller, or the new target connection, cluster or group was not found or is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1629,7 +1746,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -1639,7 +1756,7 @@
             }
           },
           "404": {
-            "description": "Schedule not found",
+            "description": "Schedule not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1803,7 +1920,17 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The target connection, cluster or group was not found or is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1861,7 +1988,7 @@
             }
           },
           "404": {
-            "description": "Blackout not found",
+            "description": "Blackout not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1938,7 +2065,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -1948,7 +2075,7 @@
             }
           },
           "404": {
-            "description": "Blackout not found",
+            "description": "Blackout not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -2009,7 +2136,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -2019,7 +2146,7 @@
             }
           },
           "404": {
-            "description": "Blackout not found",
+            "description": "Blackout not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -2077,7 +2204,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -2087,7 +2214,7 @@
             }
           },
           "404": {
-            "description": "Blackout not found",
+            "description": "Blackout not found, or its target is not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -2281,7 +2408,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -2380,7 +2507,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -2737,7 +2864,7 @@
       },
       "delete": {
         "summary": "Delete a cluster group",
-        "description": "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
+        "description": "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group, and the caller must see every member connection of the group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
         "operationId": "deleteClusterGroup",
         "tags": [
           "Cluster Groups"
@@ -2768,7 +2895,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission or ownership of the cluster group, or the API token's connection scope does not cover every connection",
+            "description": "Requires manage_connections permission or ownership of the cluster group, or the API token's connection scope does not cover every connection, or the group has a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -3185,7 +3312,7 @@
       },
       "put": {
         "summary": "Update a cluster",
-        "description": "Updates cluster name, description, or group assignment. Also accepts the transient auto-detected IDs server-{id} and cluster-spock-{prefix}, with an optional auto_cluster_key that must name the same cluster. Requires manage_connections permission. A cluster or group the caller cannot see is answered with 404, as a missing one is; the default group is always writable.",
+        "description": "Updates cluster name, description, or group assignment. Also accepts the transient auto-detected IDs server-{id} and cluster-spock-{prefix}, with an optional auto_cluster_key that must name the same cluster. Requires manage_connections permission. A cluster or group the caller cannot see is answered with 404, as a missing one is; the default group is always writable. A change of group requires the caller to see every member connection of the cluster being moved.",
         "operationId": "updateCluster",
         "tags": [
           "Clusters"
@@ -3244,7 +3371,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target, or the request changes the group of a cluster with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -3272,7 +3399,7 @@
       },
       "delete": {
         "summary": "Delete a cluster",
-        "description": "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission. A cluster the caller cannot see is answered with 404, as a missing one is.",
+        "description": "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission, and the caller must see every member connection of the cluster. A cluster the caller cannot see is answered with 404, as a missing one is.",
         "operationId": "deleteCluster",
         "tags": [
           "Clusters"
@@ -3303,7 +3430,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target, or the cluster has a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -3712,7 +3839,7 @@
       },
       "post": {
         "summary": "Add server to cluster",
-        "description": "Assigns a server connection to a cluster with an optional role. Requires manage_connections permission.",
+        "description": "Assigns a server connection to a cluster with an optional role. A connection moved from another cluster loses every topology relationship that names it outside this cluster. Requires manage_connections permission.",
         "operationId": "addServerToCluster",
         "tags": [
           "Clusters"
@@ -3784,7 +3911,7 @@
     "/clusters/{id}/servers/{connectionId}": {
       "delete": {
         "summary": "Remove server from cluster",
-        "description": "Removes a server connection from a cluster. Requires manage_connections permission.",
+        "description": "Removes a server connection from a cluster. Requires manage_connections permission. A connection the caller cannot see is answered with 404, as one that is not a member is.",
         "operationId": "removeServerFromCluster",
         "tags": [
           "Clusters"
@@ -3835,6 +3962,16 @@
           },
           "403": {
             "description": "Requires manage_connections permission, or the API token's connection scope does not cover the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cluster not found or not visible to the caller, or connection not found in the cluster or not visible to the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -4411,7 +4548,7 @@
       },
       "put": {
         "summary": "Update connection cluster assignment",
-        "description": "Reassigns the connection to a different cluster or resets its membership source. Requires manage_connections permission.",
+        "description": "Reassigns the connection to a different cluster or resets its membership source. The change deletes every topology relationship that names the connection in any cluster other than its new one (all of them when it is unassigned). Requires manage_connections permission.",
         "operationId": "updateConnectionCluster",
         "tags": [
           "Connections"
@@ -5712,7 +5849,7 @@
     "/memories/{id}": {
       "patch": {
         "summary": "Update memory pin status",
-        "description": "Updates the pinned status of a memory",
+        "description": "Updates the pinned status of the caller's own memory, or of a system-scoped memory when the caller holds the store_system_memory permission",
         "operationId": "updateMemoryPinned",
         "tags": [
           "Memory"
@@ -5778,8 +5915,18 @@
               }
             }
           },
+          "403": {
+            "description": "Permission denied: a system-scoped memory requires the store_system_memory permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "Memory not found",
+            "description": "Memory not found or not accessible",
             "content": {
               "application/json": {
                 "schema": {
@@ -5867,10 +6014,199 @@
         ]
       }
     },
+    "/metrics/anomaly-comparison": {
+      "get": {
+        "summary": "Compare a metric with its anomaly baselines",
+        "description": "Returns a metric's values on one connection over a time window, each scored against the baseline row and Tier 1 scoring settings the alerter uses, bucketed so that no deviation is averaged away",
+        "operationId": "getAnomalyComparison",
+        "tags": [
+          "Metrics"
+        ],
+        "parameters": [
+          {
+            "name": "connection_id",
+            "in": "query",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "metric",
+            "in": "query",
+            "description": "Baselined metric name, as listed by /metrics/anomaly-comparison/metrics",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database_name",
+            "in": "query",
+            "description": "Database; required for a per-database metric and rejected for a server-level one",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "time_range",
+            "in": "query",
+            "description": "Time range (1h, 6h, 24h, 7d, 30d, custom; default 24h); custom requires time_start and time_end",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "time_start",
+            "in": "query",
+            "description": "Window start as an RFC 3339 timestamp; required when time_range is custom",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "time_end",
+            "in": "query",
+            "description": "Window end as an RFC 3339 timestamp; required when time_range is custom",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "Baseline model (default as_scored): as_scored applies the row the alerter would score each sample against; the others show that period's row whether or not it is warm",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "as_scored",
+                "daily",
+                "hourly",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "sensitivity",
+            "in": "query",
+            "description": "Band half-width in standard deviations, greater than 0 and at most 10 (default: the scoring settings' default sensitivity)",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "buckets",
+            "in": "query",
+            "description": "Maximum number of points, 1 to 500 (default 300)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Anomaly comparison",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnomalyComparison"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters, an unknown metric, or a database_name that does not match the metric's scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to load the comparison",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/metrics/anomaly-comparison/metrics": {
+      "get": {
+        "summary": "List anomaly comparison metrics",
+        "description": "Returns every baselined metric, sorted by name, with whether it is per database",
+        "operationId": "listAnomalyComparisonMetrics",
+        "tags": [
+          "Metrics"
+        ],
+        "responses": {
+          "200": {
+            "description": "Baselined metrics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ComparisonMetric"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/metrics/baselines": {
       "get": {
         "summary": "Get metric baselines",
-        "description": "Returns baseline values for metrics on a specific connection",
+        "description": "Returns the stored baseline rows of one period type for a connection's metrics, one row per metric, database and period key, exactly as the alerter computed them; rows are never averaged across periods or databases",
         "operationId": "getMetricBaselines",
         "tags": [
           "Metrics"
@@ -5888,7 +6224,7 @@
           {
             "name": "probe_name",
             "in": "query",
-            "description": "Probe name",
+            "description": "Probe name; only metrics named after it with a dot (probe_name.column) are returned",
             "required": true,
             "schema": {
               "type": "string"
@@ -5901,15 +6237,39 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "period_type",
+            "in": "query",
+            "description": "Period type to return (default all): all is the whole lookback window, hourly one row per UTC hour of day, daily one row per UTC weekday",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "hourly",
+                "daily"
+              ]
+            }
+          },
+          {
+            "name": "database_name",
+            "in": "query",
+            "description": "Return only this database's rows, which excludes server-level metrics; when omitted, the rows for every database and the server-level rows are returned, each tagged with database_name",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Baseline values",
+            "description": "Baseline rows",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BaselinesResult"
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MetricBaseline"
+                  }
                 }
               }
             }
@@ -5926,6 +6286,26 @@
           },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to query metric baselines",
             "content": {
               "application/json": {
                 "schema": {
@@ -6198,7 +6578,7 @@
           {
             "name": "order_by",
             "in": "query",
-            "description": "Column to sort by (default: the first entity key column that can be sorted on); the setting, reset_val and boot_val columns of pg_settings are refused",
+            "description": "Column to sort by (default: the first entity key column that can be sorted on); the setting, reset_val and boot_val columns of pg_settings are refused. On a probe with n_live_tup and n_dead_tup columns, dead_tuple_ratio sorts by n_dead_tup / (n_live_tup + n_dead_tup), counting a table with no tuples as 0, then by n_dead_tup",
             "schema": {
               "type": "string"
             }
@@ -6475,6 +6855,14 @@
             }
           },
           {
+            "name": "statement_database_name",
+            "in": "query",
+            "description": "pg_stat_statements only, with exactly one connection: keep the rows of statements that ran in this database. database_name on that probe names the database the statistics were collected through, which carries every database's statements, so this is the filter that matches a Top Queries row. A statement whose database ID no longer resolves to a name is attributed to the database it was collected through, as Top Queries does",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "buckets",
             "in": "query",
             "description": "Number of time buckets, 1 to 500 (default 150). The count is clamped so that no bucket is narrower than the probe's collection interval; a one-hour window on a five-minute probe therefore yields at most 12 buckets however many are requested.",
@@ -6667,7 +7055,7 @@
     "/metrics/top-queries": {
       "get": {
         "summary": "Get top queries",
-        "description": "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. A statement with no executions in the window is not reported. The query text is cut to 65,536 characters, and passwords in known forms in it are masked as ******** on a best-effort basis; a password in another form is returned as stored",
+        "description": "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. Each row covers one statement in one database: a statement run in several databases, such as BEGIN, is reported once for each database, with that database's figures only, and the database_name filter selects one of those rows. A statement with no executions in the window is not reported. The query text is cut to 65,536 characters, and passwords in known forms in it are masked as ******** on a best-effort basis; a password in another form is returned as stored",
         "operationId": "getTopQueries",
         "tags": [
           "Metrics"
@@ -6726,6 +7114,14 @@
             "name": "database_name",
             "in": "query",
             "description": "Filter by exact database name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "query_text",
+            "in": "query",
+            "description": "Keep only queries whose text contains this term, ignoring case, as a plain substring: % and _ match themselves rather than acting as wildcards. The term is matched against the query text with passwords in known forms already masked, so a masked password cannot be searched for. Empty or absent applies no filter; a term longer than 1000 characters, or one that is not valid UTF-8 or contains a NUL character, is rejected with status 400. X-Total-Count and paging reflect the filtered set",
             "schema": {
               "type": "string"
             }
@@ -6922,7 +7318,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7057,7 +7453,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7128,7 +7524,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7276,7 +7672,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7364,7 +7760,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7434,7 +7830,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -7496,6 +7892,16 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid request body, channel incompletely configured or of an unsupported type, or the delivery host or a resolved address is refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -7518,6 +7924,26 @@
           },
           "404": {
             "description": "Channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to fetch the notification channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The test notification could not be delivered",
             "content": {
               "application/json": {
                 "schema": {
@@ -7554,7 +7980,7 @@
           {
             "name": "connection_ids",
             "in": "query",
-            "description": "Comma-separated connection IDs",
+            "description": "Comma-separated connection IDs; cannot be combined with scope_type or scope_id",
             "schema": {
               "type": "string"
             }
@@ -7562,7 +7988,7 @@
           {
             "name": "scope_type",
             "in": "query",
-            "description": "Scope type (estate, group, cluster, server)",
+            "description": "Scope type (server, cluster, group)",
             "schema": {
               "type": "string"
             }
@@ -7578,7 +8004,7 @@
           {
             "name": "scope_name",
             "in": "query",
-            "description": "Scope display name",
+            "description": "Display name for a connection_ids summary; trimmed, stripped of quotes and control characters and capped at 128 characters. Ignored with scope_type or scope_id, whose name is looked up on the server",
             "schema": {
               "type": "string"
             }
@@ -7595,8 +8021,56 @@
               }
             }
           },
+          "400": {
+            "description": "connection_ids combined with scope_type or scope_id, or an invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The scope does not exist or is not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Generation limit reached and no cached summary exists",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Connection visibility could not be resolved, or a scoped or connections summary could not be generated",
             "content": {
               "application/json": {
                 "schema": {
@@ -7616,7 +8090,7 @@
     "/overview/stream": {
       "get": {
         "summary": "Stream overview generation",
-        "description": "Streams overview generation progress via Server-Sent Events (SSE)",
+        "description": "Streams overviews via Server-Sent Events (SSE). Each overview event carries an OverviewResponse payload; every stream opens with the cached summary or, when none is fresh, a generating notice (the estate-wide stream sends an error notice instead once its first refresh has failed), a scoped stream then sends its summary, or an error notice, once it is ready, and a stream over no visible connections opens with an empty notice. Status notices carry no event id",
         "operationId": "streamOverview",
         "tags": [
           "Overview"
@@ -7625,7 +8099,7 @@
           {
             "name": "connection_ids",
             "in": "query",
-            "description": "Comma-separated connection IDs",
+            "description": "Comma-separated connection IDs; cannot be combined with scope_type or scope_id",
             "schema": {
               "type": "string"
             }
@@ -7633,7 +8107,7 @@
           {
             "name": "scope_type",
             "in": "query",
-            "description": "Scope type (estate, group, cluster, server)",
+            "description": "Scope type (server, cluster, group)",
             "schema": {
               "type": "string"
             }
@@ -7642,6 +8116,14 @@
             "name": "scope_id",
             "in": "query",
             "description": "Scope entity ID",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope_name",
+            "in": "query",
+            "description": "Display name for a connection_ids summary; trimmed, stripped of quotes and control characters and capped at 128 characters. Ignored with scope_type or scope_id, whose name is looked up on the server",
             "schema": {
               "type": "string"
             }
@@ -7659,8 +8141,56 @@
               }
             }
           },
+          "400": {
+            "description": "connection_ids combined with scope_type or scope_id, or an invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The scope does not exist or is not visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Generation limit reached and no cached summary exists",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Connection visibility could not be resolved, or the server does not support streaming",
             "content": {
               "application/json": {
                 "schema": {
@@ -7816,7 +8346,7 @@
       },
       "put": {
         "summary": "Update probe configuration",
-        "description": "Updates a probe configuration. Requires manage_probes permission. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does, before the request body is read.",
+        "description": "Updates a probe configuration. Requires manage_probes permission. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does, before the request body is read. Changing a configuration scoped to a connection, cluster or group marks it as an explicit override, which the collector no longer brings in step with the parent defaults.",
         "operationId": "updateProbeConfig",
         "tags": [
           "Probe Configuration"
@@ -7875,7 +8405,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the config is global and the caller cannot see every connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -8057,7 +8587,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -8156,7 +8686,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target",
+            "description": "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see",
             "content": {
               "application/json": {
                 "schema": {
@@ -9573,7 +10103,7 @@
             }
           },
           "403": {
-            "description": "Requires manage_token_scopes permission; a caller who is not a superuser naming any owner but itself, or an owner that does not exist, is refused; or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session",
+            "description": "Requires manage_token_scopes permission; a caller who is not a superuser naming any owner but itself, or an owner that does not exist, is refused; or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session; or the owner signs in through an identity provider while http.auth.oidc.allow_api_tokens is off",
             "content": {
               "application/json": {
                 "schema": {
@@ -10605,19 +11135,25 @@
         "properties": {
           "ack_message": {
             "type": "string",
-            "description": "Acknowledgement message",
-            "nullable": true
+            "description": "Acknowledgement message"
           },
           "acknowledged_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When the alert was acknowledged",
-            "nullable": true
+            "description": "When the alert was acknowledged"
           },
           "acknowledged_by": {
             "type": "string",
-            "description": "Who acknowledged the alert",
-            "nullable": true
+            "description": "Who acknowledged the alert"
+          },
+          "ai_analysis": {
+            "type": "string",
+            "description": "Cached AI analysis report, with any password masked"
+          },
+          "ai_analysis_metric_value": {
+            "type": "number",
+            "format": "double",
+            "description": "Metric value the cached AI analysis was produced for"
           },
           "alert_type": {
             "type": "string",
@@ -10629,25 +11165,40 @@
               "system"
             ]
           },
+          "anomaly_details": {
+            "type": "string",
+            "description": "JSON-encoded detail of how an anomaly alert was scored"
+          },
+          "anomaly_score": {
+            "type": "number",
+            "format": "double",
+            "description": "Anomaly score of an anomaly alert"
+          },
           "cleared_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When the alert was cleared",
-            "nullable": true
+            "description": "When the alert was cleared"
           },
           "connection_id": {
             "type": "integer",
             "description": "Associated connection ID; null for a system alert",
             "nullable": true
           },
+          "correlation_id": {
+            "type": "string",
+            "description": "Correlation identifier set by the alerter"
+          },
+          "database_name": {
+            "type": "string",
+            "description": "Database the alert concerns"
+          },
+          "description": {
+            "type": "string",
+            "description": "Alert description, with any password masked"
+          },
           "false_positive": {
             "type": "boolean",
-            "description": "Whether marked as false positive"
-          },
-          "fired_at": {
-            "type": "string",
-            "format": "date-time",
-            "description": "When the alert fired"
+            "description": "Whether the acknowledgement marked the alert a false positive"
           },
           "id": {
             "type": "integer",
@@ -10657,26 +11208,41 @@
           "last_updated": {
             "type": "string",
             "format": "date-time",
-            "description": "When the alert state was last updated by the alerter (severity changes, metric value updates, reactivation)",
-            "nullable": true
-          },
-          "message": {
-            "type": "string",
-            "description": "Alert message"
+            "description": "When the alert state was last updated by the alerter (severity changes, metric value updates, reactivation)"
           },
           "metric_name": {
             "type": "string",
-            "description": "Metric that triggered the alert",
-            "nullable": true
+            "description": "Metric that triggered the alert"
+          },
+          "metric_unit": {
+            "type": "string",
+            "description": "Unit of the metric value, taken from the alert rule"
           },
           "metric_value": {
             "type": "number",
-            "description": "Metric value when alert was triggered",
-            "nullable": true
+            "format": "double",
+            "description": "Metric value when the alert was triggered or last updated"
+          },
+          "object_name": {
+            "type": "string",
+            "description": "Database object the alert concerns"
+          },
+          "operator": {
+            "type": "string",
+            "description": "Comparison operator applied to the threshold"
+          },
+          "probe_name": {
+            "type": "string",
+            "description": "Probe whose data raised the alert"
+          },
+          "rule_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert rule that raised the alert"
           },
           "server_name": {
             "type": "string",
-            "description": "Server name; empty for a system alert"
+            "description": "Server name; absent for a system alert"
           },
           "severity": {
             "type": "string",
@@ -10698,14 +11264,29 @@
           },
           "threshold_value": {
             "type": "number",
-            "description": "Threshold that was exceeded",
-            "nullable": true
+            "format": "double",
+            "description": "Threshold that was exceeded"
           },
           "title": {
             "type": "string",
             "description": "Alert title"
+          },
+          "triggered_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the alert was triggered"
           }
-        }
+        },
+        "required": [
+          "id",
+          "alert_type",
+          "connection_id",
+          "severity",
+          "title",
+          "description",
+          "status",
+          "triggered_at"
+        ]
       },
       "AlertCountsResult": {
         "type": "object",
@@ -10861,6 +11442,41 @@
           "enabled"
         ]
       },
+      "AlertReasoningResponse": {
+        "type": "object",
+        "properties": {
+          "alert_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert ID"
+          },
+          "reasoning": {
+            "type": "string",
+            "description": "Why the alert was raised; present only when status is available"
+          },
+          "source": {
+            "type": "string",
+            "description": "The kind of model that made the Tier 3 verdict; omitted when not applicable",
+            "enum": [
+              "decision",
+              "reasoning"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "available when reasoning is returned; unavailable when it could not be generated now (no LLM configured, or the call failed) and a later request may succeed; not_applicable when the alert has no Tier 3 alert verdict to explain",
+            "enum": [
+              "available",
+              "unavailable",
+              "not_applicable"
+            ]
+          }
+        },
+        "required": [
+          "alert_id",
+          "status"
+        ]
+      },
       "AlertRule": {
         "type": "object",
         "properties": {
@@ -10952,6 +11568,75 @@
             "description": "Default threshold value"
           }
         }
+      },
+      "AnomalyComparison": {
+        "type": "object",
+        "description": "A metric's values against the band the alerter's Tier 1 anomaly detector scores them with",
+        "properties": {
+          "baselines_as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Most recent recalculation of the metric's baselines; null when there are none",
+            "nullable": true
+          },
+          "connection_id": {
+            "type": "integer",
+            "description": "Connection ID"
+          },
+          "database_name": {
+            "type": "string",
+            "description": "Database of a per-database metric; null for a server-level metric",
+            "nullable": true
+          },
+          "default_sensitivity": {
+            "type": "number",
+            "description": "The scoring settings' default sensitivity"
+          },
+          "metric": {
+            "type": "string",
+            "description": "Metric name"
+          },
+          "model": {
+            "type": "string",
+            "description": "Baseline model the band shows",
+            "enum": [
+              "as_scored",
+              "daily",
+              "hourly",
+              "all"
+            ]
+          },
+          "points": {
+            "type": "array",
+            "description": "At most buckets points in time order; each bucket keeps the sample with the largest absolute z-score, or the largest value when none is scored. Never null.",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonPoint"
+            }
+          },
+          "scoring_source": {
+            "type": "string",
+            "description": "alerter when the settings the alerter published were used; defaults when none could be read and the shipped defaults were used",
+            "enum": [
+              "alerter",
+              "defaults"
+            ]
+          },
+          "sensitivity": {
+            "type": "number",
+            "description": "Band half-width in standard deviations used for outside"
+          }
+        },
+        "required": [
+          "metric",
+          "connection_id",
+          "database_name",
+          "model",
+          "sensitivity",
+          "default_sensitivity",
+          "scoring_source",
+          "baselines_as_of",
+          "points"
+        ]
       },
       "AuditEvent": {
         "type": "object",
@@ -11055,26 +11740,6 @@
           "oidc_label": {
             "type": "string",
             "description": "Label for the federated login button, empty when oidc_enabled is false"
-          }
-        }
-      },
-      "BaselinesResult": {
-        "type": "object",
-        "properties": {
-          "baselines": {
-            "type": "object",
-            "description": "Baseline values per metric",
-            "additionalProperties": {
-              "type": "object"
-            }
-          },
-          "connection_id": {
-            "type": "integer",
-            "description": "Connection ID"
-          },
-          "probe_name": {
-            "type": "string",
-            "description": "Probe name"
           }
         }
       },
@@ -11727,6 +12392,82 @@
           }
         }
       },
+      "ComparisonMetric": {
+        "type": "object",
+        "description": "A baselined metric the anomaly comparison accepts",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Metric name, as used by alert rules and metric_baselines"
+          },
+          "per_database": {
+            "type": "boolean",
+            "description": "True when the metric is per database, so the comparison needs database_name"
+          },
+          "probe_name": {
+            "type": "string",
+            "description": "Collector probe whose table the metric is read from"
+          }
+        },
+        "required": [
+          "name",
+          "probe_name",
+          "per_database"
+        ]
+      },
+      "ComparisonPoint": {
+        "type": "object",
+        "description": "One sample scored against the baseline row the model selects at the sample's time; hourly and daily rows are keyed by UTC hour and weekday",
+        "properties": {
+          "cold": {
+            "type": "boolean",
+            "description": "True when the row shown has not passed the warmup gate (explicit models), or when rows apply to the sample but none is warm (as_scored); false when no row applies"
+          },
+          "mean": {
+            "type": "number",
+            "description": "Baseline mean; null when no row applies",
+            "nullable": true
+          },
+          "outside": {
+            "type": "boolean",
+            "description": "True when the sample is scored, not cold, and outside the band; never true for a cold or unscored sample"
+          },
+          "period_type": {
+            "type": "string",
+            "description": "Period of the baseline row applied (all, hourly or daily); null when no row applies",
+            "nullable": true
+          },
+          "stddev": {
+            "type": "number",
+            "description": "Effective standard deviation, after the variance and metric floors, used as the z-score divisor; null when no row applies",
+            "nullable": true
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Sample time (UTC)"
+          },
+          "value": {
+            "type": "number",
+            "description": "Sample value"
+          },
+          "z_score": {
+            "type": "number",
+            "description": "Clamped z-score; null when no row applies or the divisor is zero",
+            "nullable": true
+          }
+        },
+        "required": [
+          "time",
+          "value",
+          "period_type",
+          "mean",
+          "stddev",
+          "cold",
+          "z_score",
+          "outside"
+        ]
+      },
       "Connection": {
         "type": "object",
         "properties": {
@@ -11745,7 +12486,7 @@
           },
           "hostaddr": {
             "type": "string",
-            "description": "Database host IP address",
+            "description": "Database host IP address, which the server connects to in place of the address that host resolves to",
             "nullable": true
           },
           "id": {
@@ -11863,22 +12604,7 @@
           },
           "role": {
             "type": "string",
-            "description": "Cluster role for the connection",
-            "enum": [
-              "standalone",
-              "binary_primary",
-              "binary_standby",
-              "binary_cascading",
-              "logical_publisher",
-              "logical_subscriber",
-              "logical_bidirectional",
-              "spock_node",
-              "spock_standby",
-              "primary",
-              "replica",
-              "node",
-              "unknown"
-            ],
+            "description": "Cluster role for the connection, or null for none: one of standalone, binary_primary, binary_standby, binary_cascading, logical_publisher, logical_subscriber, logical_bidirectional, spock_node, spock_standby, primary, replica, node or unknown",
             "nullable": true
           }
         }
@@ -11896,7 +12622,7 @@
           },
           "hostaddr": {
             "type": "string",
-            "description": "Database host IP address"
+            "description": "Database host IP address, which the server connects to in place of the address that host resolves to. Must be a literal IPv4 or IPv6 address, optionally in one pair of square brackets, and passes the same connection_security blocklist, allowlist and internal-network checks as host; any other value is refused with status 400. An empty string names no address"
           },
           "is_monitored": {
             "type": "boolean",
@@ -11920,11 +12646,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "SSL certificate path"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "SSL key path"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "ssl_mode": {
             "type": "string",
@@ -11932,7 +12658,7 @@
           },
           "ssl_root_cert_path": {
             "type": "string",
-            "description": "SSL root certificate path"
+            "description": "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "username": {
             "type": "string",
@@ -12037,7 +12763,7 @@
           },
           "hostaddr": {
             "type": "string",
-            "description": "Database host IP address"
+            "description": "Database host IP address, which the server connects to in place of the address that host resolves to. Must be a literal IPv4 or IPv6 address, optionally in one pair of square brackets, and passes the same connection_security blocklist, allowlist and internal-network checks as host; any other value is refused with status 400. An empty string names no address"
           },
           "is_monitored": {
             "type": "boolean",
@@ -12061,11 +12787,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "SSL certificate path"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "SSL key path"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "ssl_mode": {
             "type": "string",
@@ -12073,7 +12799,7 @@
           },
           "ssl_root_cert_path": {
             "type": "string",
-            "description": "SSL root certificate path"
+            "description": "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
           },
           "username": {
             "type": "string",
@@ -12983,6 +13709,78 @@
           "content"
         ]
       },
+      "MetricBaseline": {
+        "type": "object",
+        "description": "One stored metric_baselines row. Rows of different periods or databases are never averaged together.",
+        "properties": {
+          "database_name": {
+            "type": "string",
+            "description": "Database the row covers; null for a server-level metric",
+            "nullable": true
+          },
+          "day_of_week": {
+            "type": "integer",
+            "description": "UTC weekday (Sunday = 0) of a daily row; null otherwise",
+            "nullable": true
+          },
+          "earliest_sample_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Oldest sample behind the row; null when unknown",
+            "nullable": true
+          },
+          "hour_of_day": {
+            "type": "integer",
+            "description": "UTC hour (0-23) of an hourly row; null otherwise",
+            "nullable": true
+          },
+          "max": {
+            "type": "number",
+            "description": "Largest sample"
+          },
+          "mean": {
+            "type": "number",
+            "description": "Mean of the samples behind the row"
+          },
+          "metric": {
+            "type": "string",
+            "description": "Metric name"
+          },
+          "min": {
+            "type": "number",
+            "description": "Smallest sample"
+          },
+          "p50": {
+            "type": "number",
+            "description": "Not a percentile: the mean, kept for compatibility"
+          },
+          "p95": {
+            "type": "number",
+            "description": "Not a percentile: the approximation mean + 2 stddev, kept for compatibility"
+          },
+          "p99": {
+            "type": "number",
+            "description": "Not a percentile: the approximation mean + 3 stddev, kept for compatibility"
+          },
+          "period_type": {
+            "type": "string",
+            "description": "Period the row covers",
+            "enum": [
+              "all",
+              "hourly",
+              "daily"
+            ]
+          },
+          "sample_count": {
+            "type": "integer",
+            "description": "Number of raw samples behind the row"
+          },
+          "stddev": {
+            "type": "number",
+            "description": "Standard deviation of the samples behind the row"
+          }
+        }
+      },
       "MetricDataPoint": {
         "type": "object",
         "properties": {
@@ -13500,6 +14298,10 @@
       "OverviewResponse": {
         "type": "object",
         "properties": {
+          "error": {
+            "type": "string",
+            "description": "Generic failure message, present when status is error"
+          },
           "generated_at": {
             "type": "string",
             "format": "date-time",
@@ -13507,11 +14309,11 @@
           },
           "status": {
             "type": "string",
-            "description": "Overview status (ready, generating)"
+            "description": "Present only when no summary is available: generating (no summary yet), empty (the caller can see no connections in the scope) or error (generation failed)"
           },
           "summary": {
-            "type": "object",
-            "description": "AI-generated summary",
+            "type": "string",
+            "description": "AI-generated summary; null while a status is reported",
             "nullable": true
           }
         }
@@ -14514,6 +15316,10 @@
             "type": "string",
             "description": "Auto-detected cluster type (spock, spock_ha, binary, logical, server, manual)"
           },
+          "db_cluster_id": {
+            "type": "integer",
+            "description": "Numeric ID of the clusters row backing an auto-detected cluster, for use as cluster_id in cluster-scoped requests such as blackouts; omitted for standalone servers and clusters without a row"
+          },
           "description": {
             "type": "string",
             "description": "Cluster description",
@@ -14640,6 +15446,17 @@
       "UserInfoResponse": {
         "type": "object",
         "properties": {
+          "admin_permissions": {
+            "type": "array",
+            "description": "Admin permissions the caller holds",
+            "items": {
+              "type": "string"
+            }
+          },
+          "api_tokens_allowed": {
+            "type": "boolean",
+            "description": "Whether the authenticated user's account may own API tokens. False for an account that signs in through an identity provider while http.auth.oidc.allow_api_tokens is off, and omitted when the account cannot be read; it does not say whether the caller may manage tokens, which admin_permissions answers"
+          },
           "authenticated": {
             "type": "boolean",
             "description": "Whether the user is authenticated"

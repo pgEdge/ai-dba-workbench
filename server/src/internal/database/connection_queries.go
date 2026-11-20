@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"net/url"
@@ -23,8 +24,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/connstring"
 	"github.com/pgedge/ai-workbench/pkg/crypto"
+	"github.com/pgedge/ai-workbench/pkg/hostvalidation"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
 	"github.com/pgedge/ai-workbench/server/internal/config"
 )
@@ -272,6 +276,58 @@ func resolveStatementTimeout(value string) (string, error) {
 	return strconv.FormatInt(timeout.Milliseconds(), 10), nil
 }
 
+// coldFrontDatastoreQuery reports whether the datastore stores metrics in
+// pgEdge ColdFront: the coldfront extension is installed, or a relation
+// in the metrics schema is a view, as every one is there (issue #755).
+// It reads the catalog only. The extension is checked as well as the
+// views because it is installed before the collector's migrations
+// create them, so a server started first still detects ColdFront.
+const coldFrontDatastoreQuery = `
+    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'coldfront')
+        OR EXISTS (SELECT 1 FROM pg_class c
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'metrics' AND c.relkind = 'v')
+`
+
+// datastoreExecMode returns the query execution mode for the datastore
+// pool. On plain PostgreSQL it is pgx's default, which caches a named
+// prepared statement per query on each connection.
+//
+// On a pgEdge ColdFront datastore that cache is unsafe. ColdFront
+// attaches its Iceberg catalog ("ice") inside the transaction that first
+// plans a statement over a metrics view; when that transaction rolls
+// back, as every statement timeout, cancellation and read-only
+// rollback.Tx does, the attach is undone, and executing the cached
+// statement again on that pooled connection fails with 'Binder Error:
+// Catalog "ice" does not exist!'. QueryExecModeDescribeExec never
+// creates a named prepared statement: each execution parses the
+// statement afresh on the unnamed statement, in its own transaction,
+// while parameter and result types still come from the server's
+// description, as in the default mode. It costs one extra round trip
+// per query.
+func datastoreExecMode(coldFront bool) pgx.QueryExecMode {
+	if coldFront {
+		return pgx.QueryExecModeDescribeExec
+	}
+	return pgx.QueryExecModeCacheStatement
+}
+
+// detectColdFrontDatastore opens one connection with connConfig and
+// reports whether the datastore is a pgEdge ColdFront one
+// (coldFrontDatastoreQuery).
+func detectColdFrontDatastore(ctx context.Context, connConfig *pgx.ConnConfig) (bool, error) {
+	conn, err := pgx.ConnectConfig(ctx, connConfig.Copy())
+	if err != nil {
+		return false, fmt.Errorf("failed to connect to datastore: %w", err)
+	}
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck // best-effort close of a probe connection
+	var coldFront bool
+	if err := conn.QueryRow(ctx, coldFrontDatastoreQuery).Scan(&coldFront); err != nil {
+		return false, fmt.Errorf("failed to detect the datastore kind: %w", err)
+	}
+	return coldFront, nil
+}
+
 // NewDatastore creates a new datastore connection
 func NewDatastore(cfg *config.DatabaseConfig, serverSecret string) (*Datastore, error) {
 	if cfg == nil {
@@ -286,10 +342,8 @@ func NewDatastore(cfg *config.DatabaseConfig, serverSecret string) (*Datastore, 
 		return nil, fmt.Errorf("failed to parse connection string: %w", err)
 	}
 
-	// Set application name
-	if poolConfig.ConnConfig.RuntimeParams == nil {
-		poolConfig.ConnConfig.RuntimeParams = make(map[string]string)
-	}
+	// Set application name. ParseConfig always allocates RuntimeParams,
+	// so the map needs no nil check.
 	poolConfig.ConnConfig.RuntimeParams["application_name"] = "pgEdge AI DBA Workbench - Server"
 
 	// Bound every statement server-side. See
@@ -320,10 +374,16 @@ func NewDatastore(cfg *config.DatabaseConfig, serverSecret string) (*Datastore, 
 		poolConfig.MaxConnIdleTime = idleTime
 	}
 
-	// Create pool
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	coldFront, err := detectColdFrontDatastore(ctx, poolConfig.ConnConfig)
+	if err != nil {
+		return nil, err
+	}
+	poolConfig.ConnConfig.DefaultQueryExecMode = datastoreExecMode(coldFront)
+
+	// Create pool
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create connection pool: %w", err)
@@ -745,7 +805,30 @@ func (d *Datastore) UpdateConnectionFull(ctx context.Context, id int, params Con
 // the libpq query string and redirect the connection, sending the
 // stored password to a host of the caller's choosing. url.URL escapes
 // the '?' into the path, where pgx reads it back as part of the name.
-func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) string {
+//
+// The stored host and hostaddr are checked before use
+// (hostvalidation.CheckStoredTarget), so a row written before the API
+// validated them, or by any other route, still cannot turn one target
+// into a multi-host list or carry an injected port. A refused row
+// returns ErrUnsafeConnectionTarget.
+//
+// The stored sslcert, sslkey and sslrootcert paths are checked against
+// connection_security.ssl_cert_dir (SetSSLCertDir) for the same reason,
+// because pgx reads those files as soon as it parses the string. A
+// refused path returns ErrUnsafeSSLPath, whose text names no path.
+func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) (string, error) {
+	hostaddr := ""
+	if conn.HostAddr.Valid {
+		hostaddr = conn.HostAddr.String
+	}
+	if err := hostvalidation.CheckStoredTarget(conn.Host, hostaddr); err != nil {
+		return "", fmt.Errorf("connection %d: %w", conn.ID, ErrUnsafeConnectionTarget)
+	}
+	if err := d.checkStoredSSLPaths(conn); err != nil {
+		log.Printf("[WARN] connection %d: refusing stored SSL file path: %v", conn.ID, err)
+		return "", fmt.Errorf("connection %d: %w", conn.ID, ErrUnsafeSSLPath)
+	}
+
 	// Use override database if specified, otherwise use connection's default
 	database := conn.DatabaseName
 	if databaseOverride != "" {
@@ -773,8 +856,8 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 
 	// Use hostaddr if available, otherwise host
 	host := conn.Host
-	if conn.HostAddr.Valid && conn.HostAddr.String != "" {
-		host = conn.HostAddr.String
+	if hostaddr != "" {
+		host = hostaddr
 	}
 
 	// net.JoinHostPort brackets an IPv6 literal, so strip any brackets
@@ -794,11 +877,14 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	addParam("sslcert", conn.SSLCert)
 	addParam("sslkey", conn.SSLKey)
 
-	// pgx strips every leading '/' from the URL path, so a name that
-	// itself begins with '/' (which PostgreSQL allows) would connect to
-	// a different database. Such a name travels in the dbname query
-	// parameter instead, which pgx applies after the path; every other
-	// name keeps the conventional path form.
+	// pgx v5.12.0 (pgconn/parse_url.go) strips exactly one leading '/'
+	// from the URL path, as libpq does, so "//name" would already reach
+	// the server as "/name". Earlier pgx releases trimmed every leading
+	// '/', though, and a name that begins with '/' (which PostgreSQL
+	// allows) would then connect to a different database. Such a name
+	// therefore travels in the dbname query parameter, which pgx applies
+	// after the path, so it does not depend on how a given parser treats
+	// the path; every other name keeps the conventional path form.
 	path := "/" + database
 	if strings.HasPrefix(database, "/") {
 		path = "/"
@@ -810,10 +896,10 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 		User:     userinfo,
 		Host:     net.JoinHostPort(host, strconv.Itoa(conn.Port)),
 		Path:     path,
-		RawQuery: params.Encode(),
+		RawQuery: connstring.EncodeURIQuery(params),
 	}
 
-	return dsn.String()
+	return dsn.String(), nil
 }
 
 // ListDatabases returns a list of databases on a monitored server
@@ -825,17 +911,33 @@ func (d *Datastore) ListDatabases(ctx context.Context, connectionID int) ([]Data
 	}
 
 	// Build connection string to template1 (always exists)
-	connStr := d.BuildConnectionString(conn, password, "template1")
+	connStr, err := d.BuildConnectionString(conn, password, "template1")
+	if err != nil {
+		return nil, err
+	}
 
-	// Connect temporarily
-	tempPool, err := pgxpool.New(ctx, connStr)
+	// Connect temporarily, connecting only to the addresses the policy permits
+	poolConfig, err := pgxpool.ParseConfig(connStr)
+	if err != nil {
+		log.Printf("[ERROR] Unable to parse connection string for connection %d: %s",
+			connectionID, strconv.Quote(describeParseConfigError(err)))
+		return nil, fmt.Errorf("failed to connect to server: %w", ErrInvalidConnectionString)
+	}
+	d.GuardMonitoredConnConfig(&poolConfig.ConnConfig.Config)
+	tempPool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
 	defer tempPool.Close()
 
-	// Query databases
-	query := `
+	return queryDatabases(ctx, tempPool)
+}
+
+// listDatabasesQuery lists the databases a user can connect to. When a
+// database is dropped part way through, pg_database_size returns NULL for
+// it while the drop is still in progress, or raises invalid_catalog_name
+// once the drop has committed; queryDatabases handles both.
+const listDatabasesQuery = `
         SELECT
             d.datname AS name,
             pg_catalog.pg_get_userbyid(d.datdba) AS owner,
@@ -847,17 +949,82 @@ func (d *Datastore) ListDatabases(ctx context.Context, connectionID int) ([]Data
         ORDER BY d.datname
     `
 
-	rows, err := tempPool.Query(ctx, query)
+// listDatabasesAttempts bounds how many times queryDatabases runs the
+// query when a database disappears between the catalog scan and the size
+// calculation. Each retry takes a fresh snapshot that no longer sees the
+// dropped database, so one retry normally suffices.
+const listDatabasesAttempts = 3
+
+// sqlStateInvalidCatalogName is the SQLSTATE PostgreSQL raises when a
+// database named or identified in a query does not exist.
+const sqlStateInvalidCatalogName = "3D000"
+
+// rowQuerier is the subset of pgxpool.Pool and pgx.Tx that queryDatabases
+// needs.
+type rowQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// queryDatabases runs listDatabasesQuery, retrying when a database is
+// dropped while it runs so that a concurrent DROP DATABASE does not fail
+// the whole listing.
+func queryDatabases(ctx context.Context, q rowQuerier) ([]DatabaseInfo, error) {
+	var err error
+	for attempt := 0; attempt < listDatabasesAttempts; attempt++ {
+		var databases []DatabaseInfo
+		databases, err = queryDatabasesOnce(ctx, q)
+		if !isDatabaseDroppedError(err) {
+			return databases, err
+		}
+	}
+	return nil, err
+}
+
+// queryDatabasesOnce runs listDatabasesQuery a single time.
+func queryDatabasesOnce(ctx context.Context, q rowQuerier) ([]DatabaseInfo, error) {
+	rows, err := q.Query(ctx, listDatabasesQuery)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query databases: %w", err)
 	}
-	databases, err := scanAll(rows, func(r pgx.Rows, db *DatabaseInfo) error {
-		return r.Scan(&db.Name, &db.Owner, &db.Encoding, &db.Size)
-	})
+	databases, err := scanDatabases(rows)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read databases: %w", err)
 	}
 	return databases, nil
+}
+
+// databaseRow is one row of listDatabasesQuery, with the size kept
+// nullable so that a database dropped mid-query can be recognized.
+type databaseRow struct {
+	info DatabaseInfo
+	size *string
+}
+
+// scanDatabases reads the rows of listDatabasesQuery, leaving out any
+// database whose size is NULL because it was dropped while being listed.
+func scanDatabases(rows pgx.Rows) ([]DatabaseInfo, error) {
+	scanned, err := scanAll(rows, func(r pgx.Rows, row *databaseRow) error {
+		return r.Scan(&row.info.Name, &row.info.Owner, &row.info.Encoding, &row.size)
+	})
+	if err != nil {
+		return nil, err
+	}
+	databases := make([]DatabaseInfo, 0, len(scanned))
+	for _, row := range scanned {
+		if row.size == nil {
+			continue
+		}
+		row.info.Size = *row.size
+		databases = append(databases, row.info)
+	}
+	return databases, nil
+}
+
+// isDatabaseDroppedError reports whether err is PostgreSQL saying that a
+// database does not exist.
+func isDatabaseDroppedError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == sqlStateInvalidCatalogName
 }
 
 // GetPool returns the underlying connection pool (for future metrics access)

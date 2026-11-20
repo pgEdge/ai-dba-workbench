@@ -10,6 +10,13 @@ on:
             - 'e2e/**'
             - '.github/workflows/ci-e2e.yml'
             - '.github/workflows/coverage-finalize.yml'
+            # Test-only changes cannot change what the smoke tests exercise, so
+            # skip them. Negations must follow the patterns they narrow,
+            # as GitHub applies the list in order and the last match wins.
+            - '!**/*_test.go'
+            - '!client/src/**/*.test.ts'
+            - '!client/src/**/*.test.tsx'
+            - '!**/__tests__/**'
     pull_request:
         branches: [ main, master ]
         paths:
@@ -19,11 +26,29 @@ on:
             - 'e2e/**'
             - '.github/workflows/ci-e2e.yml'
             - '.github/workflows/coverage-finalize.yml'
+            # Test-only changes cannot change what the smoke tests exercise, so
+            # skip them. Negations must follow the patterns they narrow,
+            # as GitHub applies the list in order and the last match wins.
+            - '!**/*_test.go'
+            - '!client/src/**/*.test.ts'
+            - '!client/src/**/*.test.tsx'
+            - '!**/__tests__/**'
+
+# Superseded pull request runs are cancelled. Every other run gets a
+# group of its own (the run ID), because GitHub cancels a *pending* run
+# whenever a newer one joins its group, even with cancel-in-progress
+# false, and pushes to main must each run to completion.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
     e2e:
         name: E2E (${{ matrix.browser }})
-        runs-on: ubuntu-latest
+        # Held at 24.04 (#827) because Playwright 1.59.1 had no browser
+        # builds for Ubuntu 26.04. The pinned 1.65.0 (e2e/package-lock.json)
+        # lists ubuntu26.04 as supported; move on once a CI run confirms it.
+        runs-on: ubuntu-24.04
         strategy:
             fail-fast: false
             matrix:
@@ -31,7 +56,7 @@ jobs:
 
         services:
             postgres:
-                image: pgvector/pgvector:0.8.6-pg16
+                image: pgvector/pgvector:0.8.7-pg16
                 env:
                     POSTGRES_PASSWORD: postgres
                     POSTGRES_DB: postgres
@@ -67,12 +92,12 @@ jobs:
             - name: Set up Go
               uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
               with:
-                  go-version: '1.26.8'
+                  go-version: '1.26.11'
 
             - name: Set up Node.js
-              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
               with:
-                  node-version: '22'
+                  node-version: '26'
                   cache: 'npm'
                   cache-dependency-path: |
                       client/package-lock.json
@@ -143,7 +168,7 @@ jobs:
               working-directory: server/src
               run: |
                   go install github.com/jandelgado/gcov2lcov@v1.1.1
-                  $(go env GOPATH)/bin/gcov2lcov \
+                  "$(go env GOPATH)/bin/gcov2lcov" \
                       -infile="${E2E_RUN_DIR}/server-e2e.out" \
                       -outfile="${E2E_RUN_DIR}/server-e2e.lcov"
 
@@ -168,7 +193,7 @@ jobs:
 
             - name: Upload Playwright report
               if: always()
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: e2e-report-${{ matrix.browser }}
                   path: |
@@ -178,7 +203,7 @@ jobs:
 
             - name: Upload stack logs on failure
               if: failure()
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: e2e-stack-logs-${{ matrix.browser }}
                   path: ${{ env.E2E_RUN_DIR }}/logs
@@ -186,7 +211,7 @@ jobs:
 
             - name: Upload server integration coverage (chromium only)
               if: matrix.browser == 'chromium' && always()
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: server-coverage-e2e
                   path: ${{ env.GOCOVERDIR }}

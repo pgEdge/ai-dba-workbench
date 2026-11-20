@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -89,6 +90,12 @@ type PerfSummaryHandler struct {
 	// owned by whom. When nil the handler asks the datastore, as in
 	// production; tests whose fixtures hold no connections substitute one.
 	sharingLookupFn auth.ConnectionSharingLookupFunc
+
+	// topQueriesTimeoutFn applies the transaction-local statement_timeout
+	// for handleTopQueries. When nil the handler uses
+	// setTopQueriesStatementTimeout, as in production; tests substitute
+	// one to observe the setting or to cover its failure path.
+	topQueriesTimeoutFn func(ctx context.Context, tx pgx.Tx) error
 
 	// denialAuditor audits this handler's connection-access refusals.
 	denialAuditor
@@ -776,7 +783,7 @@ func (h *PerfSummaryHandler) queryTransactions(
                        AS previous_collected_at,
                    EXTRACT(EPOCH FROM collected_at - LAG(collected_at) OVER (
                        ORDER BY collected_at
-                   )) AS elapsed_sec
+                   ))::float8 AS elapsed_sec
             FROM (
                 SELECT DISTINCT collected_at
                 FROM metrics.pg_stat_database
@@ -831,7 +838,7 @@ func (h *PerfSummaryHandler) queryTransactions(
             GROUP BY bucket
         )
         SELECT d.bucket,
-               d.delta_commit / e.elapsed_sec AS commits_per_sec,
+               d.delta_commit::float8 / e.elapsed_sec AS commits_per_sec,
                CASE WHEN d.delta_commit + d.delta_rollback = 0 THEN 0
                     ELSE d.delta_rollback::float /
                          (d.delta_commit + d.delta_rollback)::float * 100.0
@@ -958,7 +965,7 @@ func (h *PerfSummaryHandler) queryConnectionCount(
 ) int {
 	var count int
 	err := tx.QueryRow(ctx, `
-        SELECT COALESCE(SUM(numbackends), 0)
+        SELECT COALESCE(SUM(numbackends::bigint), 0)::bigint
         FROM metrics.pg_stat_database
         WHERE connection_id = $1
           AND collected_at >= $2
@@ -1365,9 +1372,9 @@ func (h *PerfSummaryHandler) queryTransactionRates(
               AND collected_at IN (SELECT collected_at FROM latest_two)
         )
         SELECT p1.datname,
-               CASE WHEN EXTRACT(EPOCH FROM p1.collected_at - p2.collected_at) > 0
+               CASE WHEN EXTRACT(EPOCH FROM p1.collected_at - p2.collected_at)::float8 > 0
                     THEN (p1.xact_commit - p2.xact_commit)::float /
-                         EXTRACT(EPOCH FROM p1.collected_at - p2.collected_at)
+                         EXTRACT(EPOCH FROM p1.collected_at - p2.collected_at)::float8
                     ELSE 0
                END AS tx_rate
         FROM pivoted p1
@@ -1546,9 +1553,10 @@ func isAllowedLiteral(whitelist map[string]string, v string) bool {
 // The only values interpolated into the statement text are orderCol and
 // orderDir, which callers must resolve through validTopQueryOrderColumns and
 // validTopQueryOrderDirections respectively, plus the generated placeholder
-// positions. Every caller-supplied value (connID, the window bounds,
-// queryID, databaseName, limit, offset) is bound as a parameter and appears
-// in the returned argument slices, never in the SQL.
+// positions and the constant masking expression from metrics.RedactedText.
+// Every caller-supplied value (connID, the window bounds, queryID,
+// databaseName, queryText, limit, offset) is bound as a parameter and
+// appears in the returned argument slices, never in the SQL.
 //
 // filterArgs serves the count statement; pageArgs is filterArgs followed by
 // the limit and offset, so the two statements share identical placeholder
@@ -1558,6 +1566,7 @@ func buildTopQueriesSQL(
 	window metrics.TimeWindow,
 	queryID *int64,
 	databaseName string,
+	queryText string,
 	excludeCollector bool,
 	orderCol, orderDir string,
 	limit, offset int,
@@ -1608,10 +1617,7 @@ func buildTopQueriesSQL(
 	// that ends it: an unresolved dbid's fallback name can change between
 	// collections when the set of probing databases does, and filtering
 	// first would then drop the predecessor and lose a delta that the
-	// unfiltered request counts. It cannot run after totals: pg_stat_statements
-	// keeps a separate counter per dbid for one queryid, totals sums them,
-	// and a filter on the summed row would report every database's calls
-	// under the one that was asked for. Nor can the fallback half run
+	// unfiltered request counts. Nor can the fallback half run
 	// inside readings, before the DISTINCT ON: the probing database_name
 	// differs between the copies of one counter, so filtering the copies
 	// would let each of them match its own probing database and report the
@@ -1623,8 +1629,9 @@ func buildTopQueriesSQL(
 	// identities and cannot remove a predecessor; it spares the window the
 	// readings of every other monitored database. Both clauses are
 	// written as dbid tests against db_names rather than as a join, and
-	// the statement's name is only joined in deduped, once per queryid,
-	// because a join in readings or samples makes the planner hash-join
+	// the statement's name is only joined in totals and latest_sample,
+	// over the materialized samples, because a join in readings or samples
+	// makes the planner hash-join
 	// over a sequential scan of the window instead of reading
 	// idx_pg_stat_statements_identity_time in order: db_names is a
 	// DISTINCT ON over a UNION ALL, which it estimates at 200 rows however
@@ -1643,6 +1650,61 @@ func buildTopQueriesSQL(
                    OR pss.dbid NOT IN (SELECT datid FROM db_names))`,
 			databasePos)
 		filterArgs = append(filterArgs, databaseName)
+	}
+
+	// The optional query text filter keeps the statements whose text
+	// contains queryText, ignoring case, as a plain substring: strpos has
+	// no wildcards, so a % or _ in the term matches itself, as it would not
+	// under LIKE. It runs in deduped, once per statement, and so filters
+	// whole statements after their figures are summed; it cannot change any
+	// figure, only which statements are counted and paged, which is why it
+	// may sit after totals where the database filter may not. Nor should it
+	// sit any earlier: readings and samples deliberately never read the
+	// text (see the note on the query text below), and testing it there
+	// would cost the index-only scan the performance guard depends on. The
+	// text tested is the one the page shows, chosen exactly as the page's
+	// lateral chooses it (the latest sample in the window under the
+	// statement's probing database), so a statement is never kept for text
+	// it does not display. Each test is a single-row lookup on
+	// idx_pg_stat_statements_object, run once per statement in the window
+	// rather than once per page row, and only when a term is supplied; an
+	// unfiltered request plans exactly as before. A statement with no
+	// captured text never matches, since strpos of NULL is NULL.
+	//
+	// The term is matched against the text as metrics.RedactedText masks it
+	// in SQL, never against the text as stored, so a secret those patterns
+	// mask cannot be found by searching for it (GitHub issue #643). The
+	// response masks the stored text again in Go with
+	// metrics.RedactStatementText, whose lexer can mask a secret the SQL
+	// patterns miss (one after a quote they move, say); for such a secret
+	// the filter is an oracle that can confirm it one character at a time
+	// even though the returned text hides it. This resembles the risk
+	// accepted for query_datastore's filters on statement columns (PR
+	// #730, issue #724), but is wider: that tool needs a non-public MCP
+	// privilege, whereas this endpoint needs only read access to the
+	// connection. The exposure covers rows stored before #643 that the
+	// collector migration has not rewritten, and awaits explicit
+	// acceptance by the project owner. RedactedText also cuts the text to
+	// redact.MaxTextLength characters, so a term is only found within that
+	// prefix. Both sides are folded with lower() under the database
+	// collation, and the placeholder is cast to text so that lower()
+	// resolves to its text form.
+	queryTextClause := ""
+	if queryText != "" {
+		queryTextClause = fmt.Sprintf(
+			`WHERE strpos(lower(%s), lower($%d::text)) > 0`,
+			metrics.RedactedText(`(
+                SELECT pss.query
+                FROM metrics.pg_stat_statements pss
+                WHERE pss.connection_id = $1
+                  AND pss.database_name = ls.sample_database_name
+                  AND pss.queryid = t.queryid
+                  AND pss.collected_at >= $2
+                  AND pss.collected_at <= $3
+                ORDER BY pss.collected_at DESC
+                LIMIT 1)`),
+			len(filterArgs)+1)
+		filterArgs = append(filterArgs, queryText)
 	}
 
 	// latest is the most recent pg_stat_statements snapshot for the
@@ -1684,7 +1746,9 @@ func buildTopQueriesSQL(
 	//
 	// A NULL client_addr means the backend arrived over a Unix-domain
 	// socket rather than that the client is unknown, so it is reported as
-	// "local", matching connectionGroupsQueryByClient. client_addr is
+	// "local", matching connectionGroupsQueryByClient, and is cast to inet
+	// for host() as it is there, since a ColdFront datastore stores it as
+	// text (issue #755). client_addr is
 	// therefore non-null for every row last_client observed, and a query
 	// never caught in flight is distinguished solely by a null
 	// client_observed_at.
@@ -1735,9 +1799,23 @@ func buildTopQueriesSQL(
 	// join db_names: that join turned the scan into a hash join over a
 	// sequential scan and cost the index order the DISTINCT ON and the LAG
 	// rely on. The statement's own database is resolved from dbid in
-	// deduped instead, once per statement, and the optional database
-	// filter, applied in samples once the deltas are taken, tests dbid
-	// against db_names without joining it.
+	// totals and latest_sample instead, which read samples once it is
+	// materialized and so cannot change how the window is scanned, and the
+	// optional database filter, applied in samples once the deltas are
+	// taken, tests dbid against db_names without joining it.
+	//
+	// totals sums the deltas per statement and database, grouping on the
+	// queryid and the name the dbid resolves to, with the probing
+	// database_name as the fallback for a dbid db_names cannot resolve, so
+	// the list holds one row per statement per database. pg_stat_statements
+	// keeps a separate counter per dbid for one queryid, and a statement
+	// such as BEGIN has the same queryid in every database, so grouping on
+	// the queryid alone summed every database's calls into one row and
+	// labeled it with a single database (issue #802). The group is the
+	// resolved name rather than the dbid so that the row's identity is the
+	// (queryid, database_name) pair the drill-down addresses it by, and
+	// queryStatsSQLTemplate, which filters on the same resolved name, sums
+	// the same counters as the row it was opened from.
 	//
 	// A sample pair whose call or time delta is negative is discarded,
 	// because a negative delta means the counters were reset by
@@ -1759,12 +1837,13 @@ func buildTopQueriesSQL(
 	//
 	// min_exec_time and max_exec_time are lifetime extremes that cannot be
 	// differenced, so they are read from the latest sample in the window
-	// alongside the identifying OIDs and the probing database name. That
-	// ORDER BY prefers a sample with calls in its interval, so a statement
-	// run in several databases is attributed to one that contributed calls
-	// rather than one that sat idle, which filtering by the label would
-	// then fail to find. The trailing dbid and userid only break ties between
-	// identities collected at the same instant, so the choice is stable.
+	// alongside the identifying OIDs and the probing database name, once
+	// per statement and database, matching the grouping of totals. That
+	// ORDER BY prefers a sample with calls in its interval, so a row is
+	// described by an identity that contributed calls rather than one
+	// that sat idle, such as another role's. The trailing dbid and userid
+	// only break ties between identities collected at the same instant, so
+	// the choice is stable.
 	// Ordering by either of them therefore
 	// sorts a windowed list on a lifetime value; that is a known wart, kept
 	// because dropping the order keys would be a breaking API change.
@@ -1795,8 +1874,10 @@ func buildTopQueriesSQL(
 	// 24-hour window of 57,000 samples that turned a 0.25-second statement
 	// into a 5-second one. Materializing costs one pass each and makes the
 	// cost proportional to the window rather than to the window times the
-	// number of distinct statements. samples itself is referenced twice, so
-	// PostgreSQL materializes it without being asked, and readings and
+	// number of distinct statements. samples is declared MATERIALIZED too:
+	// it is referenced twice, so PostgreSQL would materialize it anyway,
+	// but totals and latest_sample join db_names over it and must not be
+	// able to pull that join down into the scan of the window. readings and
 	// deltas are each referenced once and inlined. The database filter
 	// cannot be pushed below the LAG in deltas, since database_name is not a
 	// partition key, so a filtered request takes its deltas over every
@@ -1816,7 +1897,7 @@ func buildTopQueriesSQL(
         last_client AS (
             SELECT DISTINCT ON (query_id, datid, usesysid)
                 query_id, datid, usesysid,
-                COALESCE(host(client_addr), 'local') AS client_addr,
+                COALESCE(host(client_addr::inet), 'local') AS client_addr,
                 client_hostname, collected_at
             FROM metrics.pg_stat_activity
             WHERE connection_id = $1
@@ -1864,7 +1945,7 @@ func buildTopQueriesSQL(
                 ORDER BY r.collected_at
             )
         ),
-        samples AS (
+        samples AS MATERIALIZED (
             SELECT d.*
             FROM deltas d
             %s
@@ -1872,33 +1953,41 @@ func buildTopQueriesSQL(
         ),
         totals AS MATERIALIZED (
             SELECT
-                queryid,
-                SUM(delta_calls)::bigint AS calls,
-                SUM(delta_time) AS total_exec_time,
-                SUM(GREATEST(delta_rows, 0))::bigint AS rows,
-                SUM(GREATEST(delta_hit, 0))::bigint AS shared_blks_hit,
-                SUM(GREATEST(delta_read, 0))::bigint AS shared_blks_read
-            FROM samples
-            WHERE delta_calls >= 0
-              AND delta_time >= 0
-            GROUP BY queryid
-            HAVING SUM(delta_calls) > 0
+                s.queryid,
+                COALESCE(dn.datname, s.sample_database_name) AS database_name,
+                SUM(s.delta_calls)::bigint AS calls,
+                SUM(s.delta_time) AS total_exec_time,
+                SUM(GREATEST(s.delta_rows, 0))::bigint AS rows,
+                SUM(GREATEST(s.delta_hit, 0))::bigint AS shared_blks_hit,
+                SUM(GREATEST(s.delta_read, 0))::bigint AS shared_blks_read
+            FROM samples s
+            LEFT JOIN db_names dn ON s.dbid = dn.datid
+            WHERE s.delta_calls >= 0
+              AND s.delta_time >= 0
+            GROUP BY s.queryid, COALESCE(dn.datname, s.sample_database_name)
+            HAVING SUM(s.delta_calls) > 0
         ),
         latest_sample AS MATERIALIZED (
-            SELECT DISTINCT ON (queryid)
-                queryid, sample_database_name, dbid, userid,
-                min_exec_time, max_exec_time
-            FROM samples
-            ORDER BY queryid,
-                     COALESCE(delta_calls > 0 AND delta_time >= 0, false) DESC,
-                     collected_at DESC, dbid, userid
+            SELECT DISTINCT ON (s.queryid,
+                                COALESCE(dn.datname, s.sample_database_name))
+                s.queryid,
+                COALESCE(dn.datname, s.sample_database_name) AS database_name,
+                s.sample_database_name, s.dbid, s.userid,
+                s.min_exec_time, s.max_exec_time
+            FROM samples s
+            LEFT JOIN db_names dn ON s.dbid = dn.datid
+            ORDER BY s.queryid,
+                     COALESCE(dn.datname, s.sample_database_name),
+                     COALESCE(s.delta_calls > 0 AND s.delta_time >= 0,
+                              false) DESC,
+                     s.collected_at DESC, s.dbid, s.userid
         ),
         deduped AS (
             SELECT
                 t.queryid::text,
                 t.queryid AS sample_queryid,
                 ls.sample_database_name,
-                COALESCE(dn.datname, ls.sample_database_name) AS database_name,
+                t.database_name,
                 COALESCE(un.usename, '') AS username,
                 t.calls, t.total_exec_time,
                 CASE WHEN t.calls > 0
@@ -1910,16 +1999,19 @@ func buildTopQueriesSQL(
                 lc.client_addr, lc.client_hostname,
                 lc.collected_at AS client_observed_at
             FROM totals t
-            JOIN latest_sample ls ON ls.queryid = t.queryid
-            LEFT JOIN db_names dn ON ls.dbid = dn.datid
+            JOIN latest_sample ls
+                ON ls.queryid = t.queryid
+               AND ls.database_name = t.database_name
             LEFT JOIN user_names un ON ls.userid = un.usesysid
             LEFT JOIN last_client lc
                 ON ls.queryid = lc.query_id
                AND ls.dbid = lc.datid
                AND ls.userid = lc.usesysid
+            %s
         )`, statementDatabaseLookupSQL, nameLookupWindowSQL,
 		nameLookupWindowSQL, lastClientQueryIDClause, queryIDClause,
-		excludeCollectorClause, readingsDatabaseClause, databaseClause)
+		excludeCollectorClause, readingsDatabaseClause, databaseClause,
+		queryTextClause)
 
 	// The total is obtained with a separate COUNT(*) over the same CTE
 	// rather than a COUNT(*) OVER () window on the page query. A window
@@ -1934,14 +2026,14 @@ func buildTopQueriesSQL(
 	limitPos := len(pageArgs) + 1
 	pageArgs = append(pageArgs, limit, offset)
 
-	// The ORDER BY carries a queryid tiebreaker so that the sort is a total
-	// order rather than a partial one. Without it, rows tying on the
-	// selected column could come back in any order, and successive pages of
-	// the same result set could then repeat a row or skip one entirely. The
-	// totals CTE groups by queryid, so queryid is unique across the result
-	// set and is therefore sufficient on its own; the cast in the CTE keeps
-	// the output column named queryid, which is what this clause resolves
-	// against.
+	// The ORDER BY carries a queryid and database_name tiebreaker so that
+	// the sort is a total order rather than a partial one. Without it, rows
+	// tying on the selected column could come back in any order, and
+	// successive pages of the same result set could then repeat a row or
+	// skip one entirely. The totals CTE groups by the pair, so it is unique
+	// across the result set and is therefore sufficient on its own; the
+	// cast in the CTE keeps the output column named queryid, which is what
+	// this clause resolves against.
 	//
 	// The query text is joined on afterwards rather than carried through
 	// the aggregation, for the reason given above the CTE. The lateral runs
@@ -1968,7 +2060,7 @@ func buildTopQueriesSQL(
             page.client_addr, page.client_hostname, page.client_observed_at
         FROM (
             SELECT * FROM deduped
-            ORDER BY %s %s, queryid
+            ORDER BY %s %s, queryid, database_name
             LIMIT $%d OFFSET $%d
         ) page
         LEFT JOIN LATERAL (
@@ -1985,6 +2077,27 @@ func buildTopQueriesSQL(
     `, cte, orderCol, orderDir, limitPos, limitPos+1)
 
 	return countSQL, pageSQL, filterArgs, pageArgs
+}
+
+// topQueriesTimeout bounds a top-queries request, both as the Go context
+// deadline and as the transaction-local statement_timeout on the
+// datastore, so that the two always agree.
+const topQueriesTimeout = 30 * time.Second
+
+// setTopQueriesStatementTimeout applies topQueriesTimeout to tx as a
+// transaction-local statement_timeout. A query_text filter makes the
+// aggregation run metrics.RedactedText, a regexp_replace chain over up to
+// 64 KiB of text, for every statement in the window, once for the count
+// and again for the page. The Go context deadline is not a guaranteed
+// server-side bound on that work, so this has PostgreSQL itself stop a
+// pathological statement rather than leave it pinning a datastore backend.
+// set_config with is_local true is equivalent to SET LOCAL, and its value
+// is derived from the constant, never from the request.
+func setTopQueriesStatementTimeout(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx,
+		`SELECT set_config('statement_timeout', $1, true)`,
+		strconv.FormatInt(topQueriesTimeout.Milliseconds(), 10))
+	return err
 }
 
 // handleTopQueries handles GET /api/v1/metrics/top-queries
@@ -2086,6 +2199,15 @@ func (h *PerfSummaryHandler) handleTopQueries(
 	// parameter, never interpolated into the SQL text.
 	databaseName := ParseQueryString(r, "database_name")
 
+	// Parse optional query_text filter, bound as a parameter like
+	// database_name; buildTopQueriesSQL describes how it matches. It is
+	// used exactly as given, untrimmed, and an empty value applies no
+	// filter.
+	queryText := ParseQueryString(r, "query_text")
+	if !validateTopQueryText(w, queryText) {
+		return // error already sent
+	}
+
 	// Parse time_range (default "1h"). A time_range of "custom" resolves
 	// against the explicit time_start and time_end timestamps, exactly as
 	// /metrics/query-stats and performance-summary do; ResolveTimeWindow is
@@ -2112,7 +2234,7 @@ func (h *PerfSummaryHandler) handleTopQueries(
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), topQueriesTimeout)
 	defer cancel()
 
 	pool := h.datastore.GetPool()
@@ -2127,9 +2249,20 @@ func (h *PerfSummaryHandler) handleTopQueries(
 	}
 	defer rollback.Tx(ctx, tx) //nolint:errcheck // no-op after commit
 
+	setTimeout := h.topQueriesTimeoutFn
+	if setTimeout == nil {
+		setTimeout = setTopQueriesStatementTimeout
+	}
+	if err := setTimeout(ctx, tx); err != nil {
+		log.Printf("[ERROR] Failed to set top queries statement timeout: %v", err)
+		RespondError(w, http.StatusInternalServerError,
+			"Failed to query top queries")
+		return
+	}
+
 	countQuery, query, filterArgs, pageArgs := buildTopQueriesSQL(
-		connID, window, queryID, databaseName, excludeCollector, orderCol,
-		orderDir, limit, offset)
+		connID, window, queryID, databaseName, queryText, excludeCollector,
+		orderCol, orderDir, limit, offset)
 
 	var totalCount int64
 	if err := tx.QueryRow(ctx, countQuery, filterArgs...).Scan(
@@ -2185,6 +2318,25 @@ func (h *PerfSummaryHandler) handleTopQueries(
 	// OpenAPI spec and the web client both depend on that shape.
 	w.Header().Set(headerTotalCount, strconv.FormatInt(totalCount, 10))
 	RespondJSON(w, http.StatusOK, results)
+}
+
+// maxTopQueryTextLength is the longest query_text term, in characters,
+// that handleTopQueries accepts. It is far longer than any search a person
+// types, and short enough that a request cannot make the database fold and
+// scan an arbitrarily long term against every statement in the window.
+const maxTopQueryTextLength = 1000
+
+// validateTopQueryText checks a top-queries query_text term, sending a 400
+// and returning false when it is unusable. A term that is not valid UTF-8
+// or holds a NUL byte is refused here because PostgreSQL rejects either as
+// a text parameter, which would otherwise be reported as a 500.
+func validateTopQueryText(w http.ResponseWriter, queryText string) bool {
+	if !utf8.ValidString(queryText) || strings.ContainsRune(queryText, 0) {
+		RespondError(w, http.StatusBadRequest,
+			"Invalid query_text: must be valid UTF-8 without NUL characters")
+		return false
+	}
+	return validateMaxLen(w, "query_text", queryText, maxTopQueryTextLength)
 }
 
 // headerTotalCount is the response header carrying the unpaginated row

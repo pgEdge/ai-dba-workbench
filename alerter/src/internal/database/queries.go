@@ -11,11 +11,13 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pgedge/ai-workbench/pkg/anomaly"
 )
 
 // MonitoredConnection represents a connection and its error status
@@ -166,6 +168,24 @@ func (d *Datastore) GetAlerterSettings(ctx context.Context) (*AlerterSettings, e
 		return nil, fmt.Errorf("failed to get alerter settings: %w", err)
 	}
 	return &settings, nil
+}
+
+// PublishScoringSettings stores the alerter's effective Tier 1 scoring
+// settings in alerter_settings.tier1_scoring, where the server reads them
+// so that it scores the anomaly comparison view the same way.
+func (d *Datastore) PublishScoringSettings(ctx context.Context, settings anomaly.ScoringSettings) error {
+	payload, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("failed to encode scoring settings: %w", err)
+	}
+	if _, err := d.pool.Exec(ctx, `
+		UPDATE alerter_settings
+		SET tier1_scoring = $1, updated_at = NOW()
+		WHERE id = 1
+	`, payload); err != nil {
+		return fmt.Errorf("failed to publish scoring settings: %w", err)
+	}
+	return nil
 }
 
 // GetEnabledAlertRules retrieves all enabled alert rules
@@ -542,20 +562,33 @@ func (d *Datastore) GetUnmonitoredConnections(ctx context.Context) (map[int]stri
 // UpsertProbeAvailability coalesces so that it never returns to NULL once
 // a probe has collected at all. See GitHub issue #465.
 //
-// The ratio divides by the probe's global interval, matched on
-// scope = 'global': cluster and group overrides also carry a NULL
-// connection_id, so matching on that column joined them too and
-// repeated each row once per override. See GitHub issue #647.
+// Whether a probe is enabled, and the interval the ratio divides by, come
+// from the connection's server-scope row where it has one, falling back
+// to the global row. The collector runs each connection from its server
+// row, which it keeps in step with the nearest cluster, group or global
+// parent unless an operator has overridden it, so reading the global row
+// alone raised false alerts for a probe disabled on one server and missed
+// stalls on one enabled there against a disabled default (GitHub issues
+// #810 and #811). The global row is matched on scope = 'global' and the
+// server row on scope = 'server' with its connection: cluster and group
+// rows also carry a NULL connection_id, so matching on that column joined
+// them too and repeated each row once per override. See GitHub issue
+// #647.
 func (d *Datastore) GetProbeStalenessByConnection(ctx context.Context) ([]ProbeStaleness, error) {
 	rows, err := d.pool.Query(ctx, `
-		SELECT c.id, c.name, pa.probe_name, pc.collection_interval_seconds,
-		       EXTRACT(EPOCH FROM (NOW() - pa.last_collected)) / pc.collection_interval_seconds AS staleness_ratio,
+		SELECT c.id, c.name, pa.probe_name,
+		       COALESCE(ps.collection_interval_seconds, pc.collection_interval_seconds),
+		       EXTRACT(EPOCH FROM (NOW() - pa.last_collected))
+		           / COALESCE(ps.collection_interval_seconds, pc.collection_interval_seconds) AS staleness_ratio,
 		       EXTRACT(EPOCH FROM (NOW() - pa.last_collected)) AS seconds_since_collected,
 		       pa.is_available, pa.unavailable_reason, pa.last_collected
 		FROM probe_availability pa
 		JOIN probe_configs pc ON pc.name = pa.probe_name AND pc.scope = 'global'
+		LEFT JOIN probe_configs ps
+		       ON ps.name = pa.probe_name AND ps.scope = 'server'
+		      AND ps.connection_id = pa.connection_id
 		JOIN connections c ON c.id = pa.connection_id
-		WHERE pc.is_enabled = TRUE
+		WHERE COALESCE(ps.is_enabled, pc.is_enabled) = TRUE
 		  AND c.is_monitored = TRUE
 		  AND pa.last_collected IS NOT NULL
 	`)
@@ -585,7 +618,9 @@ func (d *Datastore) GetProbeStalenessByConnection(ctx context.Context) ([]ProbeS
 }
 
 // GetProbeStalenessContext returns the connection name and the configured
-// collection interval for one probe on one connection. It exists for a
+// collection interval for one probe on one connection, read from the
+// connection's server-scope row with the global row as the fallback, as
+// GetProbeStalenessByConnection does. It exists for a
 // caller that must phrase a staleness alert for a probe the staleness
 // view no longer reports: GetProbeStalenessByConnection drops a probe the
 // operator has disabled, a connection they have stopped monitoring and a
@@ -597,9 +632,11 @@ func (d *Datastore) GetProbeStalenessByConnection(ctx context.Context) ([]ProbeS
 func (d *Datastore) GetProbeStalenessContext(ctx context.Context, connectionID int,
 	probeName string) (connectionName string, collectionInterval int, found bool, err error) {
 	err = d.pool.QueryRow(ctx, `
-		SELECT c.name, pc.collection_interval_seconds
+		SELECT c.name, COALESCE(ps.collection_interval_seconds, pc.collection_interval_seconds)
 		FROM connections c
 		JOIN probe_configs pc ON pc.name = $2 AND pc.scope = 'global'
+		LEFT JOIN probe_configs ps
+		       ON ps.name = $2 AND ps.scope = 'server' AND ps.connection_id = c.id
 		WHERE c.id = $1 AND c.deleted_at IS NULL
 	`, connectionID, probeName).Scan(&connectionName, &collectionInterval)
 	if err != nil {
@@ -654,6 +691,44 @@ func (d *Datastore) GetAlertRuleByID(ctx context.Context, id int64) (*AlertRule,
 	return &rule, nil
 }
 
+// connectionsWithExtensionSQL lists the connections whose newest
+// metrics.pg_extension snapshot contains the extension named by $1. Like
+// every query that reads metrics.*, it must also run on a ColdFront
+// datastore, so its parameter carries an explicit cast (GitHub issue
+// #755; see metricQueryConfig).
+const connectionsWithExtensionSQL = `
+		WITH newest AS (
+			SELECT connection_id, MAX(collected_at) AS collected_at
+			FROM metrics.pg_extension
+			GROUP BY connection_id
+		)
+		SELECT DISTINCT e.connection_id
+		FROM metrics.pg_extension e
+		JOIN newest n
+		  ON n.connection_id = e.connection_id
+		 AND n.collected_at = e.collected_at
+		WHERE e.extname = $1::text
+	`
+
+// clusterPeersSQL lists the other connections in the cluster of
+// connection $1 with each one's newest metrics.pg_node_role role. Its
+// parameter is cast for the reason given on connectionsWithExtensionSQL.
+const clusterPeersSQL = `
+		SELECT c.id, c.name, COALESCE(lr.primary_role, 'unknown')
+		FROM connections c
+		LEFT JOIN LATERAL (
+			SELECT primary_role
+			FROM metrics.pg_node_role
+			WHERE connection_id = c.id
+			ORDER BY collected_at DESC
+			LIMIT 1
+		) lr ON true
+		WHERE c.cluster_id = (SELECT cluster_id FROM connections WHERE id = $1::int)
+		  AND c.cluster_id IS NOT NULL
+		  AND c.id != $1::int
+		ORDER BY c.name, c.id
+	`
+
 // GetConnectionsWithExtension returns the set of connection IDs whose
 // newest metrics.pg_extension snapshot contains extname in any database.
 //
@@ -668,19 +743,7 @@ func (d *Datastore) GetConnectionsWithExtension(ctx context.Context, extname str
 	// Tagged internal: this reads metrics.pg_extension on the Workbench's
 	// own datastore once per rule with a required_extension on every
 	// evaluation cycle.
-	rows, err := d.queryInternal(ctx, `
-		WITH newest AS (
-			SELECT connection_id, MAX(collected_at) AS collected_at
-			FROM metrics.pg_extension
-			GROUP BY connection_id
-		)
-		SELECT DISTINCT e.connection_id
-		FROM metrics.pg_extension e
-		JOIN newest n
-		  ON n.connection_id = e.connection_id
-		 AND n.collected_at = e.collected_at
-		WHERE e.extname = $1
-	`, extname)
+	rows, err := d.queryInternal(ctx, connectionsWithExtensionSQL, extname)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get connections with extension %s: %w", extname, err)
 	}
@@ -707,21 +770,7 @@ func (d *Datastore) GetConnectionsWithExtension(ctx context.Context, extname str
 func (d *Datastore) GetClusterPeers(ctx context.Context, connectionID int) ([]*ClusterPeerInfo, error) {
 	// Tagged internal: this reads metrics.pg_node_role on the
 	// Workbench's own datastore on every alert evaluation cycle.
-	rows, err := d.queryInternal(ctx, `
-		SELECT c.id, c.name, COALESCE(lr.primary_role, 'unknown')
-		FROM connections c
-		LEFT JOIN LATERAL (
-			SELECT primary_role
-			FROM metrics.pg_node_role
-			WHERE connection_id = c.id
-			ORDER BY collected_at DESC
-			LIMIT 1
-		) lr ON true
-		WHERE c.cluster_id = (SELECT cluster_id FROM connections WHERE id = $1)
-		  AND c.cluster_id IS NOT NULL
-		  AND c.id != $1
-		ORDER BY c.name, c.id
-	`, connectionID)
+	rows, err := d.queryInternal(ctx, clusterPeersSQL, connectionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cluster peers: %w", err)
 	}

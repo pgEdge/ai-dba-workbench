@@ -20,8 +20,9 @@ For complete documentation, visit [docs.pgedge.com](https://docs.pgedge.com).
 
 Before building the server, install the following tools:
 
-- [Go 1.24](https://go.dev/doc/install) or later.
-- [PostgreSQL 14](https://www.postgresql.org/download/) or
+- [Go 1.26.11](https://go.dev/doc/install) or a later 1.26
+  release, or Go 1.27.4 or later.
+- [PostgreSQL 15](https://www.postgresql.org/download/) or
   later for the datastore.
 - Network access to the PostgreSQL datastore.
 
@@ -83,7 +84,7 @@ make lint
 > **Note:** The `./bin/` paths above apply to source builds only.
 > Production deployments place binaries in different locations depending
 > on the installation method. See the
-> [Installation Guide](../docs/getting-started/installation.md) for
+> [Installation Guide](https://github.com/pgEdge/ai-dba-workbench/blob/main/docs/getting-started/installation_overview.md) for
 > production paths.
 
 ## Configuration
@@ -305,7 +306,7 @@ database:
 
 ## Documentation
 
-See the [Administrator's Guide](../docs/admin-guide/index.md) for detailed information.
+See the [Administrator's Guide](https://github.com/pgEdge/ai-dba-workbench/blob/main/docs/admin-guide/index.md) for detailed information.
 
 ---
 
@@ -313,7 +314,7 @@ To report an issue with the software, visit:
 [GitHub Issues](https://github.com/pgEdge/ai-dba-workbench/issues)
 
 We welcome your project contributions; for more information, see
-[docs/developer-guide/contributing.md](../docs/developer-guide/contributing.md).
+[docs/developer-guide/contributing.md](https://github.com/pgEdge/ai-dba-workbench/blob/main/docs/developer-guide/contributing.md).
 
 For more information, visit [docs.pgedge.com](https://docs.pgedge.com).
 

@@ -9,19 +9,17 @@
  */
 
 import type React from 'react';
-import {
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    Button,
-    TextField,
-    MenuItem,
-    Autocomplete,
-    Alert,
-    Typography,
-    CircularProgress,
-} from '@mui/material';
+import Dialog from '@mui/material/Dialog';
+import DialogTitle from '@mui/material/DialogTitle';
+import DialogContent from '@mui/material/DialogContent';
+import DialogActions from '@mui/material/DialogActions';
+import Button from '@mui/material/Button';
+import TextField from '@mui/material/TextField';
+import MenuItem from '@mui/material/MenuItem';
+import Autocomplete from '@mui/material/Autocomplete';
+import Alert from '@mui/material/Alert';
+import Typography from '@mui/material/Typography';
+import CircularProgress from '@mui/material/CircularProgress';
 import { useTheme } from '@mui/material/styles';
 import {
     dialogTitleSx,
@@ -80,6 +78,11 @@ export interface CreateTokenDialogProps {
      * token for another user.
      */
     ownerLocked?: boolean;
+    /**
+     * Helper text for an owner field that is not locked, such as why
+     * the current user is missing from the list.
+     */
+    ownerHelperText?: string;
     /** The selected expiry duration. */
     expiry: string;
     /** Handler for expiry changes. */
@@ -127,6 +130,7 @@ const CreateTokenDialog: React.FC<CreateTokenDialogProps> = ({
     onOwnerChange,
     users,
     ownerLocked = false,
+    ownerHelperText,
     expiry,
     onExpiryChange,
     availableConnections,
@@ -202,7 +206,7 @@ const CreateTokenDialog: React.FC<CreateTokenDialogProps> = ({
                                     ? 'Tokens you create are owned by you; ' +
                                       'only a superuser can create a ' +
                                       'token for another user'
-                                    : undefined
+                                    : ownerHelperText
                             }
                             InputLabelProps={{
                                 ...params.InputLabelProps,

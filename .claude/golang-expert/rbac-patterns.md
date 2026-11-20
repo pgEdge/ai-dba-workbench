@@ -42,8 +42,9 @@ gate and the token-scope gate, and before `DecodeJSONBody`,
 `restrictedVisibleSet` resolves the visible set (nil means
 unrestricted) and `visibleSourceInCluster` answers 404 for a hidden
 source and 400 for a source outside the addressed cluster (checked
-before any existing row is considered, since a moved connection keeps
-stale rows in its old cluster). The visible set is then passed to
+before any existing row is considered, since rows a move left behind
+before issue #707 may still name it in another cluster). The visible
+set is then passed to
 `SetNodeRelationships` / `ClearNodeRelationships` as `permitted`; the
 delete checks the targets in its own `RETURNING` list and rolls back
 with `database.ErrHiddenRelationship` if one is hidden, so a hidden row
@@ -63,6 +64,43 @@ cluster selector list goes through `filterClustersByVisibility` as
 `GET /clusters/list` does. Writes that add a row to a connection other than
 the source use the insert-only `AddNodeRelationship`, never the
 replacing `SetNodeRelationships`, so they cannot delete hidden rows.
+
+Changing a connection's cluster (`AssignConnectionToCluster` behind
+`PUT /connections/{id}/cluster`, `AddServerToCluster` behind
+`POST /clusters/{id}/servers`) deletes, in the same transaction, every
+row naming the connection, as source or target, manual or
+auto-detected, whose `cluster_id` is not the new one
+(`dropRelationshipsOutsideCluster`, issue #707). Auto-detection's
+reassignment (`assignAutoDetectedConnection` in
+`topology_autodetect.go`) applies the same delete when it changes the
+connection's `cluster_id`, but not when it only reconfirms the
+current cluster (issue #719). That delete takes no
+`permitted` set, as `RemoveServerFromCluster` takes none: the caller
+has passed the gates for moving the connection, and a row in a cluster
+the connection has left describes a node that is no longer a member.
+The handler's `IsConnectionInCluster` checks run outside the write, so
+`SetNodeRelationships` and `AddNodeRelationship` recheck membership
+inside their transaction with `lockClusterMembers` (`FOR SHARE` on the
+source and targets, which conflicts with the move's `UPDATE`) and roll
+back with `database.ErrSourceNotInCluster` / `ErrTargetNotInCluster`,
+which `refuseDepartedMember` turns into the usual 400s (for the
+reverse `replicates_with` row, a 400 saying the forward rows were
+saved); without it a move landing between check and write left a
+stale row (`TestIssue707_RelationshipWriteRacingMove`,
+`TestNodeRelationships_WaitForUncommittedMove`). `lockClusterMembers`
+locks the `clusters` row `FOR KEY SHARE` before the connection rows,
+the order a hard `DeleteCluster` takes them in; the reverse order
+deadlocked (`TestNodeRelationships_DeleteClusterNoDeadlock`). Anything
+else that changes member connection rows must lock them in the same
+order: `RemoveServerFromCluster` updates the connection row before
+deleting its relationship rows, and the dismiss paths detach members
+with `detachClusterMembersSQL`, which locks them in id order
+(`TestNodeRelationships_RemoveServerNoDeadlock`,
+`TestNodeRelationships_DismissClusterNoDeadlock`).
+`SyncAutoDetectedRelationships` does not take that lock yet.
+`TestIssue707_*` in `cluster_move_relationships_test.go` and the
+datastore tests in `cluster_move_relationships_integration_test.go`
+lock this in.
 
 ## Variant 1: Plain Admin Gate
 
@@ -415,7 +453,31 @@ swapping in a checker without the lookup.
 The overview stream in `internal/overview/handler.go` uses the empty
 scope key for the estate-wide feed, so a restricted caller must always
 get a `connections:` key, even when their visible set is empty; an
-empty set left as `""` would subscribe them to every connection.
+empty set left as `""` would subscribe them to every connection. The
+empty `connections:` key gets a `status: empty` notice and never falls
+back to any summary. `handleSSE` sends the stream's opening event
+itself (the cached or generated scoped summary, or a `generating`,
+`empty` or `error` notice) rather than waiting on the hub, because a
+cache hit or a failed generation broadcasts nothing (issue #808). A
+scoped stream with no fresh cache entry (`Generator.cachedSummary`)
+sends `generating` first, before the background fetch starts, so the
+notice can never overtake the summary. A stream that `admitStream`
+admitted only because a stale summary is cached sends that summary and
+starts no fetch.
+
+Scope names never leak a hidden resource. Both overview endpoints
+reject `connection_ids` combined with `scope_type` or `scope_id` with a
+400 (`errScopeWithConnectionIDs`). On a scope path the name comes from
+`resolveScopeName`, called only after `scopeVisible` passes and the
+visible intersection is non-empty; the caller's `scope_name` is ignored
+there. On a `connection_ids` request the caller's name is passed through
+`sanitizeScopeName` (quotes, control and format characters stripped,
+128 runes) and is part of the cache and hub key (`connectionsKey`, e.g.
+`connections:7,8|prod`), so callers naming the same IDs differently
+never share a summary. The scoped snapshot's blackouts are filtered by
+`BlackoutFilter.ConnectionIDs`, which keeps estate blackouts plus those
+whose server, cluster or group reaches a passed connection
+(`buildBlackoutScopeFilter`, the timeline's rule).
 
 ### Tools: check access before existence, and answer both alike
 
@@ -660,8 +722,10 @@ admits API tokens (issue #668), making the scope gate reachable there.
 A write addressed by id (blackout or
 schedule update and delete) checks the stored record, and a schedule
 update checks the body as well, so a token cannot move a record into
-or out of its scope; `requireBlackoutInTokenScope` skips the database
-read when the token's scope covers everything. Blackouts and blackout
+or out of its scope; `requireBlackoutWritable` and
+`requireBlackoutScheduleWritable` (`blackout_write_visibility.go`) skip
+the database read when the caller sees every connection and the
+token's scope covers everything. Blackouts and blackout
 schedules are the exception to `read_write`: they go through
 `requireBlackoutTargetInTokenScope` / `blackoutTargetInTokenScope`,
 which use `RBACChecker.ConnectionReadableInTokenScope`, so a `read`
@@ -840,6 +904,17 @@ exceeded "this token's access" (fixed so the denial audit coalesces).
   `internal/api/rbac_token_write_race_test.go`,
   `internal/auth/token_owner_guard_test.go` and
   `internal/auth/token_scope_snapshot_test.go`.
+- Federated token owners (#742): whilst `http.auth.oidc.allow_api_tokens`
+  is off, the store refuses to mint a token whose OWNER has a non-local
+  `auth_source` (`ErrFederatedAPITokensDisabled`, whoever the caller,
+  superuser included; `respondTokenWriteError` maps it to a 403 with
+  `FederatedAPITokenRefusalReason`, and `failAudit` skips it so only the
+  denial row is written), and `validateToken` refuses such a token on
+  use with an audited `token.use` denial. The policy is a func on the
+  store (`SetFederatedAPITokenPolicy`), so tests that create tokens for
+  a linked account must switch it on. Pinned by
+  `internal/auth/federated_tokens_test.go` and
+  `internal/api/rbac_token_federated_test.go`.
 - Connection scope shape: `auth.ValidateScopedConnections` (store, HTTP
   and CLI alike) refuses a duplicate connection ID, a negative ID, an
   unknown level, and connection 0 (all connections) combined with any
@@ -927,7 +1002,19 @@ return the secret after it (#670): the latest routes select each
 `metrics.RawStatementColumns` entry under `RawStatementAlias` beside
 the masked column, which stays for `DISTINCT ON` and sorting, and
 `RedactProbeRows` masks from it and deletes it; top-queries selects
-`pss.query` as stored for `RedactStatementText`;
+`pss.query` as stored for `RedactStatementText`; `query_datastore`
+marks those columns `RedactStatement`, `innerSelectList` selects each
+as stored under `RawStatementAlias` too, every shape carries it beside
+each output holding statement text (`rawStatementNames`, and
+`aggregateRawStatements`: `min` of the stored text for a `group_by`
+column, the same `min`/`max` for those aggregations), and
+`redactDatastoreStatements` masks, with `metrics.RedactStatementValue`,
+every result column whose `RawStatementAlias` is also in the result,
+fails closed by replacing whole any `statementOutput` column (a
+statement column or its `min_`/`max_` form) with no stored text
+beside it, and drops every `_raw_statement_` column before the TSV is
+formatted (#724); filters, ordering and grouping still see only the
+SQL-masked text, an accepted risk;
 `MaskedProbeColumn` and the timeline use `metrics.RedactedSetting`,
 which returns a connection string setting such as `primary_conninfo`
 as stored when the patterns leave it unchanged (as they leave a value
@@ -1099,8 +1186,9 @@ share gate; the `manage_connections` gate on
 `ClusterHandler`,
 `AlertRuleHandler`, `NotificationChannelHandler`, `BlackoutHandler`,
 `ProbeConfigHandler`, the three override handlers and `MemoryHandler`
-(its `store_system_memory` gate on deleting a system-scoped memory,
-recorded as `memory.delete` on `memories/<id>`) embed
+(its `store_system_memory` gate, `checkSystemMemory`, on deleting,
+pinning or unpinning a system-scoped memory, recorded as
+`memory.delete` or `memory.update` on `memories/<id>`) embed
 `denialAuditor`, whose recorder they pass to
 `requireAllConnectionsInTokenScope`,
 `requireConnectionsInTokenScope`, `requireTargetInTokenScope` and
@@ -1120,8 +1208,9 @@ add a 403 for a missing permission that bypasses the recorder.
 `manage_connections` 403 on the cluster and relationship routes
 record through `h.denialRecorder.refuse` (a group the caller cannot
 see answers 404 first and records nothing, issue #649), and
-`BlackoutHandler.refuseOutOfScope` records its 403 but not its 404
-for a record the token cannot see (issue #589).
+the blackout write gates in `blackout_write_visibility.go` record
+their 403s but not their 404 for a target or record the caller cannot
+see (issues #589, #732).
 `deniedConnectionAction` names the `connection.create` (POST
 `/connections`, target `connections`), `connection.update`,
 `connection.delete` and `connection.cluster.update` actions, and
@@ -1188,18 +1277,85 @@ though the client reads it on every load; the coalescer bounds it. The
 tests are in `access_denial_targets_test.go`.
 
 MCP tools record refusals through `tools.DenialRecorder`
-(`internal/tools/denial_recorder.go`), built by
-`NewDenialRecorder(p.authStore)` in `registerDatastoreTools`
-(`context_aware_provider.go`); it calls `RecordCoalescedDenial` with
-`auth.ActorFromContext(ctx)`, and `record.refuse(ctx, action, target,
-reason)` writes the row and returns the tool error. A nil recorder
-(no auth store) refuses without recording. `store_memory` records
-`memory.create` on `memories` with reason `Permission denied: requires
-store_system_memory permission` (issue #674). Action and target must
-be constants, never tool arguments. `denial_recorder_test.go` pins
-the tool, the real audit row, and the provider wiring
-(`TestProviderWiresStoreMemoryDenialRecorder`, which fails if the
-provider passes a nil recorder).
+(`internal/tools/denial_recorder.go`), built once by
+`NewDenialRecorder(authStore)` in `NewContextAwareProvider` and held
+as `p.record` (`context_aware_provider.go`); it calls
+`RecordCoalescedDenial` with `auth.ActorFromContext(ctx)`.
+`record.deny(ctx, action, target, reason)` only records;
+`record.refuse(...)` records and returns the tool error. A nil
+recorder (no auth store) records nothing. Action, reason and target
+strings are the constants in `denial_recorder.go`, never tool
+arguments; connection targets come from `connectionDenialTarget(id)`
+on a parsed integer (an ID that is not positive names the bare
+`connections`, as REST `denialResourceTarget` does), and the tool gate
+in `Execute` names `tools/<registry name>` or `unmatched` via
+`toolDenialTarget`.
+Recorded refusals (issues #674, #706): `store_memory` system scope as
+`memory.create` on `memories`; the tool gate as `mcp.tool.call`;
+`ConnectionResolver.Resolve(ctx, action, args, fallback)` records the
+caller's action on an RBAC deny (`connection.query`,
+`connection.query.validate`, `connection.read`);
+`resolveAccessibleConnection` takes the recorder and action
+(`metrics.read` for metrics tools, otherwise `connection.read`);
+`query_metrics` and `get_alert_rules` record directly
+(`query_database` is read-only since #663, so it has no write refusal
+to record); and `query_datastore` records a refused `connection_ids` entry as
+`connection.read` on the constant `connectionsTarget` (one call can
+name several IDs); and the provider sets `database.ClientResolver.Denied`
+to `sessionConnectionDenied(record)` on its own resolver and, through
+`resources.ContextAwareRegistry.SetConnectionDenied`, on the resources
+registry's (resources cannot import tools), so a lost selected
+connection is `connection.read` from a tool or `read_resource`.
+Reasons mirror the REST ones. `Execute` sends any call whose args hold
+a non-null `connection_id` straight to the base registry before
+`getClient`, so naming a connection never resolves, or records a
+refusal of, the selected one. A null `connection_id` (LLM providers
+send null for omitted optional parameters) is absent everywhere: test
+presence with `hasConnectionID(args)`, never `_, ok := args[...]`;
+`query_datastore` likewise ignores null `connection_ids` and null
+`connection_id`. Every tool validates a present `connection_id` with
+`connectionIDValue` (`connection_resolver.go`): only a float64, int or
+int64 in 1..`MaxInt32` is valid, range-checked before conversion, so
+1.5, 2^63, `"5"`, booleans and objects are refused, never truncated or
+ignored; never use `parseIntArg` for it. `parseConnectionArgs` sets
+`InvalidConnID` for any present but invalid value, and `Resolve`
+answers it with `invalidConnectionIDMessage`, recording nothing, before
+any lookup. Messages returned to the caller are otherwise unchanged.
+New tools that refuse on a connection must take the recorder and pass
+`p.record` from the provider. Tests: `denial_recorder_test.go`
+(`TestProviderWiresStoreMemoryDenialRecorder`) and
+`tool_refusal_audit_test.go` (`TestProviderRecordsToolAccessRefusal`,
+`TestProviderWiresConnectionDenialRecorder`,
+`TestProviderRecordsLostSessionConnection`,
+`TestProviderRecordsLostSessionConnectionOnReadResource`,
+`TestProviderExplicitConnectionSkipsSessionClient`,
+`TestProviderNullConnectionFallsBackToSession`) drive the provider,
+so a nil recorder fails them;
+`TestQueryDatastoreRecordsRefusedConnection` covers `query_datastore`
+on Postgres, and `TestProviderWiresQueryDatastoreDenialRecorder` pins
+its provider wiring.
+
+`MemoryHandler`'s PATCH pin and DELETE routes (issue #704) both load
+the row with `GetByID` first: a system-scoped row needs
+`store_system_memory` (refused through `h.checkSystemMemory`) and is
+changed with `Store.UpdateSystemPinned` or `Store.DeleteByID`; the
+caller's own row uses `Store.UpdatePinned` or `Store.Delete`, which
+only match `scope = 'user'` rows owned by the username, since a system
+row carries its creator's username; anything else answers 404, runs
+no write and records nothing. The MCP `delete_memory` tool
+(`tools/delete_memory.go`) applies the same rule, taking the RBAC
+checker and `p.record` and refusing a system memory as
+`memory.delete` on `memories/<id>` (`memoryDenialTarget`) with
+`systemMemoryDenied`, the REST and `store_memory` reason, so both
+interfaces coalesce into one row.
+Tests: `memory_handlers_test.go` and `memory_handlers_system_test.go`
+(Postgres fixture schemas plus a SQLite auth store, asserting the
+audit rows; the latter has statement-level triggers counting UPDATE
+and DELETE statements), `delete_memory_db_test.go` (which counts
+DELETE statements the same way;
+`TestProviderDeleteMemoryRefusalReachesAuditLog` drives the
+provider) and `TestStore_Delete` and `TestStore_UpdateSystemPinned`
+in `memory/store_db_test.go`.
 
 Mutations in these handlers go through `h.actorStore(r)` rather than
 `h.authStore`, so the audit row names the acting user or token:
@@ -1254,11 +1410,20 @@ disable or delete that would leave no enabled superuser
 enabled superusers, service accounts included, inside the change's own
 transaction). It applies to `updateUserAtomic`, `setUserEnabled`,
 `setUserSuperuser` and `deleteUser`, so sessions, tokens and the CLI
-alike; `respondUserStoreError` maps it to 409. Known exceptions, not
-yet ruled on: the lockout disable in `disableForLockout`, and the
-federated login's `is_superuser` sync in `federation.go`. Pinned by
-`internal/auth/last_superuser_test.go` (including a concurrent mutual
-demotion) and `internal/api/rbac_last_superuser_test.go`.
+alike; `respondUserStoreError` maps it to 409. Two changes are exempt
+by ruling on #595, and each logs a warning through
+`warnIfNoEnabledSuperuserLocked` (in `federation.go`) when it leaves no
+enabled superuser: the federated login's `is_superuser` sync
+(`revokeFederatedSuperuserLocked`), because the provider is
+authoritative, and the lockout disable in `disableForLockout`, which
+counts only when the locked user was a superuser, because guarding it
+would let an attacker guess the last superuser's password forever.
+Pinned by `internal/auth/last_superuser_test.go` (including a
+concurrent mutual demotion and `TestLockoutWarnsWhenNoSuperuserRemains`),
+`TestReconcileFederatedGroupsWarnsWhenNoSuperuserRemains` in
+`federation_test.go`, and `internal/api/rbac_last_superuser_test.go`.
+The unexported `AuthStore.superuserCountSQL` field lets in-package
+tests make that count fail; production never sets it.
 
 ## Store Refusals Map to 400
 
@@ -1272,7 +1437,7 @@ message (#485). Put a new store-level validation rule in the store and
 mark it there rather than duplicating it in a handler; the federated
 account password refusal in `writePasswordHashLocked` is the model.
 
-## Audit Writes Are Fail-Closed, With One Exception
+## Audit Writes Are Fail-Closed, With Two Exceptions
 
 Every audited mutation in `server/src/internal/auth` writes its event
 in the same transaction as the change, so a failure to record leaves
@@ -1281,7 +1446,7 @@ group, token and privilege mutations all call `recordAudit(tx, ev)`
 before their `tx.Commit()`, and roll back through `failAudit` when
 anything on the way fails. Keep new mutations on that shape.
 
-The sole exception is `disableForLockout` in `actor_store_users.go`.
+The first exception is `disableForLockout` in `actor_store_users.go`.
 That change is the server locking an account against repeated failed
 sign-ins rather than a change an operator asked for, so refusing it on
 an audit failure would hand the attacker a working account. It calls
@@ -1291,6 +1456,35 @@ on its own, and only then writes the `user.disable` event through
 `TestLockoutSurvivesAuditFailure` in `audit_users_test.go` and the
 `NoAuditTable` case of `TestAuditTokensLockoutHelperErrorPaths` pin
 both halves. Do not "fix" this back into one transaction.
+
+The second exception is the revocations in `ReconcileFederatedGroups`
+(`federation.go`), the system actor applying what the identity
+provider has withdrawn. `revokeFederatedSuperuserLocked` commits the
+demotion and then records `user.update` through
+`recordFederatedSuperuserRevocationLocked`, and `revokeFederatedLocked`
+commits the membership deletions and then records each
+`group.member.remove` through `recordFederatedRevocationLocked`
+(`recordAuditInOwnTx`); both log a failure rather than return it, so
+an audit failure never keeps a withdrawn privilege in place.
+`TestReconcileFederatedGroupsKeepsAnUnauditedRevocation` in
+`federation_audit_test.go` pins this, including the logged failure.
+The grants in the same login stay fail-closed: `grantFederatedLocked`
+and `grantFederatedSuperuserTx` call `recordAudit(tx, ev)` inside the
+grant transaction, so a failure rolls the grant back and refuses the
+login (`TestReconcileFederatedGroupsRollsBackAnUnauditedGrant`). Every
+event a federated login writes uses the system actor with
+`details.reason` set to `identity_provider` and `details.issuer` to the
+token issuer, and is written only when a row actually changed; that
+includes provisioning, which `insertFederatedUserLocked` records as
+`user.create` inside the INSERT transaction, so an unaudited account is
+never created. Linking and unlinking are operator changes, not
+provider ones: `ActorStore.LinkFederatedIdentity` and
+`ActorStore.UnlinkFederatedIdentity` (called through `cliStore` by the
+`-link-oidc-user` and `-unlink-oidc-user` commands) record
+`user.link_identity` and `user.unlink_identity` fail-closed under the
+operator's `cli` actor, and the unlink's token revocations
+(`revokeAccountTokensLocked`) record `token.delete` under the same
+actor. Tests are in `federation_account_audit_test.go`.
 
 Two schema-level invariants back the chain, both in `auditSchemaDDL`
 in `audit.go`. `idx_audit_prev_hash` is a unique index, so no two
@@ -1653,19 +1847,120 @@ treats every connection as shared and unowned, as before;
 `internal/auth/connection_access_agreement_test.go` runs every case through
 both functions and fails if they disagree.
 
-## Override Writes Check Visibility Before Token Scope (Issue #672)
+## Override Writes Check Visibility Before Token Scope (Issues #672, #716)
 
 The probe, alert and channel override `upsertOverride` and
 `deleteOverride` run, in order: the admin permission gate,
 `scopeVisibleToCaller` (404 with the same message as `listOverrides`),
-`requireTargetInTokenScope` (audited 403), then the body decode. A
-hidden scope must cost a caller nothing it could learn from a missing
-one, so keep visibility ahead of the token-scope 403 and the decode.
-Because `VisibleConnectionIDs` intersects with the token scope, a
-scoped token's out-of-scope server is hidden and gets 404; the 403
-remains for a visible target the token may not write (a read-only
-scope, or a cluster or group with any visible member). Cluster and
-group visibility queries the datastore, so tests need a real one
-(`newEstateGates` or `newCovFixture`); `runOverrideCoverage` in
-`coverage_fixture_test.go` asserts hidden equals missing for every
-override type and scope.
+`requireTargetInTokenScope` (audited 403), `requireScopeMembersVisible`
+(below), then the body decode. A hidden scope must cost a caller
+nothing it could learn from a missing one, so keep visibility ahead of
+the 403s and the decode. Because `VisibleConnectionIDs` intersects with
+the token scope, a scoped token's out-of-scope server is hidden and
+gets 404; the token-scope 403 remains for a visible target the token
+may not write (a read-only scope, or any cluster or group, which needs
+`AllConnectionsInTokenScope`). Cluster and group visibility queries the
+datastore, so tests need a real one (`newEstateGates` or
+`newCovFixture`); `runOverrideCoverage` in `coverage_fixture_test.go`
+asserts hidden equals missing for every override type and scope.
+
+Reading a cluster or group scope needs one visible member, but writing
+one needs every member visible (#716), because the override applies to
+all of them. `requireScopeMembersVisible` in `rbac_visibility.go` passes
+server scopes and unrestricted callers (superuser, wildcard grant),
+otherwise lists members with `GetConnectionIDsForCluster` or
+`GetConnectionIDsForGroup` and, if any is hidden, calls
+`denialRecorder.refuse` with `adminPermissionRefusal(permission)`, the
+exact body and audit reason `requireAdminPermission` gives a caller
+without the permission, so the refusal says nothing about hidden
+members. It runs after the token-scope check so narrowed tokens keep the
+token-scope message. `PUT /probe-configs/{id}` edits the same cluster
+and group rows by ID, so `updateProbeConfig` applies the same rule via
+`requireProbeConfigMembersVisible` and `checkScopeMembersVisible`. Any
+new write path that reaches cluster or group override rows must call
+one of these. Reads (`listOverrides`, `GET /probe-configs/{id}`) are
+unchanged. Tests: `override_scope_members_test.go` covers visible,
+hidden and mixed members, a group split across a visible and a hidden
+cluster, sessions, unscoped, wildcard-scope and narrowed tokens,
+superusers and all-connections grants, and asserts the refusal is
+byte-identical to the missing-permission one and audited once.
+
+Blackouts and blackout schedules follow the same rule and order
+(#732): every create, update, stop and delete goes through
+`requireBlackoutTargetWritable` in `blackout_write_visibility.go`
+(directly, or via `requireRequestedBlackoutTargetWritable`,
+`requireBlackoutWritable`, `fetchWritableBlackout` or
+`requireBlackoutScheduleWritable`), which checks the target is visible
+(404 `Connection not found`, `Cluster not found` or `Cluster group not
+found` for a body target, the record's own not-found message for a
+stored one), then `requireBlackoutTargetInTokenScope`, then every member
+visible (`adminPermissionRefusal(auth.PermManageBlackouts)`, audited). A
+schedule update checks the stored target and then the body target, so a
+schedule can be moved neither off nor onto a target with a hidden
+member. An estate target is visible to everyone but passes the member
+check only when the caller sees every connection, through
+`checkEveryConnectionVisible` (below). Build
+targets with `scopedBlackoutTarget`, `targetOfBlackout` or
+`targetOfSchedule`, which keep only the ID the scope names and read a
+server row without a connection as estate, as the alerter does
+(migration 30 now forbids such rows). Each route resolves access
+before loading the stored record, so a missing ID and a hidden one run
+the same queries up to the 404. A create or schedule move onto a
+missing target answers 404 via `database.ErrBlackoutTargetNotFound`
+(the foreign key violation) for unrestricted callers too. Tests:
+`blackout_members_visibility_test.go`.
+
+Every other estate-wide object follows the estate-blackout rule
+(#744): `updateAlertRule`, `updateProbeConfig` for a global config,
+and every notification channel and recipient create, update and
+delete (`NotificationChannelHandler.requireEstateWriteAccess`; the
+`/test` send is not a write and is not gated). After the permission
+and token-scope checks they call `requireEveryConnectionVisible`, or
+`checkEveryConnectionVisible` when the visible set is already
+resolved, both in `rbac_visibility.go`. A superuser or all-connections
+grant passes at once; anyone else passes only when every ID from the
+handler's `allConnectionIDs` field (`GetAllConnectionIDs` in
+production, replaced in tests) is in the visible set, else
+`adminPermissionRefusal(permission)`, audited. The list is read after
+the visible set, so a connection added in between is refused, and a
+failure to read either answers 500 `Failed to check access` (for a
+probe config, a visible-set failure answers `Failed to check scope
+visibility` from the earlier visibility check). The objects stay
+readable, so this is never a 404. Any new write to an estate-wide
+object must call one of these helpers. Tests:
+`estate_config_visibility_test.go`; channel fixtures that run as a
+restricted user grant `ConnectionIDAll` via `grantAllConnections`.
+
+The rule also covers writes that change hidden members' effective
+overrides by cascade, each as the last check after permission, token
+scope and the 404 visibility check. Each refuses with that route's own
+missing-permission body and audit reason, never a generic one:
+`DELETE /cluster-groups/{id}` (reuses the members
+`loadClusterGroupVisibility` already loaded; `clusterGroupDeleteRefusal`),
+`DELETE /clusters/{id}` (`checkScopeMembersVisible` on the cluster,
+which also covers the auto-cluster dismiss inside `DeleteCluster`;
+`adminPermissionRefusal(auth.PermManageConnections)`), `PUT
+/clusters/{id}` only when `group_id` differs from the cluster's current
+group (`requireClusterMoveMembersVisible`; the client resends the
+current group on a rename, and the old and new groups are not checked),
+and the auto-detected `server-{id}`/`cluster-spock-{prefix}` PUT and
+DELETE (`requireAutoClusterMembersVisible` over
+`autoDetectedClusterKeys`, which takes the refusal as `reason`:
+`autoClusterModifyRefusal` or `autoClusterDeleteRefusal`). The
+auto-detected PUT goes through `requireAutoClusterMoveMembersVisible`,
+which passes a `group_id` equal to the cluster's current group
+(`GetClusterGroupIDForAutoClusterKey`), as the numeric route does. The
+refusal constants live in `cluster_write_visibility.go`; a new member
+check must reuse its route's gate message.
+
+In `handleRemoveServerFromCluster` a connection hidden from a
+restricted caller answers 404 "Connection not found in this cluster",
+the non-member answer, mirroring `addServerToCluster`. Tests:
+`cluster_members_visibility_test.go` and
+`estate_auto_cluster_key_integration_test.go`.
+
+The check reads members then writes, unlocked. The race is accepted: a
+connection that joins in between inherits the override anyway, and only
+a caller who can see it can move it in. The 403 tells a permission
+holder that at least one member is hidden, which is inherent in the
+rule; it never says which or how many.

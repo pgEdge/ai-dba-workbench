@@ -58,6 +58,7 @@ type mockConnInfoProvider struct {
 	builtConnStr             string
 	receivedDatabaseOverride string
 	getCalled                bool
+	buildErr                 error
 }
 
 func (m *mockConnInfoProvider) GetConnectionWithPassword(ctx context.Context, connectionID int) (*MonitoredConnection, string, error) {
@@ -68,9 +69,9 @@ func (m *mockConnInfoProvider) GetConnectionWithPassword(ctx context.Context, co
 	return m.conn, m.password, nil
 }
 
-func (m *mockConnInfoProvider) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) string {
+func (m *mockConnInfoProvider) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) (string, error) {
 	m.receivedDatabaseOverride = databaseOverride
-	return m.builtConnStr
+	return m.builtConnStr, m.buildErr
 }
 
 func TestClientResolver_ResolveClient_NilTokenExtractor(t *testing.T) {
@@ -196,6 +197,38 @@ func TestClientResolver_ResolveClient_SessionAccessDenied_ClearsSession(t *testi
 	}
 	if sessions.clearedHash != "test-token-hash" {
 		t.Errorf("expected token hash 'test-token-hash', got: %s", sessions.clearedHash)
+	}
+}
+
+// TestClientResolver_ResolveClient_SessionAccessDenied_CallsDenied checks
+// that the Denied hook is told which selected connection was refused,
+// and is not called when access is granted.
+func TestClientResolver_ResolveClient_SessionAccessDenied_CallsDenied(t *testing.T) {
+	var denied []int
+	resolver := &ClientResolver{
+		TokenExtractor: func(ctx context.Context) string { return "test-token-hash" },
+		Sessions: &mockSessionProvider{
+			session: &ConnectionSession{ConnectionID: 42},
+		},
+		Access:   &mockAccessChecker{canAccess: false},
+		ConnInfo: &mockConnInfoProvider{},
+		Denied: func(_ context.Context, connectionID int) {
+			denied = append(denied, connectionID)
+		},
+	}
+
+	if _, err := resolver.ResolveClient(context.Background()); err == nil {
+		t.Fatal("expected error when access denied")
+	}
+	if len(denied) != 1 || denied[0] != 42 {
+		t.Errorf("expected Denied called once with 42, got %v", denied)
+	}
+
+	denied = nil
+	resolver.Access = &mockAccessChecker{canAccess: true}
+	resolver.ResolveClient(context.Background()) //nolint:errcheck // only the hook matters here
+	if len(denied) != 0 {
+		t.Errorf("expected Denied not called when access is granted, got %v", denied)
 	}
 }
 

@@ -20,6 +20,7 @@ moved.
 | `server/src/internal/llmproxy/` | Outbound proxy to LLM providers with its own `authorize` step and provider API keys |
 | `pkg/crypto/` | Encryption of stored monitored-database passwords (AES-GCM) |
 | `collector/src/database/` | Decrypts credentials through `pkg/crypto` to open monitored connections |
+| `collector/src/database/coldfront_insert.go`, `collector/src/probes/coldfront_insert.go` | ColdFront write path (`use_coldfront_for_metrics`): server-side functions that render monitored-server values into a literal INSERT, and the collector code that batches rows into them |
 | `alerter/src/` | Alert evaluation and outbound notifications (email, webhook, messaging) |
 | `client/src/` | Bearer token handling, admin panels and any rendering of server-supplied text |
 
@@ -43,10 +44,144 @@ moved.
   run operator-supplied SQL execute it as written, under the
   monitored connection's own privileges.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
-  with a leading `/` goes in the `dbname` query parameter; since
-  `%00` still decodes to NUL, `ValidateDatabaseName` must run on every
-  override path, because its NUL check is the only guard against
-  startup-packet injection.
+  with a leading `/` goes in the `dbname` query parameter.
+  `ValidateDatabaseName` must still run on every override path: it is
+  the first guard against startup-packet injection by an embedded NUL.
+  pgx v5.12.0 refuses a NUL too (a raw NUL in `ParseConfig`, `%00` in
+  its URI decoder, and any NUL in `StartupMessage.Encode`), but earlier
+  releases did not, so the validator must not be dropped on the
+  strength of the driver.
+- Both URI builders (`Datastore.BuildConnectionString` and the server's
+  own `config.DatabaseConfig.BuildConnectionString`) encode query values
+  with `connstring.EncodeURIQuery` (`pkg/connstring/uri.go`), because
+  libpq and pgx read '+' as a literal plus. `addApplicationName` appends
+  to the raw query and must never round-trip it through `url.Values`,
+  which would turn '+' into a space in values such as `sslrootcert`.
+- Monitored-connection targets are SSRF-sensitive. The REST create and
+  update handlers (`validateConnectionTarget` in
+  `api/connection_handlers.go`) are the only writers of `host` and
+  `hostaddr`; `host` goes through `HostValidator.ValidateHost` and a
+  non-empty `hostaddr` through `ValidateHostAddr`, which requires a
+  literal IP and then applies the same blocklist, allowlist and
+  internal-range checks. The server URL prefers `hostaddr` over
+  `host`, so skipping either check lets an allowed name front an
+  internal address. At connect time `hostvalidation.CheckStoredTarget`
+  (in `pkg/`) refuses a stored host carrying `, [ ] / ? @ # %` or
+  whitespace and a non-IP hostaddr, in both the server's
+  `Datastore.BuildConnectionString` (`ErrUnsafeConnectionTarget`) and
+  the collector's `buildMonitoredConnectionParams`. pgx v5.12.0 has no
+  `hostaddr` keyword (it would be sent as a startup parameter). The
+  server dials the validated `hostaddr` as `host`; the collector's
+  `createMonitoredPool` (`collector/src/database/monitored_pool.go`)
+  removes it from the runtime parameters, keeps `host` as the TLS
+  server name, and returns the address from `LookupFunc`, which is then
+  wrapped by `GuardedLookup` like any resolved address.
+- The internal-range test is `hostvalidation.IsPrivateIP`
+  (`pkg/hostvalidation/hostvalidation.go`), shared by the server's
+  `HostValidator` and the alerter's delivery dialer. It ORs the
+  `internalNetworks` list with the standard library's `IsUnspecified`,
+  `IsLoopback`, `IsPrivate`, link-local and multicast predicates, so a
+  range missing from the list is still caught; the list itself also
+  holds `::/128` (dialling `::` reaches localhost), the IPv4-embedding
+  prefixes `::/96`, `::ffff:0:0:0/96` (SIIT), `64:ff9b::/96`,
+  `64:ff9b:1::/48` and `2002::/16`, and `fec0::/10`. Blocking all of
+  `64:ff9b::/96` means a deployment on an IPv6-only NAT64 network must
+  set `allow_internal_networks` or allow-list the prefix.
+- Save-time checks cannot stop DNS rebinding, so every monitored
+  connect path re-checks the addresses pgx actually dials, by wrapping
+  `pgconn.Config.LookupFunc` with `hostvalidation.GuardedLookup` (pgx
+  calls it for every non-socket host, IP literals included). On the
+  server the policy is `HostValidator.CheckDialAddr` (the save-time
+  rules, judged per address), installed by `Datastore.SetDialPolicy`
+  in `initDatastore` and applied by `Datastore.GuardMonitoredConnConfig`
+  in `ClientManager.GetOrCreateClientWithConnString` (via
+  `Client.dialGuard`), `api.openQueryPool` and `ListDatabases`. A new
+  monitored pool path must apply it too. The datastore's own
+  connections are deliberately unguarded. The collector has no policy
+  config, so `createMonitoredPool` applies only
+  `hostvalidation.CheckAlwaysBlocked` (unspecified, link-local, cloud
+  metadata, and IPv6 forms embedding them); private and loopback
+  targets pass. `GuardedLookup` applies that same floor before any
+  policy, so the server refuses link-local addresses even with
+  `allow_internal_networks` on. The floor's IPv6 metadata addresses are
+  `fd00:ec2::254` (AWS), `fd00:ec2::23` (AWS EKS Pod Identity Agent)
+  and `fd20:ce::254` (GCP, IPv6-only instances); its IPv4 ones are
+  `169.254.0.0/16` and `100.100.100.200` (Alibaba). The embedded forms
+  are decoded by `embeddedIPv4` in `pkg/hostvalidation/dial_guard.go`
+  (IPv4-compatible, SIIT, the NAT64 well-known `64:ff9b::/96` and
+  6to4), and the whole embedded address is judged against the floor; a
+  new IPv4-embedding form must be added there, or it bypasses the
+  floor. The RFC 8215 local-use prefix `64:ff9b:1::/48` is handled
+  separately by `isLocalUseNAT64Metadata`, because the operator chooses
+  the sub-prefix length: it reads the IPv4 address at every RFC 6052
+  offset (/48: bytes 6,7,9,10; /56: 7,9,10,11; /64: 9-12; /96: 12-15)
+  and refuses the address when any reading is in `169.254.0.0/16` or
+  is `100.100.100.200`. It deliberately does not refuse `0.0.0.0/8` or
+  private readings, which would refuse ordinary servers under a /96
+  (`64:ff9b:1::c633:6407`); the accepted false positive is
+  `x.169.254.y` under the /48 or /56 layout and `x.y.169.254` under the
+  /48 layout. The whole /48 stays in `internalNetworks`, so only the
+  collector, or a policy that permits internal addresses
+  (`allow_internal_networks`, or a server `allowed_hosts` match), can
+  reach the rest of it.
+- Alerter notification deliveries are guarded at the dial, not before
+  it: `notifications/dial_guard.go` builds one
+  `hostvalidation.GuardedDialContext` (resolves the host itself and
+  dials only permitted IP literals) and uses it as the
+  `http.Transport.DialContext` of the client the webhook, Slack,
+  Mattermost and Telegram notifiers share, and as the email
+  notifier's SMTP dial on both the port-465 and STARTTLS paths. The
+  policy is `hostvalidation.CheckNotInternal` (`IsPrivateIP` plus the
+  always-blocked set), or `CheckAlwaysBlocked` when the alerter's
+  `notifications.allow_internal_networks` is set; the alerter has no
+  allow- or block-list, and does not read the server's
+  `connection_security`. Refusals are `ErrNoPermittedAddress`, which
+  names neither host nor address. The transport's `Proxy` is nil on
+  purpose (HTTP_PROXY is ignored), since through a proxy the guard
+  would only see the proxy's address; the shared client also never
+  follows redirects. A new outbound notification path must dial
+  through the same function.
+- The server's "send test notification" senders are guarded at the
+  dial as well: `api/test_send_guard.go` builds one
+  `GuardedDialContext` for the Slack, Mattermost, generic webhook and
+  Telegram HTTP client (Proxy nil, redirects refused) and the SMTP
+  implicit TLS, STARTTLS and plain dials. The policy is
+  `testSendPolicy`: `CheckAlwaysBlocked`, then the server's
+  `HostValidator.CheckDialAddr` (`connection_security`), so it can
+  differ from the alerter's `notifications.allow_internal_networks`
+  and only the server honours allow- and block-lists. Refusals answer
+  400 with the pre-check's generic message (Telegram 502), naming
+  neither host nor address.
+- pgx reads `sslrootcert`, `sslcert` and `sslkey` while it parses a
+  connection string (the CA file even under `sslmode=disable`), so
+  stored SSL paths are a file-read primitive. The server and the
+  collector each confine them to their own
+  `connection_security.ssl_cert_dir` (`sslpaths.ValidateSSLFilePaths`
+  in `pkg/sslpaths`): absolute, no `..` element, and resolved through
+  `EvalSymlinks` (nearest existing ancestor for a missing file) to a
+  location inside the directory. Unset refuses every path except
+  `sslrootcert=system`. On the server the REST create and update
+  handlers check on write, and `Datastore.BuildConnectionString`
+  checks again at connect time (`ErrUnsafeSSLPath`). The collector
+  (flag `-connection-ssl-cert-dir`; it has no environment layer)
+  checks in `buildMonitoredConnectionParams`, logging only the field
+  name and returning `ErrInvalidMonitoredConnString`. Both assume the
+  directory and its contents are writable only by root or the service
+  account: the path is resolved and then opened separately by pgx, so
+  a writer there could swap a link in between (no `os.OpenRoot`).
+- pgx `ParseConfig` errors must never reach a response: they quote the
+  connection string with the password redacted only on a best-effort
+  basis, and name SSL file paths. `Client.ConnectTo` returns
+  `ErrInvalidConnectionString` and the collector's
+  `createMonitoredPool` returns `ErrInvalidMonitoredConnString` (its
+  error lands in `connection_error`, which the API shows); both log the
+  detail through `describeParseConfigError`, which drops the string.
+  The API's `openQueryPool` and `Datastore.ListDatabases` also return
+  `ErrInvalidConnectionString`. No error may format a raw connection
+  string: `Client.LoadMetadataFor` returns a fixed "connection not
+  found", and anything shown or logged goes through `SanitizeConnStr`,
+  which masks the userinfo password and any `password` or
+  `sslpassword` parameter in URI or keyword/value form.
 - Monitored-database credentials are encrypted at rest with a
   server-side secret and only decrypted in the collector when a pool
   is opened.
@@ -223,9 +358,10 @@ moved.
 - The store refuses to demote, disable or delete the last enabled
   superuser (`ErrLastSuperuser`, 409 over HTTP, counted inside the
   change's transaction), for sessions, tokens and the CLI alike.
-  Known exceptions, not yet ruled on: the lockout disable in
-  `disableForLockout` and the federated login's `is_superuser` sync in
-  `federation.go` both bypass the guard (raised on PR #528).
+  The lockout disable in `disableForLockout` and the federated login's
+  `is_superuser` sync in `federation.go` bypass the guard by ruling on
+  #595, and each logs a warning when it leaves no enabled superuser; do
+  not report the bypass as a finding.
   `query_datastore` no longer runs SQL (#566): it builds each query
   from the source catalog in `internal/tools/datastore_catalog.go`,
   limited to the caller's visible connections and to columns that
@@ -238,11 +374,37 @@ moved.
   check catches, so `ProbeRedactions` masks such values, chosen by
   setting or option name against the broader `secretNamePatterns`, in
   the inner subquery, where the caller's filters cannot see the real
-  value. Free-text columns (`pg_stat_activity.query`,
+  value (this holds for those settings columns, not for statement text
+  the `RedactedText` patterns miss; see below). Free-text columns (`pg_stat_activity.query`,
   `pg_stat_statements.query`, Spock exception and resolution
   statements and row images and, in `query_datastore` only,
   `connections.connection_error`, `alerts.description` and
-  `alerts.ai_analysis`) pass through `RedactedText`:
+  `alerts.ai_analysis`) pass through `RedactedText`. Statement text
+  (`metrics.RawStatementColumns`: the `query` columns and Spock
+  `ddl_statement`/`error_message`) is then masked again in Go on every
+  route, `query_datastore` included (#724), by
+  `metrics.RedactStatementText` (`sqlredact.RedactQuery`, then
+  `redact.Text`) over the text as stored, selected beside the masked
+  column under `RawStatementAlias`; lexing the `RedactedText` output
+  instead lets a quote the patterns moved return the secret (#670).
+  In `query_datastore`, `redactDatastoreStatements` fails closed: it
+  masks every result column with a stored-text alias beside it, and
+  replaces whole any statement output (`statementOutput`, including
+  `min_`/`max_` forms) that has none. Filters, `order_by` and
+  `group_by` on statement columns still see only the `RedactedText`
+  output, so the Go pass does not protect them, and a `like` or
+  range filter is an oracle for a secret the patterns miss, one
+  character at a time; the user accepted this risk on 2026-10-21
+  (PR #730), so do not re-raise it as a new finding. The
+  `query_text` filter of `GET /api/v1/metrics/top-queries` (#757)
+  matches the `RedactedText` output in the same way, but its exposure
+  is wider than #730 accepted: `query_datastore` needs a non-public MCP
+  privilege, whereas top-queries needs only read access to the
+  connection. The window is rows stored before #643 that the collector
+  migration has not rewritten. This wider exposure is NOT yet accepted;
+  it awaits explicit confirmation from the project owner, so raise it
+  until this line records that decision.
+  `RedactedText` is
   `left(value, 65536)` under a chain of `regexp_replace` calls built from
   `textRedactions` (URI userinfo, JSON keys, ALTER SYSTEM SET of a
   `pgsettings.CredentialSettings` entry, quoted name and value as in `set_config`,
@@ -314,12 +476,17 @@ moved.
   and `alerts.ai_analysis` with `RedactedText` in `GET /api/v1/alerts`,
   and the description in the timeline fired and cleared summaries
   (`get_alert_history` reads the description but does not return it).
+  `alerts.anomaly_details` is returned unmasked on both routes, and
+  since #626 it can hold LLM text under `tier3_reasoning`, written once
+  by `GET /api/v1/alerts/reasoning` from stored alert fields (no
+  statement text) after control and format characters are stripped;
+  this was accepted as the same exposure as `tier3_result`.
   The SQL rules live in `internal/metrics/redaction.go` and apply on every
   route returning credential-bearing metrics: `query_datastore`,
   `GET /api/v1/metrics/latest` (#670) and the latest-rows mode of
   `GET /api/v1/metrics/query` (through `ReturnableColumns` and
   `MaskedProbeColumn`, which uses `RedactedSetting`), the statement text of
-  `GET /api/v1/metrics/top-queries` (`RedactedText`), and the old and
+  `GET /api/v1/metrics/top-queries` (`RedactStatementText`), and the old and
   new values of configuration-change events on
   `GET /api/v1/timeline/events` (`RedactedSetting`, which returns a
   connection string setting such as `primary_conninfo` as stored when
@@ -349,6 +516,12 @@ moved.
   unless its function calls `ReturnableColumns` or `MaskedProbeColumn`
   or is reviewed. A function that masks one value and returns another
   raw still passes, so review what each helper-using function returns.
+  The guard scans only `internal/metrics`, so it misses the registry SQL
+  in `pkg/anomaly/metrics.go` that `/metrics/anomaly-comparison` splices
+  in (`comparisonSeriesQuery`); several of those queries read
+  `pg_stat_activity` and `pg_stat_statements`, so check by hand that each
+  still projects only the numeric `value` and `collected_at` (plus the
+  `connection_id` and `database_name` keys).
   Scope predicates must be applied before any caller predicate can be
   evaluated: the builder puts the scope and time
   window in an inner `OFFSET 0` subquery the planner cannot merge, and
@@ -366,6 +539,58 @@ moved.
   allows acknowledging, unacknowledging and saving an analysis of an
   alert, and managing blackouts and blackout schedules on that server;
   the user ruled this intended, so do not report it as a finding.
+- Probe names are an allowlist, because all of the masking above is
+  keyed by a probe's exact name (`ProbeRedactions`, `ProbeColumnMask`,
+  `RedactProbeRows`, `MaskedProbeColumn`, `RawStatementColumns`). A
+  relation holding a probe's rows under another name would be served
+  in clear: a collector weekly partition (`pg_stat_activity_20261102`,
+  information_schema reports it as a BASE TABLE), a detached partition,
+  a table created under another name, or a view such as `CREATE VIEW
+  metrics.activity_report AS SELECT * FROM metrics.pg_stat_activity`.
+  Every route that resolves a caller's probe or source name must
+  therefore decide through `metrics.LookupProbeRelation` or
+  `metrics.ListProbeRelations` (`internal/metrics/probe_relations.go`):
+  `ProbeExists` (describe_probe, query_metrics, `/api/v1/metrics/latest`,
+  `/api/v1/metrics/query`, `QueryTimeSeries`, `QueryLatestRows`), the
+  datastore catalog behind query_datastore and describe_datastore, and
+  list_probes. They admit only a `metrics.IsKnownProbe` name, refusing
+  any other before a query, and then a catalog row with relkind `r`,
+  `p` or `v`, `NOT relispartition` and SELECT privilege
+  (`has_table_privilege`). Before PR #790 `ProbeExists` admitted any BASE TABLE in
+  `metrics`, partitions included, on the four `ProbeExists` routes; the
+  datastore catalog and list_probes already excluded partitions. Report
+  a new route that reads a caller-named metrics relation without these
+  functions, or a new catalog filter written by hand.
+  `TestMaskedProbesOnEveryRouteIntegration`
+  (`internal/tools/datastore_masking_routes_test.go`) partitions each
+  masked probe by week and checks all seven routes refuse the partition
+  (found through `pg_inherits`), the same partition once detached, and
+  a renamed view.
+  The connection purge applies the same allowlist to views: it deletes
+  only through a `metrics` view named for a known probe
+  (`purgeableViews` in `internal/database/connection_purge.go`), skips
+  any other with a once-per-view WARN, and still removes the row.
+- A user must never manage a blackout that covers a server they cannot
+  see (#732). Every create, update, stop and delete of a blackout or
+  blackout schedule goes through `requireBlackoutTargetWritable`
+  (`internal/api/blackout_write_visibility.go`): a missing target, or
+  one the caller cannot see at all, answers 404 as though missing
+  (a missing target on create or schedule update maps the foreign key
+  violation to 404, never 500); a target the caller sees but may not
+  change answers the audited missing-permission 403. That covers a
+  cluster or group with a hidden member and every estate-scope blackout
+  or schedule for a caller who cannot see every connection, since
+  estate rows are visible to everyone. A server-scope row has a
+  non-NULL `connection_id` (migration 30); one written before that is
+  read as estate, as the alerter reads it. The member check holds at
+  write time only, so a connection added later to a cluster or group
+  is silenced by a blackout or schedule already on it, and there is no
+  transaction between the check and the write; both are accepted, so
+  do not report them as findings. For an estate target the member
+  check compares the visible set, resolved first, with every live
+  connection, listed second (`GetAllConnectionIDs`), so a user granted
+  every connection by ID passes and a connection added between the two
+  reads is refused; a superuser or `*` grant (`a.all`) skips the list.
 - `CanAccessConnection` admits a connection's owner at `read_write`
   even when a group restricts the connection (`connectionAccessRule` in
   `internal/auth/access.go`), and `updateConnection` and
@@ -467,6 +692,39 @@ moved.
   widening change (provisioning on, a domain added or the list emptied,
   `superuser_group` set or retargeted, a new `group_map` mapping);
   `logOIDCChanges` itself warns when `enabled` is switched back on.
+  `allow_api_tokens` (#742) is live too: `SetupHandlers` registers
+  `AuthStore.SetFederatedAPITokenPolicy` reading `LiveConfig`, and
+  `oidcAccessWarnings` warns when it is switched on. The CLI reads it
+  from the configuration file only (`loadCLITokenPolicy`).
+- Federated sessions (#742, `auth/federated_session.go`) expire with
+  the ID token; `ValidateSessionToken` hands an expired one to
+  `OIDCHandler.RefreshFederatedSession` (`api/oidc_refresh.go`),
+  single-flighted per session by `federatedSession.mu`, which checks
+  the account, redeems the in-memory refresh token, re-checks subject
+  and email domain when the refresh returns an ID token (a refresh
+  without one skips them, as `applyRefreshedIdentity` runs only on
+  `tokens.Identity != nil`), and reconciles groups only when the refreshed ID
+  token carries the groups claim (`Identity.GroupsClaimPresent`; an
+  absent claim or no ID token keeps memberships and the superuser
+  flag). Because of that, every federated session also has an absolute
+  lifetime: `federatedSession.deadline` is set at login to
+  `DefaultSessionExpiry` on, refreshes are capped at it, and
+  `unrefreshableReason` and the sweeper end a session past it, so a
+  group removal reaches the user at the next login at the latest; a
+  change that lets a refresh run past the deadline reopens that hole.
+  Any refresh failure ends the session (fail-closed, deliberately,
+  including a provider outage). The refresh token must never
+  reach disk, logs or errors. Whilst `allow_api_tokens` is off,
+  `createToken` and `validateToken` (`auth/federated_tokens.go`) refuse
+  tokens whose OWNER is federated, whoever the caller is; the use
+  refusal is audited as a coalesced `token.use` denial.
+  `http.auth.oidc.auth_params` (operator-supplied authorisation request
+  parameters, read per login so a reload applies them) is validated in
+  `config/oidc_auth_params.go`, which refuses the reserved names
+  (state, nonce, PKCE, redirect_uri, client_id, response_type, scope,
+  response_mode, request, request_uri) case-insensitively;
+  `oidc.Provider.AuthCodeURL` drops any reserved name again, and
+  appends the server's own nonce and PKCE options after the extras.
   Removing a group from `group_map` revokes nothing because only mapped
   Workbench groups are reconciled; clearing `superuser_group` revokes
   nothing because `ReconcileFederatedGroups` leaves `is_superuser`
@@ -499,6 +757,42 @@ moved.
   `server/src/internal/api` and the two copies must stay byte-identical
   below the copyright header; check with
   `diff <(tail -n +11 <a>) <(tail -n +11 <b>)`.
+- Chat memories (`internal/memory`, the `/api/v1/memories` routes in
+  `api/memory_handlers.go` and the MCP memory tools): a system-scoped
+  memory is visible to every user, so answering 403 for one leaks
+  nothing, whilst another user's memory answers 404 exactly as a
+  missing one does and runs no write. Every pin, unpin or delete of a
+  system memory, through REST or MCP, needs `store_system_memory`,
+  because a pinned system memory is injected into every user's
+  assistant context. A system memory carries its creator's username,
+  so a store method matching on username alone would let the creator
+  bypass the permission: `Store.Delete` and `Store.UpdatePinned` match
+  `scope = 'user'` rows only, and system rows are changed only through
+  `DeleteByID` and `UpdateSystemPinned` after the permission check
+  (issue #704).
+- Under `use_coldfront_for_metrics` the collector writes metrics
+  through `workbench_coldfront.insert_rows(table, jsonb)`, because
+  ColdFront caps a cold-tier INSERT at 99 bound parameters (issue
+  #755). The function renders monitored-server values into a literal
+  multi-row INSERT and EXECUTEs it, so its quoting is the injection
+  boundary: identifiers with `%I`, values through
+  `workbench_coldfront.literal` (quotes doubled) and cast to the
+  column's catalog type, arrays as `ARRAY[...]` built from the typed
+  elements, and only views registered in `coldfront.tiered_views`
+  under `metrics` accepted. The functions live in a schema the
+  collector's role must own (startup refuses a schema or function
+  owned by another role) with PUBLIC revoked, are `SECURITY INVOKER`
+  with a pinned `search_path`, and have no `EXCEPTION` handler, because
+  pg_duckdb refuses the subtransaction one opens. Residual risk: when
+  the INSERT fails, the error CONTEXT, and with the default
+  `log_min_error_statement` the statement, can carry batch values,
+  including credentials from `pg_settings` and `pg_hba_file_rules`,
+  into the datastore log; avoiding it needs a subtransaction or a
+  superuser-only setting, so datastore log access must be restricted.
+  The collector logs only the error message and SQLSTATE. Batches are
+  bounded by 16 MiB of JSON as well as 5,000 rows, and a row ColdFront
+  refuses is dropped with only its table, connection and SQLSTATE
+  logged. See `../golang-expert/coldfront-metrics.md`.
 
 ## The RBAC Audit Log
 
@@ -823,16 +1117,38 @@ plainly rather than crediting the design with more than it does.
 
 A verification that passes is not evidence that nothing happened.
 
-The audit write is fail-closed everywhere but one place: a mutation
-whose event cannot be recorded is rolled back. The exception is
+The audit write is fail-closed everywhere but two places: a mutation
+whose event cannot be recorded is rolled back. The first exception is
 `disableForLockout` in `actor_store_users.go`, which commits the
 failed-login lockout first and records `user.disable` afterwards in a
 transaction of its own, logging rather than returning a failure. This
 is deliberate. Sharing one transaction let an audit failure, a full
 disk or a lock held past the busy timeout roll the lockout back and
-hand a password-guessing attacker an account that stayed enabled. Do
-not report the best-effort event as a missing fail-closed path; report
-any *new* audited mutation that copies the pattern.
+hand a password-guessing attacker an account that stayed enabled.
+
+The second exception is the revocations a federated login makes in
+`ReconcileFederatedGroups` (`federation.go`):
+`revokeFederatedSuperuserLocked` and `revokeFederatedLocked` commit
+the removal of superuser and of mapped-group memberships first, then
+record `user.update` and `group.member.remove` in a separate
+transaction, logging a failure. Refusing a revocation on an audit
+failure would leave a privilege the identity provider has withdrawn in
+place, which is the worse outcome; `TestReconcileFederatedGroupsKeepsAnUnauditedRevocation`
+in `federation_audit_test.go` pins it, including the logged failure.
+The grants in the same login stay fail-closed: `grantFederatedLocked`
+writes `group.member.add` and the superuser `user.update` inside the
+grant transaction, so an audit failure rolls the grant back and the
+login is refused (`TestReconcileFederatedGroupsRollsBackAnUnauditedGrant`).
+Provisioning a federated account (`user.create`, system actor) and the
+operator's link and unlink (`user.link_identity` and
+`user.unlink_identity`, `cli` actor) are fail-closed too; the token
+revocations an unlink makes afterwards are recorded as `token.delete`
+under the operator, and a failure there is reported as
+`ErrPartialUnlink` rather than swallowed.
+
+Do not report either best-effort event as a missing fail-closed path;
+report any *new* audited mutation that copies the pattern, or a
+federated grant that moves out of its transaction.
 
 ## Reporting
 

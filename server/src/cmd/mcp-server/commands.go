@@ -12,6 +12,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"testing"
 	"time"
 
 	"github.com/pgedge/ai-workbench/server/internal/auth"
@@ -93,6 +94,43 @@ func loadCLISecretFile(configPath string) (string, error) {
 	return secretFile, nil
 }
 
+// cliTokenPolicy carries http.auth.oidc.allow_api_tokens from the
+// configuration file to the command line, which main sets through
+// loadCLITokenPolicy before it runs any command, so that -add-token
+// refuses a token for a federated account exactly as the server does
+// (issue #742). It is package state for the reason cliSecretSource is.
+var cliTokenPolicy struct {
+	allowFederatedAPITokens bool
+}
+
+// loadCLITokenPolicy reads allow_api_tokens from the configuration file
+// into cliTokenPolicy. A file that cannot be read or parsed is fatal,
+// as it is for loadCLISecretFile, rather than a reason to guess.
+func loadCLITokenPolicy(configPath string) error {
+	cliTokenPolicy.allowFederatedAPITokens = false
+	if !config.ConfigFileExists(configPath) {
+		return nil
+	}
+
+	allowed, err := config.LoadConfigOIDCAllowAPITokens(configPath)
+	if err != nil {
+		return fmt.Errorf("failed to read http.auth.oidc.allow_api_tokens "+
+			"from the configuration file %s: %w", configPath, err)
+	}
+	cliTokenPolicy.allowFederatedAPITokens = allowed
+	return nil
+}
+
+// configureCLIStoreForTesting, when non-nil, is applied to every store
+// openAuthStoreCLI opens. It is nil in the server and only this
+// package's TestMain sets it, so that the command tests can lower the
+// bcrypt cost with AuthStore.SetBcryptCostForTesting rather than pay a
+// production-cost hash (seconds each under the race detector) for every
+// user and token they create. It is unexported and no configuration
+// value, flag or environment variable reaches it, so production
+// password hashing always runs at auth.DefaultBcryptCost.
+var configureCLIStoreForTesting func(*auth.AuthStore)
+
 // openAuthStoreCLI opens the auth store and prints its path to stderr.
 // This helps users diagnose issues where CLI commands and the server
 // use different auth.db paths.
@@ -106,6 +144,11 @@ func openAuthStoreCLI(dataDir string) (*auth.AuthStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if configureCLIStoreForTesting != nil && testing.Testing() {
+		configureCLIStoreForTesting(store)
+	}
+	allowFederated := cliTokenPolicy.allowFederatedAPITokens
+	store.SetFederatedAPITokenPolicy(func() bool { return allowFederated })
 	fmt.Fprintf(os.Stderr, "Auth store: %s\n", store.Path())
 	return store, nil
 }

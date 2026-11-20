@@ -106,11 +106,15 @@ Tier 1 settings are configured in the `anomaly.tier1` section:
 
 ### Supported Metrics
 
-Tier 1 scores a metric only when the metric's entry in the query
-registry (`alerter/src/internal/database/metric_registry.go`)
-carries a historical query, because the baseline calculator has
-nothing else to build a baseline from. The `SupportsBaselines`
-helper in the `database` package makes that check, and both the
+Tier 1 scores a metric only when the metric has a historical query,
+because the baseline calculator has nothing else to build a
+baseline from. The historical queries live in
+[`pkg/anomaly/metrics.go`][anomaly-metrics], which the server
+shares, and the alerter's query registry
+(`alerter/src/internal/database/metric_registry.go`) copies each
+one onto the matching registry entry when the package initialises.
+The `SupportsBaselines` helper in the `database` package makes
+that check, and both the
 baseline calculator and the detector skip any rule whose metric
 fails the check. Of the 31 registry metrics, 20 carry a historical
 query and 11 do not. Each historical query computes the same
@@ -195,26 +199,28 @@ on the connection into one alert.
 
 ### Stale Baseline Rows
 
-The baseline calculator writes an `hourly` or `daily` row only
-while that bucket holds at least three samples, and visits a
-connection or database only while it has samples inside
-`baselines.lookback_days`. Once it has rebuilt a metric, it deletes
-every row of that metric whose `last_calculated` timestamp is older
-than the start of the current cycle, because the cycle did not
-rewrite those rows and their statistics no longer describe the
-data. A metric whose historical query fails, or for which any
-baseline row fails to upsert, keeps its rows for that cycle; a row
-that failed to upsert still carries the previous cycle's timestamp,
-so pruning would otherwise delete the very row the cycle could not
-refresh.
+The baseline calculator writes an `hourly` or `daily` row only while that
+bucket holds at least three samples, and visits a connection or database only
+while it has samples inside `baselines.lookback_days`. When it has rebuilt a
+metric, it deletes every row of that metric whose `last_calculated` timestamp
+is older than the start of the current cycle, because the cycle did not rewrite
+those rows and their statistics no longer describe the data. A metric whose
+historical query fails, or for which any baseline row fails to upsert, keeps
+its rows for that cycle; a row that failed to upsert still carries the previous
+cycle's timestamp, so pruning would otherwise delete the very row the cycle
+could not refresh.
 
 ### Baseline Selection
 
-The `selectBaseline` helper in
-[`alerter/src/internal/engine/anomalies.go`][anomalies-go] picks
-the row to score a value against from the baselines for that
-connection, database and metric. The helper considers the
-candidates in this order of preference:
+The `Select` function in the shared
+[`pkg/anomaly`][anomaly-scoring] package picks the row to score a
+value against from the baselines for that connection, database and
+metric; the alerter's `selectBaseline` helper in
+[`alerter/src/internal/engine/anomalies.go`][anomalies-go] adapts
+the database rows to it. The server's baseline comparison view
+calls the same function, so the view cannot drift from the
+alerter. The function considers the candidates in this order of
+preference:
 
 1. The `hourly` baseline whose `hour_of_day` matches the current
    hour.
@@ -262,12 +268,21 @@ Tier 1 applies two pre-checks before the z-score comparison.
 The first protects the divisor from collapsing below a sensible
 floor; the second suppresses detection on baselines that have
 not yet observed enough data to be trustworthy. Both checks
-live in [`alerter/src/internal/engine/anomalies.go`][anomalies-go];
-the `effectiveStdDev` helper implements the floor, and the
-`isBaselineWarm` helper implements the warmup gate.
+live in [`pkg/anomaly/scoring.go`][anomaly-scoring]; the
+`EffectiveStdDev` function implements the floor, and the `IsWarm`
+function implements the warmup gate. The alerter in
+[`alerter/src/internal/engine/anomalies.go`][anomalies-go] calls
+`anomaly.EffectiveStdDev` and reaches `IsWarm` through
+`anomaly.Select`. The server's baseline comparison endpoint calls
+the same functions, so change a rule in `pkg/anomaly` and both
+callers pick it up.
 
 [anomalies-go]:
     https://github.com/pgEdge/ai-dba-workbench/blob/main/alerter/src/internal/engine/anomalies.go
+[anomaly-scoring]:
+    https://github.com/pgEdge/ai-dba-workbench/blob/main/pkg/anomaly/scoring.go
+[anomaly-metrics]:
+    https://github.com/pgEdge/ai-dba-workbench/blob/main/pkg/anomaly/metrics.go
 
 #### Motivating Failure Mode
 
@@ -284,8 +299,8 @@ scores.
 
 #### Hybrid Variance Floor
 
-The `effectiveStdDev` helper raises the divisor to a hybrid
-floor before the z-score is computed. The floor combines a
+The `anomaly.EffectiveStdDev` function raises the divisor to a
+hybrid floor before the z-score is computed. The floor combines a
 relative term, scaled by the absolute baseline mean, and an
 absolute term that acts as a safety net when the mean
 approaches zero.
@@ -373,7 +388,7 @@ useful `min_stddev` would.
 
 #### Warmup Gate Semantics
 
-The `isBaselineWarm` helper gates detection on two conditions
+The `IsWarm` function gates detection on two conditions
 per `period_type`: a minimum sample count and a minimum
 wall-clock span between the earliest recorded sample and now.
 Both must hold for the baseline to be considered warm. Each of
@@ -436,6 +451,31 @@ applies when the alert is raised and when recovery refreshes
 an open alert; a candidate written before the key existed
 keeps the uncapped severity.
 
+### Published Scoring Settings
+
+The server's baseline comparison view scores samples with the
+alerter's own settings. The alerter writes its effective Tier 1
+scoring settings to the `alerter_settings.tier1_scoring` column,
+added by collector schema migration 31, when it starts and after
+each configuration reload. The settings cover the warmup
+thresholds, the variance floor, the z-score cap, the default
+sensitivity and the per-metric floors, with any
+`anomaly.tier1.metric_floors` overrides applied. When the write
+fails, for example because the collector has not yet applied
+migration 31, the alerter logs a warning, carries on and retries
+every 30 seconds until the write succeeds.
+
+The server reads the column on each request. When the column is
+empty, malformed or holds no positive `default_sensitivity`, the
+server uses `DefaultScoringSettings()` from `pkg/anomaly` and
+reports `scoring_source` as `defaults` in its response, which the
+dashboard shows as a notice. When the column is valid but lacks
+any other key, `ParseScoringSettings` keeps the default for that
+key.
+`TestDefaultScoringSettingsMatchConfigDefaults` pins those
+defaults to the alerter's configuration defaults, so change a
+Tier 1 default in both places.
+
 ## Tier 2: Embedding Similarity
 
 Tier 2 uses vector embeddings to find similar past anomalies.
@@ -486,11 +526,10 @@ Tier 2 settings are configured in the `anomaly.tier2` section:
 
 ## Tier 3: LLM Classification
 
-Tier 3 uses an LLM to classify uncertain anomalies. The model
-receives context about the anomaly and similar past anomalies,
-then determines whether to alert or suppress. Tier 3 uses a
-reasoning model by default, and can optionally ask a decision
-model first, as the Decision Model section describes. The code
+Tier 3 uses an LLM to classify uncertain anomalies. The model receives context
+about the anomaly and similar past anomalies, then determines whether to alert
+or suppress. Tier 3 uses a reasoning model by default, and can optionally ask a
+decision model first, as [Decision Model](#decision-model) describes. The code
 lives in `alerter/src/internal/engine/anomalies.go` and
 `alerter/src/internal/engine/tier3_decision.go`.
 
@@ -577,6 +616,72 @@ re-evaluation of acknowledged anomaly alerts always uses the
 reasoning model, for the reasons the Decision Model Trade-offs
 section gives.
 
+### On-Demand Reasoning
+
+The server explains a decision model's verdict on demand, since the
+alerter stores only a summary. The `GET /api/v1/alerts/reasoning`
+endpoint, with an `alert_id` query parameter, returns the reasoning
+behind an anomaly alert's Tier 3 decision; the handler lives in
+`server/src/internal/api/alert_reasoning_handlers.go`. The response
+holds `alert_id`, a `status`, a `source` of `decision` or
+`reasoning`, and the `reasoning` text when the status is
+`available`. Any user who can see the alert can read the reasoning,
+and so can cause the server to generate it; an alert the caller
+cannot see returns 404, as a missing alert does.
+
+The endpoint reads the alert together with the candidate that
+raised it. Several `anomaly_candidates` rows can link to one alert,
+because the alerter links each later duplicate to the open alert,
+usually with every Tier 3 column NULL; the query therefore takes the
+oldest linked candidate with a Tier 3 outcome (`tier3_pass` set),
+and the oldest linked candidate when none has one. It answers as
+follows:
+
+- a reasoning model verdict returns the `reasoning` field of the
+  stored Tier 3 response, or the whole response when it holds no
+  readable `reasoning` field, with no LLM call.
+- the first request for a decision model verdict asks the LLM
+  configured in the server's `llm` section to explain the verdict,
+  stores the text in the alert's `anomaly_details` under the
+  `tier3_reasoning` key, and returns it.
+- later requests for a decision model verdict return the stored
+  `tier3_reasoning` text without calling the LLM.
+- a decision model verdict returns the `unavailable` status when the
+  server has no LLM configured, the LLM call fails or returns no
+  text, or storing the text fails; nothing is stored, so a request
+  made more than a minute after the failure tries again. The status
+  is also `unavailable` whilst four generations are already running.
+- a non-anomaly alert, a fail-safe verdict and a candidate classified
+  before migration 22 return the `not_applicable` status, with no
+  `source`; so does an alert whose candidate retention has deleted,
+  unless the server stored `tier3_reasoning` on the alert first.
+
+The prompt for a decision model verdict holds only the alert's stored
+data: the metric name, the trigger time, the metric value and z-score
+that the candidate recorded (the alerter refreshes the alert row's
+values whilst the alert is open, so they may no longer be the ones
+Tier 3 judged), the decision model and its summary, the baseline
+context, and the Tier 2 similarity score. The database name is left
+out, because a monitored server chooses it and it could carry
+instructions to the model. The values arrive as JSON inside
+`<anomaly_data>` tags, which the system prompt tells the model to
+treat strictly as data. The server caps the stored text at 4,000
+characters, removes control and format characters other than
+newlines and tabs, and bounds the LLM call with a 60 second timeout.
+When the call fails, the logged error has its control characters, the
+configured API keys, base URL credentials and custom header values,
+and anything shaped like a credential removed, using the same
+`pkg/redact` functions that the alerter uses for provider errors.
+
+Concurrent first requests for one alert share a single LLM call
+through a `singleflight` group, and the call runs detached from the
+request, so a client that disconnects does not cancel it for the
+others. `SaveAlertTier3Reasoning` writes the key only when it is
+absent, so when two server processes generate reasoning at once the
+first write wins and the second returns the stored text. The alerter
+writes `anomaly_details` only when it raises an alert, so the
+`tier3_reasoning` key belongs to the server alone.
+
 ### Decision Model Fallback
 
 Any decision model failure sends the candidate to the reasoning
@@ -619,18 +724,16 @@ which kind of model decided a candidate:
 - `tier3_model` holds the provider and model, in the form
   `provider/model`, that `tier3_source` names.
 
-`setTier3Source` sets both columns before each model call, so when
-every model fails the columns name the last model tried. Rows that
-Tier 3 has not classified, and rows classified before the
-migration, hold `NULL`. The alerter reads and writes both columns
-whenever it loads or updates a candidate, so the collector that
-applies migration 22 must be upgraded before, or together with,
-the alerter. An alerter upgraded first logs `ERROR: Failed to get
-anomaly candidates` once each anomaly cycle, naming the missing
-column, and raises no anomaly alerts; the candidates that Tier 1
-queues meanwhile are expired unprocessed once they pass the stale
-candidate cut-off, two and a half hours at the default Tier 3
-timeout.
+`setTier3Source` sets both columns before each model call, so when every model
+fails the columns name the last model tried. Rows that Tier 3 has not
+classified, and rows classified before the migration, hold `NULL`. The alerter
+reads and writes both columns whenever it loads or updates a candidate, so the
+collector that applies migration 22 must be upgraded before, or together with,
+the alerter. An alerter upgraded first logs
+`ERROR: Failed to get anomaly candidates` once each anomaly cycle, naming the
+missing column, and raises no anomaly alerts; the candidates that Tier 1 queues
+meanwhile are expired unprocessed when they pass the stale candidate cut-off,
+two and a half hours at the default Tier 3 timeout.
 
 ### Decision Model Trade-offs
 
@@ -791,11 +894,11 @@ The alerter calculates three baseline types:
 - `daily` baselines group values by UTC day of week (0-6, with 0
   being Sunday).
 
-Each type is written per connection and, when the metric's
-historical query returns a database name, per database. The
-calculator only processes metrics that carry a historical query;
-see the Supported Metrics section above for the list of metrics
-that are skipped and for the clean-up of their leftover rows.
+Each type is written per connection and, when the metric's historical query
+returns a database name, per database. The calculator only processes metrics
+that carry a historical query; [Supported Metrics](#supported-metrics) gives
+the list of metrics that are skipped and for the clean-up of their leftover
+rows.
 
 ### Baseline Statistics
 

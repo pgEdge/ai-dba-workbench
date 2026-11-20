@@ -187,6 +187,23 @@ http:
     #   # start in that case unless this is true; set trusted_proxies
     #   # instead wherever possible.
     #   # allow_unprefixed_state_cookie: false
+    #
+    #   # Let users who sign in through the identity provider own API
+    #   # tokens. A token is checked against the Workbench alone, so with
+    #   # this on a federated user's tokens keep working after the
+    #   # provider removes the user, until they expire or are revoked.
+    #   # Use a local service account for automation instead.
+    #   # Default: false
+    #   # allow_api_tokens: false
+    #
+    #   # Extra parameters appended to the authorisation request. Google
+    #   # issues a refresh token only when asked for offline access, and
+    #   # only at consent, so it needs both of these. Parameters the
+    #   # Workbench sets itself (state, nonce, scope, redirect_uri and
+    #   # so on) are refused.
+    #   # auth_params:
+    #   #   access_type: "offline"
+    #   #   prompt: "consent"
 
 #=========================================================================
 # CONNECTION SECURITY
@@ -196,8 +213,9 @@ http:
 #
 connection_security:
   # Allow connections to RFC 1918 private addresses (10.x.x.x,
-  # 172.16.x.x, 192.168.x.x), localhost, link-local, and other
-  # internal network ranges.
+  # 172.16.x.x, 192.168.x.x), localhost, and other internal network
+  # ranges. Unspecified, link-local and cloud metadata addresses
+  # stay refused.
   # Default: false
   allow_internal_networks: false
 
@@ -214,6 +232,26 @@ connection_security:
   # blocked_hosts:
   #   - "metadata.internal"
   #   - "169.254.169.254"
+
+  # Directory that the SSL certificate, key and root certificate
+  # files of user-created connections must live in. The server reads
+  # these files itself when it connects, so a path must be absolute,
+  # must not contain "..", and must resolve (following symbolic
+  # links) to a file inside this directory. Paths are checked when a
+  # connection is created or updated, and again at connect time.
+  # When unset, any connection naming an SSL file is refused;
+  # ssl_root_cert_path "system" (the platform trust store) is always
+  # allowed. Read at start-up only; a reload does not change it.
+  # The directory, its contents and every parent directory must be
+  # writable only by root or the server's service account, because
+  # a symbolic link swapped in through a writable parent defeats the
+  # check. Set the collector's
+  # connection_security.ssl_cert_dir as well, with the files at the
+  # same paths on the collector host.
+  # Environment variable: PGEDGE_CONNECTION_SECURITY_SSL_CERT_DIR
+  # Command line flag: -connection-ssl-cert-dir
+  # Default: "" (unset)
+  # ssl_cert_dir: "/etc/pgedge/ai-dba-workbench/certs"
 
 #=========================================================================
 # DATABASE CONNECTION
@@ -473,6 +511,75 @@ llm:
   # always verbose. Compact descriptions reduce prompt tokens
   # by ~54%, improving response times for local models.
   # compact_tool_descriptions: "auto"
+
+  # Reasoning effort: none, minimal, low, medium, high, xhigh or max.
+  # Unset leaves it to the model. Applies to Ask Ellie and to the AI
+  # analysis features.
+  # reasoning_effort: "medium"
+
+  # Prompt caching: "auto" has Anthropic cache the tool list, the
+  # system prompt and the conversation, so each step of an Ask Ellie
+  # tool loop reads them from the cache; "off" (the default) never
+  # writes to the cache. OpenAI and Gemini cache automatically.
+  # prompt_caching: "auto"
+
+  # Extra fields added to the JSON body of each chat request the openai
+  # provider sends, for options the server does not model, such as an
+  # OpenAI-compatible gateway's. Other providers ignore them.
+  # extra_body:
+  #   providerOptions:
+  #     gateway:
+  #       caching: "auto"
+
+  #-----------------------------------------------------------------------
+  # Custom HTTP Headers
+  #-----------------------------------------------------------------------
+  #
+  # Extra headers to send with every LLM request, for example to an LLM
+  # gateway that needs a token or a routing header. Sources apply in
+  # this order, a later one replacing a header of the same name:
+  #   1. custom_headers (all providers)
+  #   2. custom_headers_files (all providers; values read from files)
+  #   3. the LLM_CUSTOM_HEADERS environment variable (all providers)
+  #   4. <provider>_custom_headers (the matching provider only)
+  #   5. the LLM_<PROVIDER>_CUSTOM_HEADERS environment variable
+  # The environment variables take comma-separated NAME=value pairs.
+  #
+  # custom_headers_files keeps secret values out of this file. The chat
+  # proxy reads each file once at startup, so restart the server after
+  # replacing one; the other AI features read it on every call. A
+  # missing, unreadable or empty file is logged, and the affected
+  # requests are sent without any custom headers.
+  #
+  # custom_headers:
+  #   X-Team: "dba"
+  # custom_headers_files:
+  #   X-Gateway-Token: "/etc/ai-workbench/gateway-token"
+  # anthropic_custom_headers:
+  #   X-Route: "anthropic-primary"
+  # openai_custom_headers: {}
+  # gemini_custom_headers: {}
+  # ollama_custom_headers: {}
+
+  # Per-user limits on the summaries the AI Overview endpoints
+  # generate, to stop a script in a loop or a reconnecting browser tab
+  # running up the LLM bill. A request that a fresh cached summary
+  # answers costs nothing. A user over the limit is served the cached
+  # summary, even if stale, or an HTTP 429 response with a Retry-After
+  # header when there is none. The server reads these settings at
+  # start-up, so a change needs a restart.
+  # rate_limit:
+  #   overview:
+  #     # Sustained generations per user per hour; 0 disables the limit.
+  #     # Default: 60
+  #     generations_per_hour: 60
+  #     # Generations a user may trigger in quick succession.
+  #     # Default: 20
+  #     burst: 20
+  #     # Minimum seconds between one user's forced refreshes
+  #     # (refresh=true); 0 disables the throttle.
+  #     # Default: 30
+  #     refresh_interval_seconds: 30
 
 #=========================================================================
 # KNOWLEDGEBASE CONFIGURATION

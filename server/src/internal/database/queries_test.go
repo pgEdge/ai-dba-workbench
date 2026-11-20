@@ -1231,9 +1231,11 @@ func TestBuildConnectionFilter(t *testing.T) {
 			filter: TimelineFilter{
 				ConnectionIDs: []int{1, 2, 3},
 			},
-			wantCondition: "connection_id IN ($1, $2, $3)",
-			wantArgCount:  3,
-			wantArgNum:    4,
+			// One text list, which a ColdFront datastore can type where it
+			// cannot type an IN list of integers (issue #755).
+			wantCondition: "connection_id = ANY(string_to_array($1, ',')::integer[])",
+			wantArgCount:  1,
+			wantArgNum:    2,
 		},
 		{
 			name: "both single and multiple IDs",
@@ -1241,9 +1243,9 @@ func TestBuildConnectionFilter(t *testing.T) {
 				ConnectionID:  intPtr(10),
 				ConnectionIDs: []int{20, 30},
 			},
-			wantCondition: "connection_id = $1 AND connection_id IN ($2, $3)",
-			wantArgCount:  3,
-			wantArgNum:    4,
+			wantCondition: "connection_id = $1 AND connection_id = ANY(string_to_array($2, ',')::integer[])",
+			wantArgCount:  2,
+			wantArgNum:    3,
 		},
 	}
 
@@ -2483,6 +2485,9 @@ func TestDatabaseInfoStruct(t *testing.T) {
 
 func TestBuildConnectionString(t *testing.T) {
 	ds := &Datastore{}
+	// The SSL file cases name paths under /etc/ssl, which must then be
+	// the configured certificate directory.
+	ds.SetSSLCertDir("/etc/ssl")
 
 	tests := []struct {
 		name             string
@@ -2720,7 +2725,8 @@ func TestBuildConnectionString(t *testing.T) {
 			password:         "",
 			databaseOverride: "",
 			wantContains: []string{
-				"sslrootcert=%2Fetc%2Fssl%2Fmy+certs%2Frds+ca.pem",
+				// A space is %20, not '+': pgx reads '+' literally.
+				"sslrootcert=%2Fetc%2Fssl%2Fmy%20certs%2Frds%20ca.pem",
 			},
 			wantNotContains: []string{"my certs", "rds ca.pem"},
 		},
@@ -2763,7 +2769,7 @@ func TestBuildConnectionString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ds.BuildConnectionString(tt.conn, tt.password, tt.databaseOverride)
+			result := mustBuildConnString(t, ds, tt.conn, tt.password, tt.databaseOverride)
 
 			for _, expected := range tt.wantContains {
 				if !strings.Contains(result, expected) {
@@ -2815,7 +2821,7 @@ func TestBuildConnectionStringUserinfoRoundTrip(t *testing.T) {
 				Username:     "weird@user:name",
 			}
 
-			dsn := ds.BuildConnectionString(conn, pw, "")
+			dsn := mustBuildConnString(t, ds, conn, pw, "")
 
 			parsed, err := url.Parse(dsn)
 			if err != nil {
@@ -2843,7 +2849,7 @@ func TestBuildConnectionStringUserinfoRoundTrip(t *testing.T) {
 			DatabaseName: "mydb",
 			Username:     "user",
 		}
-		dsn := ds.BuildConnectionString(conn, "pass word", "")
+		dsn := mustBuildConnString(t, ds, conn, "pass word", "")
 		if !strings.Contains(dsn, "pass%20word") {
 			t.Errorf("expected space-containing password to encode as %%20, got %q", dsn)
 		}
@@ -2868,7 +2874,7 @@ func TestBuildConnectionStringPgconnParse(t *testing.T) {
 		Username:     "user",
 	}
 
-	dsn := ds.BuildConnectionString(conn, specialPassword, "")
+	dsn := mustBuildConnString(t, ds, conn, specialPassword, "")
 
 	cfg, err := pgconn.ParseConfig(dsn)
 	if err != nil {

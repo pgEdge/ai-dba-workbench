@@ -16,6 +16,8 @@ import (
 	"log"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/pgedge/ai-workbench/server/internal/logging"
 )
 
 // userSnapshot is the audited view of a user row. It deliberately omits
@@ -765,10 +767,11 @@ func (s *AuthStore) setUserEnabled(actor Actor, username string,
 // hold s.mu, which AuthenticateUser does.
 //
 // The lockout is committed first and the event written afterwards, in a
-// transaction of its own. This is the one audited change that is not
-// fail-closed, and deliberately so: everywhere else an audit failure
-// rolls the change back, because those are changes an operator asked
-// for and refusing them is the safe answer. Here the server is
+// transaction of its own. This is not fail-closed, and deliberately so,
+// as with the federated revocations in ReconcileFederatedGroups: almost
+// everywhere else an audit failure rolls the change back, because those
+// are changes an operator asked for and refusing them is the safe
+// answer. Here the server is
 // defending itself against a password-guessing attack, so an audit
 // failure, a full disk, a corrupt audit_events or another writer
 // holding the lock past the busy timeout, must not hand the attacker
@@ -791,6 +794,17 @@ func (s *AuthStore) disableForLockout(userID int64, username string) bool {
 		})); err != nil {
 		log.Printf("[AUTH] Failed to record lockout audit event for user %s: %v",
 			username, err)
+	}
+
+	// The lockout does not go through guardLastSuperuserTx (ruled on issue
+	// #595): refusing it would let an attacker go on guessing the last
+	// superuser's password without ever being locked out. It warns instead.
+	if before.IsSuperuser {
+		s.warnIfNoEnabledSuperuserLocked(
+			"locking out superuser "+logging.SanitizeForLog(username)+
+				" after failed sign-in attempts",
+			"re-enable the account with -enable-user, "+
+				"or add a local superuser with -add-user and -set-superuser")
 	}
 
 	return true

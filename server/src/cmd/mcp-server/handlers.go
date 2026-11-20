@@ -13,9 +13,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	pgllm "github.com/pgEdge/pgedge-go-llm-lib/llm"
 	"github.com/pgedge/ai-workbench/server/internal/api"
@@ -25,6 +27,7 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/conversations"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/llmproxy"
+	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/memory"
 	"github.com/pgedge/ai-workbench/server/internal/oidc"
 	"github.com/pgedge/ai-workbench/server/internal/overview"
@@ -99,6 +102,16 @@ func SetupHandlers(deps *HandlerDependencies) func(*http.ServeMux) error {
 		// Helper to wrap handlers with authentication
 		authWrapper := createAuthWrapper(deps.AuthStore, deps.IPExtractor)
 
+		// Whether federated accounts may own API tokens follows a
+		// reload, and applies whether or not federated login is enabled,
+		// since accounts linked to a provider stay federated.
+		if deps.AuthStore != nil {
+			deps.AuthStore.SetFederatedAPITokenPolicy(func() bool {
+				cfg := deps.liveConfig()
+				return cfg != nil && cfg.HTTP.Auth.OIDC.APITokensAllowed()
+			})
+		}
+
 		// NOTE: These endpoints are intentionally unauthenticated to allow
 		// API tooling (e.g. RESTish) to discover the API schema without
 		// requiring credentials.
@@ -157,6 +170,11 @@ func SetupHandlers(deps *HandlerDependencies) func(*http.ServeMux) error {
 			oidcHandler.SetConfigSource(func() config.OIDCConfig {
 				return deps.liveConfig().HTTP.Auth.OIDC
 			})
+			// Expired federated sessions are offered to the handler to
+			// refresh with the identity provider.
+			if deps.AuthStore != nil {
+				deps.AuthStore.SetFederatedSessionRefresher(oidcHandler)
+			}
 			// NewOIDCHandler owns a rate limiter whose cleanup goroutine
 			// only Close stops; hand that back to the server.
 			if deps.RegisterCloser != nil {
@@ -222,6 +240,7 @@ func SetupHandlers(deps *HandlerDependencies) func(*http.ServeMux) error {
 
 		// Alert endpoints (for StatusPanel component)
 		alertHandler := api.NewAlertHandler(deps.Datastore, deps.AuthStore, rbacChecker)
+		alertHandler.SetReasoningLLM(newLLMProxyConfig(&deps.Config.LLM))
 		registerDatastoreHandler(mux, alertHandler, authWrapper, "Alert management", deps.Datastore)
 
 		// Blackout management endpoints (for alert suppression windows)
@@ -283,6 +302,7 @@ func SetupHandlers(deps *HandlerDependencies) func(*http.ServeMux) error {
 		// AI Overview endpoint (for estate overview summary)
 		if deps.OverviewGen != nil {
 			overviewHandler := overview.NewHandlerWithRBAC(deps.OverviewGen, deps.OverviewHub, rbacChecker, deps.Datastore)
+			overviewHandler.SetRateLimits(overviewRateLimits(deps.Config))
 			overviewHandler.RegisterRoutes(mux, authWrapper)
 			deps.OverviewGen.OnRestart(func() {
 				serverInfoHandler.InvalidateCache()
@@ -305,8 +325,10 @@ func SetupHandlers(deps *HandlerDependencies) func(*http.ServeMux) error {
 			rbacHandler.SetConnectionLister(database.NewVisibilityLister(deps.Datastore))
 			// Federation matches groups by name, so the RBAC handler
 			// must know which names the OIDC group map uses before it
-			// lets a bounded token rename a group (issue #471).
-			rbacHandler.SetFederatedGroupMap(deps.Config.HTTP.Auth.OIDC.GroupMap)
+			// lets a bounded token rename a group (issue #471). It reads
+			// the live configuration, as the federated login does, so a
+			// reload that maps a new group protects it at once (#595).
+			rbacHandler.SetFederatedGroupMapSource(deps.liveOIDCGroupMap)
 			// Token-scope refusals on the connection, cluster, alert
 			// rule, notification channel, blackout, probe config and
 			// alert, probe and channel override routes, and the
@@ -432,14 +454,42 @@ func createUserInfoHandler(authStore *auth.AuthStore) http.HandlerFunc {
 		// page the server then refuses.
 		isSuperuser := auth.NewRBACChecker(authStore).IsSuperuser(ctx)
 
-		// Return user info as JSON
-		api.RespondJSON(w, http.StatusOK, map[string]any{
+		info := map[string]any{
 			"authenticated":     true,
 			"username":          username,
 			"is_superuser":      isSuperuser,
 			"admin_permissions": adminPermissions,
-		})
+		}
+		addAPITokensAllowed(info, authStore.UserMayOwnAPITokens, username)
+
+		// Return user info as JSON
+		api.RespondJSON(w, http.StatusOK, info)
 	}
+}
+
+// addAPITokensAllowed sets api_tokens_allowed in a user/info response:
+// whether the account may own API tokens, which is false for an account
+// that signs in through an identity provider while
+// http.auth.oidc.allow_api_tokens is off (issue #742), so that the
+// client can say why rather than offer a form the server refuses. It
+// says nothing about whether the caller may manage tokens, which
+// admin_permissions answers.
+//
+// When the account cannot be read the field is left out rather than
+// reported false, since false would tell the client the account is a
+// federated one and have it show a local user the federated message.
+// The server still refuses a token the account may not own.
+func addAPITokensAllowed(info map[string]any,
+	mayOwn func(username string) (bool, error), username string) {
+
+	allowed, err := mayOwn(username)
+	if err != nil {
+		//nolint:gosec // G706: both values passed through logging.SanitizeForLog
+		log.Printf("[AUTH] Could not tell whether user %s may own API tokens: %s",
+			logging.SanitizeForLog(username), logging.SanitizeForLog(err.Error()))
+		return
+	}
+	info["api_tokens_allowed"] = allowed
 }
 
 // handleOpenAPISpec serves the OpenAPI specification
@@ -513,6 +563,15 @@ func authCapabilitiesFrom(cfg *config.Config, provider *oidc.Provider) authCapab
 	return info
 }
 
+// liveOIDCGroupMap returns the OIDC group map as of the latest reload, or
+// nil when there is no configuration at all.
+func (deps *HandlerDependencies) liveOIDCGroupMap() map[string]string {
+	if cfg := deps.liveConfig(); cfg != nil {
+		return cfg.HTTP.Auth.OIDC.GroupMap
+	}
+	return nil
+}
+
 // liveConfig returns the configuration as of the latest reload, or the
 // start-up configuration when no live source was wired in.
 func (deps *HandlerDependencies) liveConfig() *config.Config {
@@ -564,6 +623,22 @@ func newLLMProxyConfig(llm *config.LLMConfig) *llmproxy.Config {
 		Temperature:            pgllm.Float(llm.Temperature()),
 		UseCompactDescriptions: llm.UseCompactDescriptions(),
 		LLMConfig:              llm,
+		RequestSettings:        llm.RequestSettings,
+	}
+}
+
+// overviewRateLimits returns the per-user AI Overview generation limits
+// from cfg's llm.rate_limit.overview settings. A nil cfg yields the
+// defaults, so the limits are never silently off.
+func overviewRateLimits(cfg *config.Config) overview.RateLimits {
+	var rl config.OverviewRateLimitConfig
+	if cfg != nil {
+		rl = cfg.LLM.RateLimit.Overview
+	}
+	return overview.RateLimits{
+		GenerationsPerHour: rl.GenerationsPerHour(),
+		Burst:              rl.Burst(),
+		RefreshInterval:    time.Duration(rl.RefreshIntervalSeconds()) * time.Second,
 	}
 }
 

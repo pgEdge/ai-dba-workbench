@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,8 +26,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgllm "github.com/pgEdge/pgedge-go-llm-lib/llm"
+	"github.com/pgEdge/pgedge-go-llm-lib/llm/provider/anthropic"
 	"github.com/pgEdge/pgedge-go-llm-lib/llm/proxy"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/pgedge/ai-workbench/pkg/llmsettings"
 
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/chat"
@@ -1317,6 +1321,75 @@ func TestBuildClientOptions_TimeoutAndHeaders(t *testing.T) {
 	}
 }
 
+// TestBuildClientOptions_HeadersFromConfigFile loads a real YAML file
+// through config.LoadConfig and checks that every custom header key in
+// the llm section reaches the client options, for each provider. Before
+// issue #754 was fixed, mergeConfig dropped all six header keys, so the
+// file parsed cleanly and no header was ever sent.
+func TestBuildClientOptions_HeadersFromConfigFile(t *testing.T) {
+	for _, name := range []string{"LLM_CUSTOM_HEADERS", "LLM_ANTHROPIC_CUSTOM_HEADERS",
+		"LLM_OPENAI_CUSTOM_HEADERS", "LLM_GEMINI_CUSTOM_HEADERS", "LLM_OLLAMA_CUSTOM_HEADERS"} {
+		t.Setenv(name, "")
+	}
+
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "gateway-token")
+	if err := os.WriteFile(tokenPath, []byte("token-from-file\n"), 0o600); err != nil {
+		t.Fatalf("failed to write header file: %v", err)
+	}
+
+	configPath := filepath.Join(dir, "server.yaml")
+	yamlContent := `
+llm:
+  custom_headers:
+    X-Global: global-value
+    X-Overridden: global-value
+  custom_headers_files:
+    X-Gateway-Token: ` + tokenPath + `
+  anthropic_custom_headers:
+    X-Provider: anthropic-value
+    X-Overridden: anthropic-value
+  openai_custom_headers:
+    X-Provider: openai-value
+    X-Overridden: openai-value
+  gemini_custom_headers:
+    X-Provider: gemini-value
+    X-Overridden: gemini-value
+  ollama_custom_headers:
+    X-Provider: ollama-value
+    X-Overridden: ollama-value
+`
+	if err := os.WriteFile(configPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	cfg, err := config.LoadConfig(configPath, config.CLIFlags{ConfigFileSet: true, ConfigFile: configPath})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	for _, provider := range []string{"anthropic", "openai", "gemini", "ollama"} {
+		t.Run(provider, func(t *testing.T) {
+			llmCfg := &Config{Provider: provider, Model: "m", LLMConfig: &cfg.LLM}
+			got := llmCfg.BuildClientOptions(0.5).CustomHeaders
+			want := map[string]string{
+				"X-Global":        "global-value",
+				"X-Gateway-Token": "token-from-file",
+				"X-Provider":      provider + "-value",
+				"X-Overridden":    provider + "-value",
+			}
+			if len(got) != len(want) {
+				t.Errorf("CustomHeaders: got %v, want %v", got, want)
+			}
+			for k, v := range want {
+				if got[k] != v {
+					t.Errorf("CustomHeaders[%q]: got %q, want %q", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
 // TestBuildClientOptions_NoLLMConfig verifies the nil-LLMConfig guard: no
 // headers are loaded and no timeout is applied, while the caller-supplied
 // the fallback max-tokens and the caller's temperature are still set.
@@ -1587,5 +1660,135 @@ func TestNewHandler_ToolResultsReachProviderAsToolRole(t *testing.T) {
 	}
 	if len(last.Content) != 1 || last.Content[0].ToolUseID != "call_1" {
 		t.Errorf("expected the call_1 tool result to be preserved, got %+v", last.Content)
+	}
+}
+
+// -----------------------------------------------------------------------
+// Request settings: reasoning effort, prompt caching and extra body
+// (issue #726).
+// -----------------------------------------------------------------------
+
+func testRequestSettings() llmsettings.Settings {
+	return llmsettings.Settings{
+		ReasoningEffort: "medium",
+		PromptCaching:   "auto",
+		ExtraBody:       map[string]any{"prompt_cache_key": "ellie"},
+	}
+}
+
+func assertRequestSettingsApplied(t *testing.T, opts pgllm.Options) {
+	t.Helper()
+	if opts.ReasoningEffort != pgllm.ReasoningEffortMedium {
+		t.Errorf("ReasoningEffort: got %q, want medium", opts.ReasoningEffort)
+	}
+	if opts.PromptCaching != pgllm.PromptCachingAuto {
+		t.Errorf("PromptCaching: got %q, want auto", opts.PromptCaching)
+	}
+	if opts.ExtraBody["prompt_cache_key"] != "ellie" {
+		t.Errorf("ExtraBody: got %v, want prompt_cache_key=ellie", opts.ExtraBody)
+	}
+}
+
+// TestProviderOptions_RequestSettings verifies that the operator's
+// request settings become the client defaults of every proxy provider.
+func TestProviderOptions_RequestSettings(t *testing.T) {
+	for _, provider := range []string{"anthropic", "openai", "gemini", "ollama"} {
+		t.Run(provider, func(t *testing.T) {
+			cfg := &Config{Model: "m", RequestSettings: testRequestSettings()}
+			assertRequestSettingsApplied(t, cfg.providerOptions(provider, "k", ""))
+		})
+	}
+}
+
+// TestBuildClientOptions_RequestSettings verifies that the analysis
+// clients get the same request settings as the chat proxy.
+func TestBuildClientOptions_RequestSettings(t *testing.T) {
+	cfg := &Config{Provider: "openai", Model: "m", OpenAIAPIKey: "k", RequestSettings: testRequestSettings()}
+	assertRequestSettingsApplied(t, cfg.BuildClientOptions(0.1))
+}
+
+// TestBuildClientOptions_NoRequestSettings verifies that an unset
+// configuration leaves the request settings at the library's defaults.
+func TestBuildClientOptions_NoRequestSettings(t *testing.T) {
+	cfg := &Config{Provider: "openai", Model: "m", OpenAIAPIKey: "k"}
+	opts := cfg.BuildClientOptions(0.1)
+	if opts.ReasoningEffort != "" || opts.PromptCaching != "" || opts.ExtraBody != nil {
+		t.Errorf("expected unset request settings, got effort=%q caching=%q extra=%v",
+			opts.ReasoningEffort, opts.PromptCaching, opts.ExtraBody)
+	}
+}
+
+// TestTransformRequest_PromptCaching verifies that the tool list and the
+// system prompt are marked for Anthropic prompt caching only when
+// prompt_caching is auto.
+func TestTransformRequest_PromptCaching(t *testing.T) {
+	tests := []struct {
+		name      string
+		caching   string
+		tools     []pgllm.Tool
+		wantExt   bool
+		wantTools int
+	}{
+		{name: "auto with tools", caching: "auto", tools: []pgllm.Tool{{Name: "a"}, {Name: "b"}}, wantExt: true, wantTools: 1},
+		{name: "auto without tools", caching: "auto", wantExt: true, wantTools: -1},
+		{name: "off", caching: "off", tools: []pgllm.Tool{{Name: "a"}}},
+		{name: "unset", tools: []pgllm.Tool{{Name: "a"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{RequestSettings: llmsettings.Settings{PromptCaching: tt.caching}}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/llm/chat", nil)
+			llmReq := &pgllm.ChatRequest{Tools: tt.tools}
+			if err := cfg.transformRequest(req, llmReq); err != nil {
+				t.Fatalf("transformRequest error: %v", err)
+			}
+			if !tt.wantExt {
+				if len(llmReq.Extensions) != 0 {
+					t.Fatalf("expected no extensions, got %v", llmReq.Extensions)
+				}
+				return
+			}
+			if len(llmReq.Extensions) != 1 {
+				t.Fatalf("expected one extension, got %v", llmReq.Extensions)
+			}
+			ext, ok := llmReq.Extensions[0].(anthropic.Extension)
+			if !ok {
+				t.Fatalf("expected an Anthropic extension, got %T", llmReq.Extensions[0])
+			}
+			if !ext.CacheSystem {
+				t.Error("expected the system prompt to be marked for caching")
+			}
+			if ext.CacheToolsThrough != tt.wantTools {
+				t.Errorf("CacheToolsThrough: got %d, want %d", ext.CacheToolsThrough, tt.wantTools)
+			}
+			if llmReq.SystemPrompt != chat.SystemPrompt {
+				t.Error("expected the system prompt to be unchanged by caching")
+			}
+		})
+	}
+}
+
+// TestProviderOptions_HeaderLoadErrorTreatedAsNoHeaders verifies that a
+// header-loading failure in the proxy path is logged and treated as no
+// headers, so the request settings and credentials still apply.
+func TestProviderOptions_HeaderLoadErrorTreatedAsNoHeaders(t *testing.T) {
+	cfg := &Config{
+		Model: "m",
+		LLMConfig: &config.LLMConfig{
+			CustomHeadersFiles: map[string]string{
+				"X-From-File": "/nonexistent/does/not/exist/header",
+			},
+		},
+		RequestSettings: llmsettings.Settings{ReasoningEffort: "low"},
+	}
+	opts := cfg.providerOptions("anthropic", "k", "")
+	if opts.CustomHeaders != nil {
+		t.Errorf("expected nil headers when header loading fails, got %v", opts.CustomHeaders)
+	}
+	if opts.APIKey != "k" {
+		t.Errorf("APIKey: got %q, want %q", opts.APIKey, "k")
+	}
+	if opts.ReasoningEffort != "low" {
+		t.Errorf("ReasoningEffort: got %q, want low", opts.ReasoningEffort)
 	}
 }

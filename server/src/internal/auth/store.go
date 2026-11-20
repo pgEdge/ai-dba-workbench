@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -50,18 +52,77 @@ const (
 	maxSessionsPerUser = 10
 )
 
-// defaultDummyHash is a pre-computed bcrypt hash used during
-// authentication to prevent timing side-channel attacks that could
-// reveal whether a username exists. When a user lookup returns no
-// rows, the AuthStore compares against this hash so the response
-// time is consistent with a real comparison. Production AuthStores
-// share this package-level hash to avoid recomputing the cost-12
-// hash on every NewAuthStore call. Test AuthStores get a per-store
-// hash at the lowered cost so they do not pay the production
-// timing cost on every "nonexistent user" code path.
+// timingEqualizerInput is the fixed input hashed into every
+// timing-equalizer hash. It is not a secret.
+const timingEqualizerInput = "dummy-timing-equalizer"
+
+// defaultDummyHash returns the bcrypt hash, at DefaultBcryptCost, used
+// during authentication to prevent timing side-channel attacks that
+// could reveal whether a username exists. When a user lookup returns no
+// rows, the AuthStore compares against this hash so the response time
+// is consistent with a real comparison. Production AuthStores share
+// this one hash rather than recomputing it on every NewAuthStore call.
 //
-//nolint:errcheck // bcrypt.GenerateFromPassword with a valid cost never fails
-var defaultDummyHash, _ = bcrypt.GenerateFromPassword([]byte("dummy-timing-equalizer"), DefaultBcryptCost)
+// It is computed on first use rather than at package initialisation,
+// because an initialiser runs in every binary that imports this
+// package, and each server test binary would then pay a cost-12 hash
+// (about five seconds under the race detector) before any test ran.
+// NewAuthStore calls it while opening a production store, so the cost
+// still lands at startup there and never on a login request.
+func defaultDummyHash() []byte {
+	//nolint:errcheck // DefaultBcryptCost is a valid cost, so this never fails
+	hash, _ := dummyHashAtCost(DefaultBcryptCost)
+	return hash
+}
+
+// dummyHashes caches the timing-equalizer hash for each bcrypt cost
+// this process has needed, so that it is generated once per cost
+// rather than once per store. In production the only cost is
+// DefaultBcryptCost; test binaries add the lowered cost.
+var dummyHashes struct {
+	sync.Mutex
+	byCost map[int][]byte
+}
+
+// dummyHashAtCost returns the timing-equalizer hash at the given cost,
+// generating it on first use. An invalid cost returns an error and is
+// not cached. The hash is generated under the lock, so concurrent first
+// callers wait for one generation rather than each paying for their own.
+func dummyHashAtCost(cost int) ([]byte, error) {
+	dummyHashes.Lock()
+	defer dummyHashes.Unlock()
+	if hash, ok := dummyHashes.byCost[cost]; ok {
+		return hash, nil
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(timingEqualizerInput), cost)
+	if err != nil {
+		return nil, err
+	}
+	if dummyHashes.byCost == nil {
+		dummyHashes.byCost = make(map[int][]byte)
+	}
+	dummyHashes.byCost[cost] = hash
+	return hash, nil
+}
+
+// testBcryptCost, when non-zero, is the bcrypt cost NewAuthStore gives
+// each new store in place of DefaultBcryptCost. It exists only so that
+// this package's TestMain can lower the cost for the whole test binary
+// without every test having to call SetBcryptCostForTesting. It is
+// test-only by construction: it is unexported, so no configuration
+// value, flag or environment variable can reach it, nothing outside
+// this package's test files writes it, and newAuthStore honors it only
+// in a test binary (inTestBinary, below); setBcryptCost, which applies
+// it, also panics unless testing.Testing() reports one.
+var testBcryptCost int
+
+// inTestBinary is testing.Testing, held in a variable only so that a
+// test can check what newAuthStore does in the server: there it must
+// compute the shared timing-equalizer hash at start-up. Overriding it
+// can only force that production path. Nothing outside this package's
+// tests changes it, and setBcryptCost's guard calls testing.Testing
+// directly, so it cannot be used to lower the cost.
+var inTestBinary = testing.Testing
 
 const (
 	// DefaultSessionExpiry is the default duration for session tokens
@@ -109,10 +170,11 @@ type AuthStore struct {
 	// hashing work. Reads of this field are guarded by s.mu.
 	bcryptCost int
 	// dummyHash is the timing-equalizer hash this AuthStore compares
-	// against when a user lookup returns no rows. Production stores
-	// share the package-level defaultDummyHash (computed once at
-	// cost DefaultBcryptCost); SetBcryptCostForTesting replaces it
-	// with a cheaper per-store hash so the "nonexistent user" path
+	// against when a user lookup returns no rows; read it through
+	// timingDummyHash. Production stores share the package-level
+	// defaultDummyHash (computed once at cost DefaultBcryptCost), and a
+	// nil value means that shared hash; SetBcryptCostForTesting replaces it
+	// with the cached hash at the lowered cost so the "nonexistent user" path
 	// runs in microseconds rather than the ~250 ms a cost-12 compare
 	// takes under the race detector. Guarded by s.mu.
 	dummyHash []byte
@@ -128,18 +190,37 @@ type AuthStore struct {
 	// the re-chain writes only after its confirmation callback agrees.
 	// Set once at construction.
 	allowUnkeyedAuditRows bool
+	// superuserCountSQL, when set, replaces the query with which a
+	// federated superuser revocation counts the enabled superusers left.
+	// Only in-package tests set it, to make that count fail, since no
+	// state of the database fails it whilst the reads before it succeed.
+	superuserCountSQL string
 	// failures coalesces repeated failure events; see
 	// audit_failures.go. It guards itself.
 	failures failureCoalescer
 	// denials coalesces repeated denial events; see audit_denials.go.
 	// It guards itself.
 	denials denialCoalescer
+	// refresher redeems a federated session's refresh token when the
+	// session reaches its ID token's expiry; see federated_session.go.
+	// It is nil until federated login registers one, and an expired
+	// federated session then simply ends.
+	refresher atomic.Pointer[refresherBox]
+	// federatedAPITokens reports whether accounts that sign in through an
+	// identity provider may own API tokens; see federated_tokens.go. It
+	// is nil until the server wires the setting in, which refuses them.
+	federatedAPITokens atomic.Pointer[func() bool]
 }
 
 // SessionInfo holds session information (in-memory only)
 type SessionInfo struct {
 	Username  string
 	ExpiresAt time.Time
+
+	// federated is set on a session minted by a federated login, and is
+	// nil on a local one. It carries the provider's refresh token, which
+	// must never leave memory; see federated_session.go.
+	federated *federatedSession
 }
 
 // ConnectionSession represents a selected database connection for a token
@@ -301,10 +382,18 @@ func newAuthStore(dataDir string, maxUserTokenDays, maxFailedAttempts int,
 		maxFailedAttempts: maxFailedAttempts,
 		auditKey:          auditKey,
 		bcryptCost:        DefaultBcryptCost,
-		dummyHash:         defaultDummyHash,
 		Created:           !dbExisted,
 
 		allowUnkeyedAuditRows: allowUnkeyedAuditRows,
+	}
+
+	if !inTestBinary() {
+		// Compute the shared timing-equalizer hash now, while the
+		// server starts, so the first failed login for an unknown
+		// user does not take measurably longer than later ones.
+		store.dummyHash = defaultDummyHash()
+	} else if testBcryptCost != 0 {
+		store.setBcryptCost(testBcryptCost)
 	}
 
 	// Defense-in-depth: confirm that the embedded common-password
@@ -900,11 +989,20 @@ func (s *AuthStore) initSchema() error {
     );
     CREATE INDEX IF NOT EXISTS idx_admin_perms_group ON group_admin_permissions(group_id);
     CREATE INDEX IF NOT EXISTS idx_admin_perms_perm ON group_admin_permissions(permission);
-    ` + auditSchemaDDL
+    `
 
 		_, err = s.db.Exec(schema)
 		if err != nil {
 			return fmt.Errorf("failed to create schema: %w", err)
+		}
+
+		// The audit schema runs as its own batch rather than being
+		// concatenated onto the DDL above: static analysis reports any
+		// concatenated string passed to Exec as possible SQL injection,
+		// even when, as here, every part is a constant.
+		_, err = s.db.Exec(auditSchemaDDL)
+		if err != nil {
+			return fmt.Errorf("failed to create audit schema: %w", err)
 		}
 
 		// Set schema version
@@ -965,12 +1063,23 @@ func (s *AuthStore) SetBcryptCostForTesting(t interface{ Helper() }, cost int) {
 			"this hook is test-only and must never run in production")
 	}
 	t.Helper()
-	// Regenerate the timing-equalizer hash at the lowered cost so the
-	// "nonexistent user" code path in AuthenticateUser no longer pays
-	// a cost-12 bcrypt compare on every call. Compute outside the
-	// store lock; the input is a constant string and the cost is
-	// already validated by the GenerateFromPassword call.
-	dummy, err := bcrypt.GenerateFromPassword([]byte("dummy-timing-equalizer"), cost)
+	s.setBcryptCost(cost)
+}
+
+// setBcryptCost sets the store's bcrypt cost and points its
+// timing-equalizer hash at one of that cost, so the "nonexistent user" code
+// path in AuthenticateUser matches the cost of a real comparison
+// rather than paying a cost-12 compare on every call. Only the two
+// test-only routes reach it: SetBcryptCostForTesting and newAuthStore
+// under testBcryptCost. It panics outside a test binary.
+func (s *AuthStore) setBcryptCost(cost int) {
+	// Never lower the cost in a shipped binary, whoever the caller.
+	if !testing.Testing() {
+		panic("bcrypt cost may only be changed in a test binary")
+	}
+	// Fetch outside the store lock; the cost is validated by the
+	// GenerateFromPassword call behind dummyHashAtCost.
+	dummy, err := dummyHashAtCost(cost)
 	if err != nil {
 		// An invalid cost is a programmer error in the test; surface
 		// it loudly rather than silently leaving the production
@@ -981,6 +1090,16 @@ func (s *AuthStore) SetBcryptCostForTesting(t interface{ Helper() }, cost int) {
 	defer s.mu.Unlock()
 	s.bcryptCost = cost
 	s.dummyHash = dummy
+}
+
+// timingDummyHash returns the hash the timing equalizer compares
+// against: the store's own when a test has lowered its cost, otherwise
+// the shared production-cost hash. s.mu must be held.
+func (s *AuthStore) timingDummyHash() []byte {
+	if s.dummyHash != nil {
+		return s.dummyHash
+	}
+	return defaultDummyHash()
 }
 
 // =============================================================================
@@ -1290,11 +1409,11 @@ func (s *AuthStore) AuthenticateUser(username, password string) (string, time.Ti
 	if err == sql.ErrNoRows {
 		// Perform a dummy bcrypt comparison to ensure consistent response
 		// timing regardless of whether the username exists, preventing
-		// user enumeration via timing side-channel. s.dummyHash is set
-		// in NewAuthStore (production cost) and may be lowered by
-		// SetBcryptCostForTesting; s.mu is held by AuthenticateUser.
+		// user enumeration via timing side-channel. timingDummyHash is
+		// at production cost unless a test lowered it; s.mu is held by
+		// AuthenticateUser.
 		//nolint:errcheck // Result is intentionally ignored
-		bcrypt.CompareHashAndPassword(s.dummyHash, []byte(password))
+		bcrypt.CompareHashAndPassword(s.timingDummyHash(), []byte(password))
 		return "", time.Time{}, fmt.Errorf("invalid username or password")
 	}
 	if err != nil {
@@ -1318,7 +1437,7 @@ func (s *AuthStore) AuthenticateUser(username, password string) (string, time.Ti
 			log.Printf("[AUTH] Authentication failed for user %s: identity is managed by %s", username, user.AuthSource)
 		}
 		//nolint:errcheck // Result is intentionally ignored
-		bcrypt.CompareHashAndPassword(s.dummyHash, []byte(password))
+		bcrypt.CompareHashAndPassword(s.timingDummyHash(), []byte(password))
 		return "", time.Time{}, fmt.Errorf("invalid username or password")
 	}
 
@@ -1367,8 +1486,14 @@ func (s *AuthStore) ValidateSessionToken(token string) (string, error) {
 		return "", fmt.Errorf("invalid session data")
 	}
 	if session.ExpiresAt.Before(time.Now()) {
-		s.sessions.Delete(tokenHash)
-		return "", fmt.Errorf("invalid session token")
+		// A federated session that has reached its ID token's expiry is
+		// extended only by the identity provider agreeing to refresh it;
+		// every other expired session simply ends.
+		refreshed, err := s.refreshFederatedSession(tokenHash, session)
+		if err != nil {
+			return "", err
+		}
+		session = refreshed
 	}
 
 	// Verify user is still enabled. The session is dropped on either
@@ -1448,14 +1573,7 @@ func (s *AuthStore) StartSessionCleanup(interval time.Duration) {
 		for {
 			select {
 			case <-ticker.C:
-				now := time.Now()
-				s.sessions.Range(func(key, value any) bool {
-					session, ok := value.(*SessionInfo)
-					if ok && session.ExpiresAt.Before(now) {
-						s.sessions.Delete(key)
-					}
-					return true
-				})
+				s.sweepExpiredSessions(time.Now())
 			case <-stop:
 				return
 			}
@@ -1501,6 +1619,10 @@ func (s *AuthStore) StopSessionCleanup() {
 // same transaction, is not the guard's own user (issue #522). A handler
 // checks the owner's name first, but a user deleted and recreated under
 // that name in between would otherwise receive the token.
+//
+// Last it refuses, with ErrFederatedAPITokensDisabled, an owner who
+// signs in through an identity provider while allow_api_tokens is off
+// (issue #742), whoever the caller is.
 func (s *AuthStore) createToken(actor Actor, ownerUsername, annotation string,
 	requestedExpiry *time.Time, callerIsSuperuser bool,
 	owner TokenOwnerGuard) (raw string, stored *StoredToken, err error) {
@@ -1526,10 +1648,11 @@ func (s *AuthStore) createToken(actor Actor, ownerUsername, annotation string,
 	// Look up the user to get their ID and superuser status
 	var userID int64
 	var isSuperuser bool
+	var authSource string
 	lookupErr := tx.QueryRow(
-		"SELECT id, is_superuser FROM users WHERE username = ?",
+		"SELECT id, is_superuser, auth_source FROM users WHERE username = ?",
 		ownerUsername,
-	).Scan(&userID, &isSuperuser)
+	).Scan(&userID, &isSuperuser, &authSource)
 	if errors.Is(lookupErr, sql.ErrNoRows) {
 		err = fmt.Errorf("user '%s' not found", ownerUsername)
 		return "", nil, err
@@ -1544,6 +1667,10 @@ func (s *AuthStore) createToken(actor Actor, ownerUsername, annotation string,
 	}
 	if !owner.anyOwner && userID != owner.callerUserID {
 		err = ErrTokenNotOwned
+		return "", nil, err
+	}
+	if !s.APITokensAllowedFor(authSource) {
+		err = ErrFederatedAPITokensDisabled
 		return "", nil, err
 	}
 
@@ -1637,9 +1764,12 @@ func (s *AuthStore) ListUserTokens(username string) ([]*StoredToken, error) {
 // Token Validation (all token types)
 // =============================================================================
 
-// ValidateToken checks if a token is valid.
-// Returns the token info if valid.
-func (s *AuthStore) ValidateToken(rawToken string) (*StoredToken, error) {
+// validateToken does ValidateToken's work under the store's read lock,
+// returning, for a token refused because its owner is federated, what
+// ValidateToken needs to audit the refusal once the lock is released.
+func (s *AuthStore) validateToken(rawToken string) (*StoredToken,
+	*federatedTokenRefusal, error) {
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1658,7 +1788,7 @@ func (s *AuthStore) ValidateToken(rawToken string) (*StoredToken, error) {
 		&token.ExpiresAt, &annotation, &token.CreatedAt, &database)
 
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("invalid token")
+		return nil, nil, fmt.Errorf("invalid token")
 	}
 	if err != nil {
 		// A database failure is not a bad token. It is logged, because
@@ -1669,7 +1799,7 @@ func (s *AuthStore) ValidateToken(rawToken string) (*StoredToken, error) {
 		//nolint:gosec // G706: error text passed through logging.SanitizeForLog
 		log.Printf("[AUTH] Token validation failed: the authentication database could not be read: %s",
 			logging.SanitizeForLog(err.Error()))
-		return nil, fmt.Errorf("token validation error: %w: %w", ErrAuthStoreUnavailable, err)
+		return nil, nil, fmt.Errorf("token validation error: %w: %w", ErrAuthStoreUnavailable, err)
 	}
 	if annotation.Valid {
 		token.Annotation = annotation.String
@@ -1680,25 +1810,19 @@ func (s *AuthStore) ValidateToken(rawToken string) (*StoredToken, error) {
 
 	// Check expiration
 	if token.ExpiresAt != nil && token.ExpiresAt.Before(time.Now()) {
-		return nil, fmt.Errorf("token has expired")
+		return nil, nil, fmt.Errorf("token has expired")
 	}
 
-	// Verify the owning user is still enabled. An owner row that cannot
-	// be read is a database failure, reported and logged as such; an
-	// owner that is missing or disabled is a refused token.
-	var enabled bool
-	err = s.db.QueryRow("SELECT enabled FROM users WHERE id = ?", token.OwnerID).Scan(&enabled)
-	if err != nil && err != sql.ErrNoRows {
-		//nolint:gosec // G706: error text passed through logging.SanitizeForLog
-		log.Printf("[AUTH] Token validation failed: the token owner could not be read: %s",
-			logging.SanitizeForLog(err.Error()))
-		return nil, fmt.Errorf("token validation error: %w: %w", ErrAuthStoreUnavailable, err)
-	}
-	if err != nil || !enabled {
-		return nil, fmt.Errorf("token owner is disabled")
+	// Verify the owning user is still enabled, and may own tokens. An
+	// owner row that cannot be read is a database failure, reported and
+	// logged as such; an owner that is missing or disabled is a refused
+	// token.
+	refusal, err := s.checkTokenOwner(&token)
+	if err != nil {
+		return nil, refusal, err
 	}
 
-	return &token, nil
+	return &token, nil, nil
 }
 
 // =============================================================================

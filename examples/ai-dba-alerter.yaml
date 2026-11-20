@@ -493,6 +493,17 @@ llm:
     # Default: gpt-6-luna
     # decision_model: gpt-6-luna
 
+    # Reasoning effort for the reasoning model: none, minimal, low,
+    # medium, high, xhigh or max. Unset leaves it to the model. The
+    # anthropic, gemini and ollama sections accept the same option.
+    # reasoning_effort: medium
+
+    # Extra fields added to the JSON body of each reasoning request,
+    # for options the alerter does not model, such as an
+    # OpenAI-compatible gateway's. Only the openai provider sends them.
+    # extra_body:
+    #   user: ai-dba-alerter
+
   #-------------------------------------------------------------------------
   # Anthropic Settings
   #-------------------------------------------------------------------------
@@ -508,6 +519,11 @@ llm:
     # Model to use for reasoning/classification
     # Default: claude-haiku-4-5
     reasoning_model: claude-haiku-4-5
+
+    # Prompt caching: auto caches the classification system prompt,
+    # which is the same on every call; off (the default) never writes
+    # to the cache.
+    # prompt_caching: auto
 
   #-------------------------------------------------------------------------
   # Google Gemini Settings
@@ -544,7 +560,7 @@ llm:
     # api_key_file: /etc/ai-workbench/voyage-api-key.txt
 
     # Base URL for the Voyage AI API
-    # base_url: https://api.voyageai.com/v1/embeddings
+    # base_url: https://api.voyageai.com/v1
 
     # Model to use for embeddings
     # Default: voyage-3-lite
@@ -619,6 +635,15 @@ notifications:
   # Maximum number of idle HTTP connections in the connection pool
   # Default: 10
   http_max_idle_conns: 10
+
+  # Permit deliveries (webhook, Slack, Mattermost, Telegram and SMTP)
+  # to private and loopback addresses, for an internal mail relay or a
+  # self-hosted Mattermost. Every address a channel's host resolves to
+  # is checked when the connection is made. Cloud metadata, link-local
+  # and unspecified addresses are refused even when this is enabled.
+  # Outbound proxies (HTTP_PROXY and similar) are not used.
+  # Default: false
+  allow_internal_networks: false
 
 #=========================================================================
 # BLACKOUT AND RETENTION MANAGEMENT

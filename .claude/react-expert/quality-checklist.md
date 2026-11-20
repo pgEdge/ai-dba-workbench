@@ -92,6 +92,15 @@ Reference implementations:
   `channels/useChannelCRUD.ts` all route their catch blocks
   through `extractErrorMessage`.
 
+Keep a failed action separate from a failed load. A component
+whose load error replaces the whole page (an early
+`if (error) return <Alert>`) must not route a row action's failure
+(an inline toggle or a delete) into that same state, or one refused
+click wipes the list until the panel is reopened (#788). Hold the
+action failure in its own state and render it as a dismissable
+`Alert` above the table; `AdminUsers.tsx` does this with
+`actionError`.
+
 Tests for AdminPanel mutation paths must cover both the
 `Error`-instance branch and the non-`Error` fallback. Reject a
 mock with a plain string and assert that
@@ -100,6 +109,11 @@ passed at the call site) renders in the appropriate alert or
 dialog.
 
 ## TextField Native Input Attributes
+
+The client is on MUI 5 (`@mui/material` 5.18), where `TextField`
+does not apply the MUI 6 `slotProps.htmlInput` and
+`slotProps.input` keys. Pass native attributes such as `maxLength` through
+`inputProps`, and adornments through `InputProps`.
 
 ## Dashboard Chart Semantics
 
@@ -124,7 +138,25 @@ The rules for new or modified charts are as follows:
   component, so add the limit as an extra constant series with the
   same units instead of reaching for `markLine`; passing `series`
   through `echartsOptions` would replace the real data, because
-  `deepMerge` assigns arrays rather than merging them.
+  `deepMerge` assigns arrays rather than merging them. The one
+  deliberate exception is `ServerDashboard/BaselineComparisonSection`,
+  whose band and markers need styling `buildLineOptions` does not
+  offer: `buildComparisonOptions` in `baselineComparison.ts` supplies
+  the complete `series` (and `legend.data`), whilst the `data` prop
+  only supplies the categories and sizes the y axis. Its band is an
+  invisible lower edge plus a shaded width series stacked on it with
+  `stackStrategy: 'all'`, since the default same-sign strategy
+  stacks a width onto zero rather than onto a negative lower edge.
+  A line series' legend swatch is a line plus a symbol in the series
+  colour, both of which a band hides, so give a band's `legend.data`
+  entry its own `icon: 'rect'` and an `itemStyle` with the fill colour
+  and opacity.
+
+- A canvas chart has no text of its own. Where a chart's content
+  matters beyond its title, wrap the `Chart` in a `Box` with
+  `role="img"` and an `aria-label` summarising what it shows, as
+  `BaselineComparisonSection` does with `describeComparisonChart`, and
+  pass `showToolbar={false}` so that the image role hides no controls.
 
 - Say what the numbers cover in the chart title and legend. The
   `pg_stat_database` probe filters on `current_database()`, so
@@ -218,6 +250,13 @@ The rules for new or modified charts are as follows:
   tile's `aria-label`. Pass `undefined` when the figure is
   unavailable so no line renders at all; never a '0 B', 'NaN' or '--'
   placeholder in that slot.
+
+- Format a byte count or byte rate on a tile with `formatBytes` from
+  `client/src/utils/formatters.ts`, which rounds fractional values
+  such as `wal_bytes_per_sec` to whole bytes below 1 KB and returns
+  '--' for null or non-finite input; never interpolate the raw number
+  with a hand-written 'B' suffix. `KPI_VALUE_SX` wraps a value that
+  is still too long rather than letting it overflow the tile.
 
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,
@@ -398,6 +437,19 @@ only the `echarts-for-react` wrapper and runs the fully merged option
 object through ECharts' own server-side SVG renderer, then measures the
 subpaths that were actually emitted; use that pattern for any bug where
 the question is what landed on the canvas.
+`ServerDashboard/__tests__/BaselineComparisonSection.render.test.tsx`
+applies it to a whole section, including the legend (its swatches
+carry `ecmeta_ssr_type="legend"`); rendering the real `Chart` that way
+renders `ChartToolbar` unless `showToolbar` is false, so mock
+`contexts/useAICapabilities` in that case.
+
+A marker-only series (line opacity 0, `showSymbol` and `showAllSymbol`
+true) is the way to draw scattered points, since the `Chart` component
+registers no scatter chart. Do not use the `emptyCircle` symbol for a
+hollow marker: a line series fills it with a fixed white whatever the
+theme, so it shows as a white disc in dark mode. Use `circle` with
+`itemStyle.color` set to `theme.palette.background.paper` and the
+outline in `borderColor`.
 
 ## Dashboard Time Window
 
@@ -474,8 +526,8 @@ should be written; it is deliberately separate from
 - Route every offset reset through one helper rather than calling
   `setPage(0)` at each call site, because the total row count read
   from `X-Total-Count` has to be cleared alongside the offset.
-  `TopQueriesSection.resetPaging` does both, and its filter, toggle
-  and page-size handlers all go through it; a bare `setPage(0)`
+  `TopQueriesSection.resetPaging` does both, and its filter, toggle,
+  sort and page-size handlers all go through it; a bare `setPage(0)`
   leaves the previous filter's total on screen until the next
   response lands.
 
@@ -491,10 +543,10 @@ and the block counters as sums of non-negative deltas, and derives
 `max_exec_time` cannot be delta-aggregated and remain lifetime
 `pg_stat_statements` values. The two `QueryDetail` tiles that show
 them are therefore labelled `Min Time (All Time)` and `Max Time
-(All Time)`, whilst `Total Calls` and `Total Time` carry the
-selected window in their labels, `(Last 1h)` and so on, or `(Custom
-Range)`, so that they cannot be read as lifetime figures beside the
-min and max. The mean tile is plain `Mean Time` because it is the
+(All Time)`, whilst `Total Calls`, `Total Time` and `Mean Time`
+carry the selected window in their labels, `(Last 1h)` and so on,
+or `(Custom Range)`, so that they cannot be read as lifetime figures
+beside the min and max; the mean is windowed too, because it is the
 ratio of the two windowed totals. Any new tile reading a windowed
 endpoint must say in its label which of the two it is.
 
@@ -514,7 +566,7 @@ is a plain `float64`, so that distinction could not survive as such,
 but it does not need to: the top-queries SQL ends its `totals` CTE
 with `HAVING SUM(delta_calls) > 0`, so a statement that was not
 executed in the window falls out of the result entirely, the
-response is empty, `queryData` is `null`, and `Mean Time` renders
+response is empty, `queryData` is `null`, and the mean tile renders
 `--` exactly as `Total Calls` and `Total Time` do. A failed or
 pending fetch is handled once for the whole component, as the error
 message or the spinner. Keep any future windowed tile on that same
@@ -550,6 +602,45 @@ whose weighted cache hit average cannot be recomputed from the response
 fields, so a consumer needing it must read an unbatched response.
 `/api/v1/alerts` and `/api/v1/overview` also take `connection_ids` but
 are not capped, and are sent whole.
+
+## Sortable and Searchable Dashboard Tables
+
+`TopQueriesSection` is the worked example of a Box-grid table with
+server-side sorting and a text filter.
+
+- `aria-sort` is only valid on a `columnheader`, so a sortable Box
+  grid needs the full table roles: `role="table"` with an
+  `aria-label` on the container, `role="row"` on the header and on
+  each body row, `role="columnheader"` and `role="cell"` on the
+  cells. A clickable body row keeps its `tabIndex`, Enter and Space
+  handling and `aria-label`, but is a `row`, not a `button`; query
+  it in tests with `getByRole('row', { name: ... })`.
+
+- Put MUI `TableSortLabel` inside the `columnheader`; it is a
+  keyboard-operable `ButtonBase` named by its label text. Set
+  `aria-sort` to `ascending` or `descending` on the active header
+  and `none` on the other sortable ones, and leave it off
+  unsortable headers. Over a right-aligned numeric column, give the
+  label `flexDirection: 'row-reverse'` so the arrow sits on the
+  left, and `font`, `letterSpacing` and `textTransform: 'inherit'`
+  so it keeps the header styling.
+
+- Keep sort state as one `{ column, order }` object whose `column`
+  is the server's `order_by` key. A new column starts `desc`, since
+  largest first is the useful end of a metric; the active column
+  toggles.
+
+- Debounce text filters with `useDebouncedValue` from
+  `client/src/hooks/useDebouncedValue.ts` (300 ms), trim the result
+  and omit the request parameter when it is blank. Cap the input
+  with `maxLength` at the server's limit. Reset paging off the
+  debounced value with `useResetOnChange`, not in the change
+  handler, so the reset lands with the fetch that uses the term.
+
+- The empty state must say the filter matched nothing ("No queries
+  match '...'.") rather than suggest the data source is missing.
+  React escapes the interpolated term, and the message needs
+  `overflowWrap: 'anywhere'` for long terms.
 
 ## TypeScript Standards
 
@@ -667,6 +758,16 @@ else's token, passes the editor the choices from `narrowScopeChoices`
 a restriction with `narrowOnlyLiftError`. Keep the two in step when
 the server rules change; any other refusal shows the server's message.
 
+Since issue #742 a federated login may not own a token while
+`http.auth.oidc.allow_api_tokens` is off. `AuthContext.tsx` maps
+`/api/v1/user/info`'s `api_tokens_allowed` to `user.apiTokensAllowed`,
+and only an explicit `false` counts, so an older server that omits the
+field allows tokens. With it false, `AdminTokenScopes.tsx` hides
+`Create Token` from a non-superuser, drops the current user from a
+superuser's owner list, and shows `FEDERATED_TOKENS_DISABLED_TEXT` (in
+`tokens/tokenTypes.ts`) as an info `Alert`, rather than waiting for the
+403; the 403 still reaches the create dialog's error as before.
+
 ## Messaging Channel Field Descriptors
 
 `AdminMessagingChannels.tsx` is shared by the Slack, Mattermost and
@@ -710,7 +811,12 @@ never reaches the rendered document.
 ## Permission-Gated UI
 
 Hide actions a user cannot perform; do not render disabled
-placeholders. Read permissions from the `useAuth` context hook at
+placeholders. The exception is a control that also displays a
+row's state, such as the Superuser switch in the
+`AdminUsers.tsx` table: for a caller who is not a superuser it
+stays rendered but disabled so the column still shows each
+account's status, whilst the same switch is hidden in the create
+and edit dialogs. Read permissions from the `useAuth` context hook at
 `client/src/contexts/useAuth.ts`. The hook returns
 `hasPermission(perm: string)`, which already accounts for the
 `isSuperuser` flag and the `*` wildcard in `adminPermissions`, so
@@ -774,17 +880,22 @@ vi.mock('../../contexts/useAuth', () => ({
 }));
 ```
 
-## MUI Icon Imports
+## MUI Icon and Component Imports
 
-Always import icons as named exports from the package root, for
-example `import { PauseCircleOutline } from '@mui/icons-material';`,
-never from a deep path such as
-`@mui/icons-material/PauseCircleOutline`. The package has no
-`exports` map, so a deep default import resolves to the CommonJS
-build in the production bundle and the imported value becomes the
-whole exports object; React then throws error #130 when it renders.
-Vitest resolves the deep path natively, so unit tests pass and only
-`npm run build` plus a browser session shows the failure.
+Import each icon as a default import from its own path, for example
+`import AddIcon from '@mui/icons-material/Add';`, never from the
+`@mui/icons-material` barrel, which loads every icon and made each
+Vitest file spend seconds importing (#846); ESLint rejects the barrel
+except for `import type` (such as `SvgIconComponent`). The per-icon
+path is the package's CommonJS build, which the production bundle
+would import as the whole exports object (React error #130), so
+`resolve.alias` in `client/vite.config.ts` points those paths at the
+package's `esm/` copies; keep that alias, since Vitest does not use
+it and unit tests cannot catch its removal. The same lint rule bans
+value imports from the `@mui/material` barrel: import components
+from their own path (`import Button from '@mui/material/Button'`)
+and theme helpers such as `alpha` or `useTheme` from
+`@mui/material/styles`.
 
 ## Bidirectional Isolation for Server-Supplied Names
 
@@ -822,6 +933,26 @@ site; issue #370 was a silently emptied tool schema caused by exactly
 that, and #373 centralised the construction. Current callers are
 `utils/agenticLoop.ts`, `hooks/chat/chatAgenticLoop.ts`,
 `hooks/useChartAnalysis.ts` and `hooks/useQueryOverview.ts`.
+
+## Anomaly Detection Reasoning
+
+`GET /api/v1/alerts/reasoning?alert_id=` can make the server call an
+LLM the first time it is asked about an alert whose Tier 3 verdict came
+from a decision model (issue #626), so it is fetched only from a user
+click, never on render or polling. `hooks/useAlertReasoning.ts` is its
+only client: it caches `available` results per alert id for the
+session and shares one in-flight request between consumers, and
+`StatusPanel/AlertReasoningButton.tsx` renders the result as plain
+text in a popover. Do not add the reasoning to the `/api/v1/alerts`
+list mapping, and never render it as HTML or Markdown.
+
+Every module-level cache of per-user data is cleared on logout through
+`clearSessionCaches()` in `contexts/AuthContext.tsx`, which both
+`logout` and `forceLogout` call; add any new cache's clear function
+there, and to the spies in `AuthContext.test.tsx`. A cache whose
+requests can outlive a clear (as in `useAlertReasoning.ts`) must also
+drop results from requests started before it, or a response arriving
+after logout lands in the next user's cache.
 
 ## Generated SQL Validation
 

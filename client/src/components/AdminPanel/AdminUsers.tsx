@@ -9,39 +9,35 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import {
-    Box,
-    Typography,
-    Table,
-    TableBody,
-    TableCell,
-    TableContainer,
-    TableHead,
-    TableRow,
-    Paper,
-    Button,
-    IconButton,
-    CircularProgress,
-    Alert,
-    Collapse,
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    TextField,
-    FormControlLabel,
-    Switch,
-    Chip,
-    Tooltip,
-} from '@mui/material';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import Table from '@mui/material/Table';
+import TableBody from '@mui/material/TableBody';
+import TableCell from '@mui/material/TableCell';
+import TableContainer from '@mui/material/TableContainer';
+import TableHead from '@mui/material/TableHead';
+import TableRow from '@mui/material/TableRow';
+import Paper from '@mui/material/Paper';
+import Button from '@mui/material/Button';
+import IconButton from '@mui/material/IconButton';
+import CircularProgress from '@mui/material/CircularProgress';
+import Alert from '@mui/material/Alert';
+import Collapse from '@mui/material/Collapse';
+import Dialog from '@mui/material/Dialog';
+import DialogTitle from '@mui/material/DialogTitle';
+import DialogContent from '@mui/material/DialogContent';
+import DialogActions from '@mui/material/DialogActions';
+import TextField from '@mui/material/TextField';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import Switch from '@mui/material/Switch';
+import Chip from '@mui/material/Chip';
+import Tooltip from '@mui/material/Tooltip';
 import { alpha, useTheme } from '@mui/material/styles';
-import {
-    Add as AddIcon,
-    Edit as EditIcon,
-    Delete as DeleteIcon,
-    ExpandMore as ExpandMoreIcon,
-    ExpandLess as ExpandLessIcon,
-} from '@mui/icons-material';
+import AddIcon from '@mui/icons-material/Add';
+import EditIcon from '@mui/icons-material/Edit';
+import DeleteIcon from '@mui/icons-material/Delete';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import ExpandLessIcon from '@mui/icons-material/ExpandLess';
 import DeleteConfirmationDialog from '../DeleteConfirmationDialog';
 import { SELECT_FIELD_SX } from '../shared/formStyles';
 import EffectivePermissionsPanel from './EffectivePermissionsPanel';
@@ -129,10 +125,19 @@ interface EditUserBody {
 const AdminUsers: React.FC = () => {
     const theme = useTheme();
     const { user: currentUser } = useAuth();
+    // The server refuses any create or update that carries
+    // is_superuser from a caller who is not a superuser, so such a
+    // caller gets no Superuser switch in the dialogs and a disabled one
+    // in the list, where it still shows each row's status.
+    const callerIsSuperuser = currentUser?.isSuperuser === true;
     const [users, setUsers] = useState<RbacUser[]>([]);
     const [connections, setConnections] = useState<{ id: number; name: string }[]>([]);
     const [loading, setLoading] = useState<boolean>(true);
     const [error, setError] = useState<string | null>(null);
+    // A failed row action (toggle or delete) is shown above the table
+    // rather than through `error`, which replaces the whole page and is
+    // reserved for a failure to load the list.
+    const [actionError, setActionError] = useState<string | null>(null);
     const [expandedUser, setExpandedUser] = useState<number | null>(null);
     const [permissions, setPermissions] = useState<UserPermissions | null>(null);
     const [permissionsLoading, setPermissionsLoading] = useState<boolean>(false);
@@ -326,12 +331,15 @@ const AdminUsers: React.FC = () => {
         if (!deleteUser) {return;}
         try {
             setDeleteLoading(true);
+            setActionError(null);
             await apiDelete(`/api/v1/rbac/users/${deleteUser.id}`);
             setDeleteOpen(false);
             setDeleteUser(null);
             fetchUsers();
         } catch (err: unknown) {
-            setError(extractErrorMessage(err));
+            setDeleteOpen(false);
+            setDeleteUser(null);
+            setActionError(extractErrorMessage(err));
         } finally {
             setDeleteLoading(false);
         }
@@ -341,6 +349,7 @@ const AdminUsers: React.FC = () => {
     const handleToggleSuperuser = async (e: React.MouseEvent, rowUser: RbacUser) => {
         e.stopPropagation();
         try {
+            setActionError(null);
             await apiPut(`/api/v1/rbac/users/${rowUser.id}`, {
                 is_superuser: !rowUser.is_superuser,
             });
@@ -350,13 +359,14 @@ const AdminUsers: React.FC = () => {
                 setPermissions(data);
             }
         } catch (err: unknown) {
-            setError(extractErrorMessage(err));
+            setActionError(extractErrorMessage(err));
         }
     };
 
     const handleToggleEnabled = async (e: React.MouseEvent, rowUser: RbacUser) => {
         e.stopPropagation();
         try {
+            setActionError(null);
             await apiPut(`/api/v1/rbac/users/${rowUser.id}`, {
                 enabled: !(rowUser.enabled !== false),
             });
@@ -366,7 +376,7 @@ const AdminUsers: React.FC = () => {
                 setPermissions(data);
             }
         } catch (err: unknown) {
-            setError(extractErrorMessage(err));
+            setActionError(extractErrorMessage(err));
         }
     };
 
@@ -439,6 +449,16 @@ const AdminUsers: React.FC = () => {
                     Create User
                 </Button>
             </Box>
+
+            {actionError && (
+                <Alert
+                    severity="error"
+                    onClose={() => { setActionError(null); }}
+                    sx={{ mb: 2, borderRadius: 1 }}
+                >
+                    {actionError}
+                </Alert>
+            )}
 
             <TableContainer
                 component={Paper}
@@ -572,6 +592,7 @@ const AdminUsers: React.FC = () => {
                                             size="small"
                                             onClick={(e) => handleToggleSuperuser(e, rowUser)}
                                             disabled={
+                                                !callerIsSuperuser ||
                                                 rowUser.is_service_account === true ||
                                                 rowUser.username === currentUser?.username
                                             }
@@ -745,17 +766,19 @@ const AdminUsers: React.FC = () => {
                             label="Enabled"
                             sx={{ ml: 0, gap: 1 }}
                         />
-                        <FormControlLabel
-                            control={
-                                <Switch
-                                    checked={createSuperuser}
-                                    onChange={(e) => { setCreateSuperuser(e.target.checked); }}
-                                    disabled={createLoading}
-                                />
-                            }
-                            label="Superuser"
-                            sx={{ ml: 0, gap: 1 }}
-                        />
+                        {callerIsSuperuser && (
+                            <FormControlLabel
+                                control={
+                                    <Switch
+                                        checked={createSuperuser}
+                                        onChange={(e) => { setCreateSuperuser(e.target.checked); }}
+                                        disabled={createLoading}
+                                    />
+                                }
+                                label="Superuser"
+                                sx={{ ml: 0, gap: 1 }}
+                            />
+                        )}
                     </Box>
                 </DialogContent>
                 <DialogActions sx={dialogActionsSx}>
@@ -869,17 +892,19 @@ const AdminUsers: React.FC = () => {
                             label="Enabled"
                             sx={{ ml: 0, gap: 1 }}
                         />
-                        <FormControlLabel
-                            control={
-                                <Switch
-                                    checked={editSuperuser}
-                                    onChange={(e) => { setEditSuperuser(e.target.checked); }}
-                                    disabled={editLoading}
-                                />
-                            }
-                            label="Superuser"
-                            sx={{ ml: 0, gap: 1 }}
-                        />
+                        {callerIsSuperuser && (
+                            <FormControlLabel
+                                control={
+                                    <Switch
+                                        checked={editSuperuser}
+                                        onChange={(e) => { setEditSuperuser(e.target.checked); }}
+                                        disabled={editLoading}
+                                    />
+                                }
+                                label="Superuser"
+                                sx={{ ml: 0, gap: 1 }}
+                            />
+                        )}
                     </Box>
                 </DialogContent>
                 <DialogActions sx={dialogActionsSx}>

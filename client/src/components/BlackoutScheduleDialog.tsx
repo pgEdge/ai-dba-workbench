@@ -12,35 +12,36 @@
 
 import type React from 'react';
 import { useState, useEffect, useRef, useMemo } from 'react';
-import {
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    TextField,
-    Button,
-    Box,
-    Typography,
-    Alert,
-    CircularProgress,
-    Chip,
-    RadioGroup,
-    FormControlLabel,
-    Radio,
-    Switch,
-    alpha,
-} from '@mui/material';
+import Dialog from '@mui/material/Dialog';
+import DialogTitle from '@mui/material/DialogTitle';
+import DialogContent from '@mui/material/DialogContent';
+import DialogActions from '@mui/material/DialogActions';
+import TextField from '@mui/material/TextField';
+import Button from '@mui/material/Button';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import Alert from '@mui/material/Alert';
+import CircularProgress from '@mui/material/CircularProgress';
+import Chip from '@mui/material/Chip';
+import RadioGroup from '@mui/material/RadioGroup';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import Radio from '@mui/material/Radio';
+import Switch from '@mui/material/Switch';
+import { alpha } from '@mui/material/styles';
 import { useTheme, type Theme } from '@mui/material/styles';
-import {
-    Language as EstateIcon,
-    FolderSpecial as GroupIcon,
-    Dns as ClusterIcon,
-    Storage as ServerIcon,
-} from '@mui/icons-material';
+import EstateIcon from '@mui/icons-material/Language';
+import GroupIcon from '@mui/icons-material/FolderSpecial';
+import ClusterIcon from '@mui/icons-material/Dns';
+import ServerIcon from '@mui/icons-material/Storage';
 import type { SvgIconComponent } from '@mui/icons-material';
 import { useBlackouts } from '../contexts/useBlackouts';
 import type { CreateScheduleRequest } from '../contexts/BlackoutContext';
 import type { Selection } from '../types/selection';
+import {
+    isScopeAvailable,
+    resolveEntityId,
+    scopeLabel,
+} from '../utils/blackoutScope';
 import { SELECT_FIELD_SX } from './shared/formStyles';
 
 // ---- Style constants ----
@@ -152,108 +153,6 @@ const SCOPE_OPTIONS: ScopeOption[] = [
 const toBlackoutScope = (value: string | undefined | null): BlackoutScope =>
     SCOPE_OPTIONS.find((opt) => opt.value === value)?.value ?? 'server';
 
-const DB_BACKED_GROUP = /^group-\d+$/;
-const DB_BACKED_CLUSTER = /^cluster-\d+$/;
-
-const isScopeAvailable = (
-    scopeValue: string,
-    selection: Selection | null | undefined,
-): boolean => {
-    if (!selection) {return scopeValue === 'estate';}
-
-    if (scopeValue === 'estate') {return true;}
-
-    if (scopeValue === 'group') {
-        if (selection.type === 'server' || selection.type === 'cluster') {
-            const gid = selection.groupId;
-            return !!gid && DB_BACKED_GROUP.test(gid);
-        }
-        return false;
-    }
-
-    if (scopeValue === 'cluster') {
-        if (selection.type === 'server') {
-            const cid = selection.clusterId;
-            return !!cid && DB_BACKED_CLUSTER.test(cid)
-                && !selection.isStandalone;
-        }
-        if (selection.type === 'cluster') {
-            return !!selection.id && DB_BACKED_CLUSTER.test(String(selection.id));
-        }
-        return false;
-    }
-
-    if (scopeValue === 'server') {
-        return selection.type === 'server';
-    }
-
-    return false;
-};
-
-const scopeLabel = (
-    scopeValue: string,
-    selection: Selection | null | undefined,
-): string | undefined => {
-    if (!selection) {return undefined;}
-
-    if (scopeValue === 'estate') {return 'All Servers';}
-
-    if (scopeValue === 'group') {
-        if (selection.type === 'server' || selection.type === 'cluster') {
-            return selection.groupName || undefined;
-        }
-        return undefined;
-    }
-
-    if (scopeValue === 'cluster') {
-        if (selection.type === 'server') {
-            return selection.clusterName || undefined;
-        }
-        if (selection.type === 'cluster') {
-            return selection.name || undefined;
-        }
-        return undefined;
-    }
-
-    if (scopeValue === 'server') {
-        return selection.type === 'server'
-            ? selection.name || undefined
-            : undefined;
-    }
-
-    return undefined;
-};
-
-const resolveEntityId = (
-    scopeValue: string,
-    selection: Selection | null | undefined,
-): number | undefined => {
-    if (!selection) {return undefined;}
-
-    if (scopeValue === 'server') {
-        if (selection.type === 'server') {
-            return extractNumericId(selection.id);
-        }
-        return undefined;
-    }
-    if (scopeValue === 'cluster') {
-        if (selection.type === 'server') {
-            return extractNumericId(selection.clusterId);
-        }
-        if (selection.type === 'cluster') {
-            return extractNumericId(selection.id);
-        }
-        return undefined;
-    }
-    if (scopeValue === 'group') {
-        if (selection.type === 'server' || selection.type === 'cluster') {
-            return extractNumericId(selection.groupId);
-        }
-        return undefined;
-    }
-    return undefined;
-};
-
 /**
  * Build a cron expression from a preset template, substituting
  * the hour and minute placeholders.
@@ -292,13 +191,6 @@ const describeCron = (cron: string): string => {
     if (dom === '*' && dow === '*') {return `Daily ${timeStr}`;}
 
     return `${cron} (${timeStr})`;
-};
-
-const extractNumericId = (prefixedId: string | number | undefined | null): number | undefined => {
-    if (prefixedId == null) {return undefined;}
-    if (typeof prefixedId === 'number') {return prefixedId;}
-    const match = prefixedId.match(/(\d+)$/);
-    return match ? parseInt(match[1], 10) : undefined;
 };
 
 // ---- Component ----

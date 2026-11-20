@@ -14,6 +14,11 @@ The collector stores probe output in weekly range-partitioned tables
 under the `metrics` schema. Partition naming and range boundaries must
 satisfy one invariant: both are computed in UTC from the same instant.
 
+Everything in this file applies to the default storage mode only. With
+`use_coldfront_for_metrics` enabled the metrics tables are ColdFront
+views, `EnsurePartition` and `DropExpiredPartitions` return at once and
+the garbage collector is not started; see `coldfront-metrics.md`.
+
 ## The Invariant
 
 For any `time.Time t`, the week partition is defined as:
@@ -64,7 +69,11 @@ the one above it. Every partition call site needs the `//nosemgrep`
 form, including the two that bind their variable as `$1`, because the
 tagging alone makes the SQL non-constant; the `#nosec` form is only
 needed where a builder actually formats a string. Keep whichever
-annotations a site already has when moving this code around.
+annotations a site already has when moving this code around. These
+`//nosemgrep` lines serve local semgrep runs; an inline disable has not
+been shown to clear a Codacy finding (see the Linting section of
+`testing-strategy.md`), so new production SQL should be assembled with
+`strings.Join` instead.
 `lastCollectionTimeQuery` in
 `collector/src/probes/config_loader.go` follows the same pattern.
 
@@ -121,6 +130,15 @@ migration runs in order on both.
 The exception is `notification_channels`, whose later columns are
 also written into its base `CREATE TABLE`: see
 `notification-channels.md`.
+
+Every new metrics column, and every new metrics table, must also be
+added to the ColdFront column specification in
+`collector/src/coldfront/spec.go`, with `AddedIn` set to the migration
+for a later column; `TestColdFrontSpecMatchesMigratedSchema` fails
+until it is. A later column's type must be one ColdFront stores
+natively, because its `ALTER TABLE` runs unchanged on the ColdFront
+view (`TestSpecificationIsStorable` enforces this); see
+`coldfront-metrics.md`.
 
 ## Dropping Partitions and pgx "conn busy"
 

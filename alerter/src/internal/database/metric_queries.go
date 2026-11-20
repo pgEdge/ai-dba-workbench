@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
@@ -260,11 +261,28 @@ func (d *Datastore) MetricAbsenceWindow(metricName string) time.Duration {
 	return metricRegistry[metricName].absenceWindow
 }
 
+// noHistoricalUpperBound is the $2 upper bound the baseline calculator
+// passes to every historical query, 9999-12-31 00:00:00 UTC, so the
+// lookback alone bounds the scan (GitHub issue #776). Each query reads
+// it as collected_at <= $2::timestamptz, which PostgreSQL keeps as an
+// index condition and a partition-pruning bound even under a generic
+// plan. It is finite because DuckDB on a ColdFront datastore can fail
+// with "Cannot subtract infinite timestamps" on an infinite bound, and
+// not NULL because the plain comparison matches no row under NULL
+// (GitHub issue #755). DuckDB timestamps reach year 294247, and the
+// difference between this bound and any sample time, about 2.5e17
+// microseconds, fits an int64 interval, so a range join subtracting the
+// two cannot overflow.
+var noHistoricalUpperBound = pgtype.Timestamptz{
+	Time:  time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC),
+	Valid: true,
+}
+
 // queryHistoricalMetricValuesBasic executes a historical SQL query that returns rows with
 // (connection_id, database_name, value, collected_at) where database_name is scanned as-is
 // (typically NULL for basic metrics).
 func (d *Datastore) queryHistoricalMetricValuesBasic(ctx context.Context, sql string, lookbackDays int) ([]HistoricalMetricValue, error) {
-	rows, err := d.queryInternal(ctx, sql, lookbackDays)
+	rows, err := d.queryInternal(ctx, sql, lookbackDays, noHistoricalUpperBound)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +306,7 @@ func (d *Datastore) queryHistoricalMetricValuesBasic(ctx context.Context, sql st
 // queryHistoricalMetricValuesWithDB executes a historical SQL query that returns rows with
 // (connection_id, database_name, value, collected_at) where database_name is a non-null string.
 func (d *Datastore) queryHistoricalMetricValuesWithDB(ctx context.Context, sql string, lookbackDays int) ([]HistoricalMetricValue, error) {
-	rows, err := d.queryInternal(ctx, sql, lookbackDays)
+	rows, err := d.queryInternal(ctx, sql, lookbackDays, noHistoricalUpperBound)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +343,7 @@ func (d *Datastore) queryHistoricalMetricValuesWithDB(ctx context.Context, sql s
 // error; when it is false database_name is scanned as-is, which is NULL
 // for the per-connection bucketed queries (GitHub issue #490).
 func (d *Datastore) queryHistoricalMetricValuesWithSamples(ctx context.Context, sql string, lookbackDays int, requireDB bool) ([]HistoricalMetricValue, error) {
-	rows, err := d.queryInternal(ctx, sql, lookbackDays)
+	rows, err := d.queryInternal(ctx, sql, lookbackDays, noHistoricalUpperBound)
 	if err != nil {
 		return nil, err
 	}

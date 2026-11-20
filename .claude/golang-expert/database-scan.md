@@ -94,6 +94,11 @@ fields encoded without `omitempty`:
 - `TopologyServerInfo.Children` and
   `TopologyServerInfo.Relationships` use `omitempty`; nil is fine
   there because it is omitted from JSON entirely.
+- `TopologyCluster.DBClusterID` (`db_cluster_id`, `omitempty`) is the
+  `clusters.id` behind an auto-detected cluster, set by
+  `attachDBClusterIDs` from the cluster overrides; zero (omitted)
+  means no row, as for standalone servers. Cluster-scoped requests
+  such as blackouts must send this, not the transient topology `id`.
 
 `GetClusterTopology` runs `normalizeTopologyGroups` as the final
 step before returning. The helper walks the tree and replaces nil
@@ -117,6 +122,14 @@ Three categories of caller stay on the hand-written loop:
 - Callers that genuinely need `nil`-on-empty to distinguish "no
   rows" from "empty result set". This is rare and currently has no
   in-tree caller; the non-nil contract is preferred otherwise.
+
+## Filtering Rows By Value
+
+`scanAll` cannot skip a row, but a row that should be left out
+because of its values (rather than a scan error) can be scanned
+into a private row type and filtered afterwards. `scanDatabases` in
+`connection_queries.go` does this to leave out a database whose
+`pg_database_size` is NULL because it is being dropped (#723).
 
 ## Adjacent Packages
 

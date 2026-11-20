@@ -9,25 +9,21 @@
  */
 
 import type React from 'react';
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import {
-    Box,
-    Typography,
-    Paper,
-    Skeleton,
-    Collapse,
-    IconButton,
-    alpha,
-    Tooltip,
-} from '@mui/material';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import Paper from '@mui/material/Paper';
+import Skeleton from '@mui/material/Skeleton';
+import Collapse from '@mui/material/Collapse';
+import IconButton from '@mui/material/IconButton';
+import Tooltip from '@mui/material/Tooltip';
+import { alpha } from '@mui/material/styles';
 import { useTheme } from '@mui/material/styles';
-import {
-    AutoAwesome as SparkleIcon,
-    ExpandMore as ExpandMoreIcon,
-    ExpandLess as ExpandLessIcon,
-    Psychology as PsychologyIcon,
-    Refresh as RefreshIcon,
-} from '@mui/icons-material';
+import SparkleIcon from '@mui/icons-material/AutoAwesome';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import ExpandLessIcon from '@mui/icons-material/ExpandLess';
+import PsychologyIcon from '@mui/icons-material/Psychology';
+import RefreshIcon from '@mui/icons-material/Refresh';
 import { apiGet } from '../../utils/apiClient';
 import { logger } from '../../utils/logger';
 import { ApiError } from '../../utils/apiClient';
@@ -80,6 +76,35 @@ function formatRelativeTime(dateStr: string): string {
 }
 
 /**
+ * Build the message shown when the server refuses to generate an
+ * overview because the user has used up their AI Overview allowance.
+ * `retryAfterSeconds` comes from the response's Retry-After header.
+ */
+function formatRateLimitMessage(retryAfterSeconds: number | null): string {
+    const prefix = 'AI Overview limit reached; try again';
+    if (retryAfterSeconds === null) {
+        return `${prefix} later.`;
+    }
+    if (retryAfterSeconds < 60) {
+        const secs = Math.max(1, retryAfterSeconds);
+        return `${prefix} in ${secs} second${secs === 1 ? '' : 's'}.`;
+    }
+    const mins = Math.ceil(retryAfterSeconds / 60);
+    return `${prefix} in ${mins} minute${mins === 1 ? '' : 's'}.`;
+}
+
+/**
+ * Return the rate-limit message for a 429 ApiError, or null for any
+ * other error.
+ */
+function rateLimitMessageFor(err: unknown): string | null {
+    if (err instanceof ApiError && err.statusCode === 429) {
+        return formatRateLimitMessage(err.retryAfterSeconds);
+    }
+    return null;
+}
+
+/**
  * AIOverview displays an AI-generated estate summary at the top of the
  * StatusPanel.  It subscribes to real-time updates via SSE and falls
  * back to polling when the SSE connection is unavailable.  Handles
@@ -92,6 +117,7 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
     const [overview, setOverview] = useState<OverviewResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+    const [rateLimitMessage, setRateLimitMessage] = useState<string | null>(null);
     const [refreshing, setRefreshing] = useState(false);
 
     // Collapsed state with localStorage persistence
@@ -154,45 +180,75 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
 
     if (overviewUrl !== lastFetchedUrl) {
         setOverview(null);
+        setError(null);
+        setRateLimitMessage(null);
         setLoading(true);
+        setRefreshing(false);
         setLastFetchedUrl(overviewUrl);
     }
 
-    const fetchOverview = useCallback(async (isInitial: boolean) => {
-        if (isInitial) {
-            setLoading(true);
-        }
-        setError(null);
+    // The URL the component is currently showing, so that a REST
+    // response for a previous selection is discarded on arrival.
+    // A layout effect, so the ref names the new URL before the commit
+    // ends: passive effects can run in a later task, after a pending
+    // reply for the previous URL has already been handled.
+    const currentUrlRef = useRef(overviewUrl);
+    useLayoutEffect(() => {
+        currentUrlRef.current = overviewUrl;
+    }, [overviewUrl]);
 
+    const fetchOverview = useCallback(async () => {
         try {
             const data = await apiGet<OverviewResponse>(overviewUrl);
-            setOverview(data);
+            if (currentUrlRef.current !== overviewUrl) {
+                return;
+            }
+            setError(null);
+            setRateLimitMessage(null);
+            // A "generating" response never hides a summary that the
+            // stream has already delivered.
+            setOverview(prev =>
+                prev?.summary != null && data.summary == null ? prev : data,
+            );
             if (data.restart_detected) {
                 clearAnalysisCache();
             }
         } catch (err) {
-            if (err instanceof ApiError && err.statusCode === 401) {
+            if (currentUrlRef.current !== overviewUrl) {
+                return;
+            }
+            const limited = rateLimitMessageFor(err);
+            if (limited) {
+                // The server had nothing cached to serve and the user
+                // has no generations left; say so rather than hiding
+                // the card.
+                setRateLimitMessage(limited);
+            } else if (err instanceof ApiError && err.statusCode === 401) {
                 // User is not authenticated; suppress the error silently
                 setError(null);
             } else {
                 logger.error('Failed to fetch AI overview:', err);
                 setError('Unable to load AI overview');
             }
-        } finally {
-            setLoading(false);
         }
+        setLoading(false);
     }, [overviewUrl]);
 
     // Dedicated refresh handler for the manual refresh button.
     // Only replaces the overview when the server returns a real
     // summary so that a "generating" response never hides existing
-    // content.  Errors are silently ignored.
+    // content.  Errors are silently ignored.  A reply that lands after
+    // the selection has changed is discarded, as in fetchOverview; the
+    // URL change has already cleared the refreshing flag.
     const handleRefresh = useCallback(async () => {
         setRefreshing(true);
         try {
             const sep = overviewUrl.includes('?') ? '&' : '?';
             const refreshUrl = `${overviewUrl}${sep}refresh=true`;
             const data = await apiGet<OverviewResponse>(refreshUrl);
+            if (currentUrlRef.current !== overviewUrl) {
+                return;
+            }
             if (data.summary != null) {
                 setOverview(data);
                 if (data.restart_detected) {
@@ -201,7 +257,8 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
             }
         } catch {
             // Silently ignore refresh errors
-        } finally {
+        }
+        if (currentUrlRef.current === overviewUrl) {
             setRefreshing(false);
         }
     }, [overviewUrl]);
@@ -210,6 +267,8 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
     useEffect(() => {
         if (sseOverview) {
             setOverview(sseOverview);
+            setError(null);
+            setRateLimitMessage(null);
             setLoading(false);
             setRefreshing(false);
             if (sseOverview.restart_detected) {
@@ -218,13 +277,28 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
         }
     }, [sseOverview]);
 
+    // Safety net: if nothing has arrived for this selection 5 seconds
+    // after it changed, fetch once over REST rather than leave the
+    // skeleton waiting on a stream event that may never come.
+    useEffect(() => {
+        if (!loading) {
+            return undefined;
+        }
+        const safetyTimeout = setTimeout(() => {
+            void fetchOverview();
+        }, 5000);
+        return () => {
+            clearTimeout(safetyTimeout);
+        };
+    }, [loading, fetchOverview]);
+
     // Fallback polling: if SSE isn't connected after 5 seconds, poll every 10s
     useEffect(() => {
         let fallbackInterval: ReturnType<typeof setInterval> | null = null;
         const fallbackTimeout = setTimeout(() => {
             if (!sseConnected) {
                 fallbackInterval = setInterval(() => {
-                    void fetchOverview(false);
+                    void fetchOverview();
                 }, 10_000);
             }
         }, 5000);
@@ -371,8 +445,52 @@ const AIOverview: React.FC<AIOverviewProps> = ({ selection, onAnalyze, analysisC
         );
     }
 
-    // Error state or no data: render nothing to avoid cluttering the UI
-    if (error || !overview) {
+    // Rate limited with no summary to show: explain why the card is empty
+    if (rateLimitMessage && !summaryText) {
+        return (
+            <Paper elevation={0} sx={paperSx}>
+                {headerRow()}
+                <Collapse in={!collapsed}>
+                    <Typography
+                        variant="body2"
+                        role="status"
+                        sx={{ color: 'text.secondary', fontStyle: 'italic' }}
+                    >
+                        {rateLimitMessage}
+                    </Typography>
+                </Collapse>
+            </Paper>
+        );
+    }
+
+    // Generation or fetch failure: say so rather than leave the card
+    // blank or loading forever. A failed REST fetch never hides a
+    // summary that the stream has already delivered.
+    const fetchError = overview?.summary != null ? null : error;
+    const errorText = fetchError ?? (
+        overview?.status === 'error'
+            ? overview.error ?? 'The AI overview could not be generated.'
+            : null
+    );
+    if (errorText) {
+        return (
+            <Paper elevation={0} sx={paperSx}>
+                {headerRow()}
+                <Collapse in={!collapsed}>
+                    <Typography
+                        variant="body2"
+                        role="alert"
+                        sx={{ color: 'text.secondary', fontStyle: 'italic' }}
+                    >
+                        {errorText}
+                    </Typography>
+                </Collapse>
+            </Paper>
+        );
+    }
+
+    // No data, or no visible connections to summarise: render nothing
+    if (!overview || overview.status === 'empty') {
         return null;
     }
 

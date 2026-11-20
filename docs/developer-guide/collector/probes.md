@@ -184,9 +184,10 @@ The garbage collector manages data retention:
    cutoff as `NOW() - retention_days`, finds
    partitions entirely before the cutoff, and drops
    those partitions.
-3. For change-tracked probes such as `pg_settings`,
-   `pg_hba_file_rules`, and `pg_ident_file_mappings`,
-   the collector identifies the most recent snapshot
+3. For the change-tracked probes `pg_settings`,
+   `pg_hba_file_rules`, `pg_ident_file_mappings`,
+   `pg_server_info`, and `pg_extension`, the
+   collector identifies the most recent snapshot
    for each connection and protects those partitions
    from deletion.
 
@@ -296,13 +297,13 @@ func (p *PgStatActivityProbe) Store(
 
     columns := []string{
         "connection_id", "collected_at",
-        "datid", "datname",
+        "pid", "datid", "datname",
     }
     var values [][]interface{}
     for _, metric := range metrics {
         row := []interface{}{
             connectionID, timestamp,
-            metric["datid"],
+            metric["pid"], metric["datid"], metric["datname"],
         }
         values = append(values, row)
     }

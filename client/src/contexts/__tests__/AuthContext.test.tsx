@@ -27,6 +27,47 @@ vi.mock('../../utils/logger', () => ({
     },
 }));
 
+// Wrap each per-user cache's clear function in a spy, keeping the real
+// behaviour, so the tests can assert that logout clears them all.
+const cacheClears = vi.hoisted(() => ({
+    alertAnalysis: vi.fn(),
+    chartAnalysis: vi.fn(),
+    serverAnalysis: vi.fn(),
+    queryAnalysis: vi.fn(),
+    alertReasoning: vi.fn(),
+    sqlValidation: vi.fn(),
+}));
+vi.mock('../../hooks/useAlertAnalysis', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../hooks/useAlertAnalysis')>();
+    return { ...actual, clearAlertAnalysisCache: cacheClears.alertAnalysis.mockImplementation(actual.clearAlertAnalysisCache) };
+});
+vi.mock('../../hooks/useChartAnalysis', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../hooks/useChartAnalysis')>();
+    return { ...actual, clearChartAnalysisCache: cacheClears.chartAnalysis.mockImplementation(actual.clearChartAnalysisCache) };
+});
+vi.mock('../../hooks/useServerAnalysis', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../hooks/useServerAnalysis')>();
+    return { ...actual, clearAnalysisCache: cacheClears.serverAnalysis.mockImplementation(actual.clearAnalysisCache) };
+});
+vi.mock('../../hooks/useQueryAnalysis', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../hooks/useQueryAnalysis')>();
+    return { ...actual, clearQueryAnalysisCache: cacheClears.queryAnalysis.mockImplementation(actual.clearQueryAnalysisCache) };
+});
+vi.mock('../../hooks/useAlertReasoning', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../hooks/useAlertReasoning')>();
+    return { ...actual, clearAlertReasoningCache: cacheClears.alertReasoning.mockImplementation(actual.clearAlertReasoningCache) };
+});
+vi.mock('../../utils/sqlValidation', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../utils/sqlValidation')>();
+    return { ...actual, clearSqlValidationCache: cacheClears.sqlValidation.mockImplementation(actual.clearSqlValidationCache) };
+});
+
+const expectEveryCacheCleared = () => {
+    for (const [name, clear] of Object.entries(cacheClears)) {
+        expect(clear, name).toHaveBeenCalledTimes(1);
+    }
+};
+
 describe('AuthContext', () => {
     beforeEach(() => {
         vi.clearAllMocks();
@@ -59,6 +100,7 @@ describe('AuthContext', () => {
         username?: string;
         is_superuser?: boolean;
         admin_permissions?: string[];
+        api_tokens_allowed?: boolean;
     }) => {
         mockFetch.mockResolvedValueOnce(
             mockResponse({
@@ -66,6 +108,9 @@ describe('AuthContext', () => {
                 username: options?.username ?? 'testuser',
                 is_superuser: options?.is_superuser ?? false,
                 admin_permissions: options?.admin_permissions ?? [],
+                ...(options?.api_tokens_allowed === undefined
+                    ? {}
+                    : { api_tokens_allowed: options.api_tokens_allowed }),
             })
         );
     };
@@ -178,8 +223,24 @@ describe('AuthContext', () => {
                 authenticated: true,
                 username: 'sessionuser',
                 isSuperuser: false,
+                apiTokensAllowed: true,
             });
             expect(result.current.adminPermissions).toEqual(['manage_users']);
+        });
+
+        it('reports a federated user who may not own API tokens', async () => {
+            mockCheckAuthAuthenticated({
+                username: 'federated',
+                api_tokens_allowed: false,
+            });
+
+            const { result } = renderHook(() => useAuth(), { wrapper });
+
+            await waitFor(() => {
+                expect(result.current.loading).toBe(false);
+            });
+
+            expect(result.current.user?.apiTokensAllowed).toBe(false);
         });
 
         it('restores superuser state from an existing session', async () => {
@@ -285,9 +346,42 @@ describe('AuthContext', () => {
                 authenticated: true,
                 username: 'testuser',
                 isSuperuser: false,
+                apiTokensAllowed: true,
                 expiresAt: '2026-03-01T00:00:00Z',
             });
             expect(result.current.adminPermissions).toEqual(['manage_probes']);
+        });
+
+        it('records api_tokens_allowed from user/info after login', async () => {
+            mockCheckAuthUnauthenticated();
+
+            const { result } = renderHook(() => useAuth(), { wrapper });
+
+            await waitFor(() => {
+                expect(result.current.loading).toBe(false);
+            });
+
+            mockFetch.mockResolvedValueOnce(
+                mockResponse({
+                    success: true,
+                    expires_at: '2026-03-01T00:00:00Z',
+                })
+            );
+            mockFetch.mockResolvedValueOnce(
+                mockResponse({
+                    authenticated: true,
+                    username: 'federated',
+                    is_superuser: false,
+                    admin_permissions: [],
+                    api_tokens_allowed: false,
+                })
+            );
+
+            await act(async () => {
+                await result.current.login('federated', 'password123');
+            });
+
+            expect(result.current.user?.apiTokensAllowed).toBe(false);
         });
 
         it('sends correct login request', async () => {
@@ -564,6 +658,26 @@ describe('AuthContext', () => {
 
             expect(result.current.user).toBeNull();
             expect(result.current.adminPermissions).toEqual([]);
+        });
+    });
+
+    describe('Per-user caches', () => {
+        it.each(['logout', 'forceLogout'] as const)('%s clears every per-user cache', async (method) => {
+            mockCheckAuthAuthenticated({ username: 'testuser' });
+            const { result } = renderHook(() => useAuth(), { wrapper });
+            await waitFor(() => {
+                expect(result.current.user).not.toBeNull();
+            });
+            for (const clear of Object.values(cacheClears)) {
+                clear.mockClear();
+            }
+
+            mockFetch.mockResolvedValueOnce(mockResponse({ success: true }));
+            await act(async () => {
+                await result.current[method]();
+            });
+
+            expectEveryCacheCleared();
         });
     });
 

@@ -27,6 +27,13 @@ type Flags struct {
 	TraceFile  string
 	OpenAPI    string
 	Debug      bool
+	// HealthCheck, when set, is a host:port to probe with a TCP
+	// connection before exiting; see runHealthCheck.
+	HealthCheck string
+	// CheckConfig loads and validates the configuration file, then
+	// exits without starting the server. The packages run it before an
+	// upgrade replaces any files (issue #784).
+	CheckConfig bool
 
 	// TLS settings
 	TLSMode   bool
@@ -42,6 +49,10 @@ type Flags struct {
 	DBPassword     string
 	DBPasswordFile string
 	DBSSLMode      string
+
+	// ConnectionSSLCertDir is connection_security.ssl_cert_dir, the
+	// directory monitored connections' SSL files must live in.
+	ConnectionSSLCertDir string
 
 	// dbPasswordFromFile records that ResolvePasswords read DBPassword
 	// from -db-password-file, so that ToCLIFlags applies it over the
@@ -158,6 +169,10 @@ func ParseFlags(defaultConfigPath string) *Flags {
 	flag.StringVar(&f.DataDir, "data-dir", "", "Data directory for auth database and conversations")
 	flag.StringVar(&f.TraceFile, "trace-file", "", "Path to trace file for logging MCP requests/responses")
 	flag.StringVar(&f.OpenAPI, "openapi", "", "Write OpenAPI specification to file and exit")
+	flag.StringVar(&f.HealthCheck, "health-check", "",
+		"Check that a TCP listener accepts connections at host:port, then exit (for container health checks)")
+	flag.BoolVar(&f.CheckConfig, "check-config", false,
+		"Load and validate the configuration file, then exit without starting the server")
 
 	// Database connection flags
 	flag.StringVar(&f.DBHost, "db-host", "", "Database host")
@@ -167,6 +182,10 @@ func ParseFlags(defaultConfigPath string) *Flags {
 	flag.StringVar(&f.DBPassword, "db-password", "", "Database password (prefer -db-password-file for production use)")
 	flag.StringVar(&f.DBPasswordFile, "db-password-file", "", "Path to file containing the database password")
 	flag.StringVar(&f.DBSSLMode, "db-sslmode", "", "Database SSL mode (disable, require, verify-ca, verify-full)")
+
+	// Connection security flags
+	flag.StringVar(&f.ConnectionSSLCertDir, "connection-ssl-cert-dir", "",
+		"Absolute path of the directory monitored connections' SSL certificate and key files must be in")
 
 	// Token management commands
 	flag.BoolVar(&f.AddTokenCmd, "add-token", false, "Add a new service token")
@@ -309,6 +328,9 @@ func (f *Flags) ToCLIFlags() config.CLIFlags {
 		case "trace-file":
 			cliFlags.TraceFileSet = true
 			cliFlags.TraceFile = f.TraceFile
+		case "connection-ssl-cert-dir":
+			cliFlags.ConnectionSSLCertDirSet = true
+			cliFlags.ConnectionSSLCertDir = f.ConnectionSSLCertDir
 		}
 	})
 

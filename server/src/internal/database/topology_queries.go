@@ -80,7 +80,13 @@ type AutoRelationshipInput struct {
 	RelationshipType   string
 }
 
-// TopologyCluster represents a replication-aware cluster
+// TopologyCluster represents a replication-aware cluster.
+//
+// DBClusterID is the numeric clusters.id backing an auto-detected entry,
+// when one exists. Auto-detected clusters carry a transient ID such as
+// server-{id} or cluster-spock-{prefix}, so callers that need the
+// database row (for example to create a cluster-scoped blackout) read it
+// from DBClusterID instead. Issue #809.
 type TopologyCluster struct {
 	ID              string               `json:"id"`
 	Name            string               `json:"name"`
@@ -88,6 +94,7 @@ type TopologyCluster struct {
 	ClusterType     string               `json:"cluster_type"`               // spock, spock_ha, binary, logical, server
 	ReplicationType string               `json:"replication_type,omitempty"` // user-set replication type from the database
 	AutoClusterKey  string               `json:"auto_cluster_key,omitempty"`
+	DBClusterID     int                  `json:"db_cluster_id,omitempty"`
 	Servers         []TopologyServerInfo `json:"servers"`
 }
 
@@ -185,10 +192,13 @@ func (d *Datastore) GetClusterTopology(ctx context.Context, visibleConnectionIDs
 		return nil, fmt.Errorf("failed to query connections with roles: %w", err)
 	}
 
-	// Get cluster name overrides for auto-detected clusters
+	// Get cluster name overrides for auto-detected clusters. They also
+	// carry each cluster's database ID, without which the client cannot
+	// offer or match cluster blackouts (issue #809), so a failure here
+	// fails the request rather than returning a silently degraded tree.
 	clusterOverrides, err := d.getClusterOverridesInternal(ctx)
 	if err != nil {
-		clusterOverrides = make(map[string]clusterOverride)
+		return nil, fmt.Errorf("failed to get cluster overrides: %w", err)
 	}
 
 	// Step 2b: Get dismissed auto-detected cluster keys so they are
@@ -274,6 +284,11 @@ func (d *Datastore) GetClusterTopology(ctx context.Context, visibleConnectionIDs
 	// Step 8: Populate relationships on each server in the topology
 	d.populateTopologyRelationships(ctx, result)
 
+	// Step 8b: Expose the numeric clusters.id of each auto-detected
+	// cluster so the client can target it with cluster-scoped
+	// operations such as blackouts. Issue #809.
+	attachDBClusterIDs(result, clusterOverrides)
+
 	// Step 9: Apply the caller's visibility filter, if any. Pruning
 	// happens after the full topology is assembled so that relationships
 	// are populated before servers are dropped; downstream code relies on
@@ -309,6 +324,27 @@ func normalizeTopologyGroups(groups []TopologyGroup) {
 			cluster := &group.Clusters[j]
 			if cluster.Servers == nil {
 				cluster.Servers = make([]TopologyServerInfo, 0)
+			}
+		}
+	}
+}
+
+// attachDBClusterIDs sets DBClusterID on every auto-detected cluster
+// that has a non-dismissed row in the clusters table; the overrides map
+// is keyed by auto_cluster_key and carries that row's ID. Standalone
+// entries (cluster_type "server") are skipped because auto-detection
+// never assigns connections.cluster_id for them, so a cluster-scoped
+// operation on such a row would reach no server.
+func attachDBClusterIDs(groups []TopologyGroup, overrides map[string]clusterOverride) {
+	for i := range groups {
+		clusters := groups[i].Clusters
+		for j := range clusters {
+			cluster := &clusters[j]
+			if cluster.AutoClusterKey == "" || cluster.ClusterType == "server" {
+				continue
+			}
+			if override, ok := overrides[cluster.AutoClusterKey]; ok && override.ID > 0 {
+				cluster.DBClusterID = override.ID
 			}
 		}
 	}
@@ -593,12 +629,13 @@ func (d *Datastore) buildTopologyHierarchy(connections []connectionWithRole, clu
 	// marshals to "clusters": [] when empty rather than "clusters":
 	// null. Issue #242.
 	clusters := make([]TopologyCluster, 0)
-	for _, cluster := range spockClusters {
+	for i := range spockClusters {
+		cluster := &spockClusters[i]
 		// Skip clusters that have been moved to manual groups or dismissed
 		if cluster.AutoClusterKey != "" && (claimedKeys[cluster.AutoClusterKey] || dismissedKeys[cluster.AutoClusterKey]) {
 			continue
 		}
-		clusters = append(clusters, cluster)
+		clusters = append(clusters, *cluster)
 	}
 
 	// 2. Create entries for non-Spock primaries with standbys (binary replication)
@@ -650,11 +687,12 @@ func (d *Datastore) buildTopologyHierarchy(connections []connectionWithRole, clu
 	// Match subscribers to publishers based on publisher_host:publisher_port
 	logicalClusters := d.groupLogicalReplicationByPublisher(connections, connByID, connByHostPort, connByNamePort, assignedConnections, clusterOverrides)
 	// Filter out claimed or dismissed logical clusters
-	for _, cluster := range logicalClusters {
+	for i := range logicalClusters {
+		cluster := &logicalClusters[i]
 		if cluster.AutoClusterKey != "" && (claimedKeys[cluster.AutoClusterKey] || dismissedKeys[cluster.AutoClusterKey]) {
 			continue
 		}
-		clusters = append(clusters, cluster)
+		clusters = append(clusters, *cluster)
 	}
 
 	// 3. Handle standalone servers and servers without children
@@ -822,6 +860,42 @@ func (d *Datastore) buildManualGroupsTopology(ctx context.Context, autoDetectedC
 	return result, nil
 }
 
+// spockVersionJoinSQL joins lsv.spock_version, the Spock version in each
+// connection's newest pg_extension snapshot, onto a query whose
+// connections alias is c. All three topology readers share it.
+//
+// pg_extension is change-tracked: the collector writes every database's
+// rows as one snapshot sharing a collected_at, and only when something
+// changed. The version therefore comes from the newest snapshot only, so
+// a server whose newest snapshot has no Spock row, because Spock was
+// removed or its database could not be read on that run, reports no
+// version rather than an older one; the next full run writes a new
+// snapshot that restores it. Within the snapshot, the connection's
+// configured database wins, then the highest version compared by
+// numeric major, minor and patch, then the text and the database name so
+// the choice is deterministic.
+//
+// The lateral reads the newest snapshot through the
+// (connection_id, collected_at) index and sorts its Spock rows ahead of
+// the rest, so a snapshot with no Spock row yields a non-Spock row and a
+// NULL version. On a ColdFront datastore pg_extension is a view that
+// DuckDB plans, so this uses only constructs present in both engines.
+const spockVersionJoinSQL = `LEFT JOIN LATERAL (
+            SELECT CASE WHEN e.extname = 'spock' THEN e.extversion END
+                       AS spock_version
+            FROM metrics.pg_extension e
+            WHERE e.connection_id = c.id
+            ORDER BY e.collected_at DESC,
+                     e.extname = 'spock' DESC,
+                     e.database_name IS NOT DISTINCT FROM c.database_name DESC,
+                     NULLIF(regexp_replace(split_part(e.extversion, '.', 1), '[^0-9].*$', ''), '')::bigint DESC NULLS LAST,
+                     NULLIF(regexp_replace(split_part(e.extversion, '.', 2), '[^0-9].*$', ''), '')::bigint DESC NULLS LAST,
+                     NULLIF(regexp_replace(split_part(e.extversion, '.', 3), '[^0-9].*$', ''), '')::bigint DESC NULLS LAST,
+                     e.extversion DESC NULLS LAST,
+                     e.database_name
+            LIMIT 1
+        ) lsv ON true`
+
 // getServersInClusterWithRolesInternal returns servers with their topology role info
 func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, clusterID int) ([]TopologyServerInfo, error) {
 	query := `
@@ -844,12 +918,6 @@ func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, cl
             FROM metrics.pg_server_info
             ORDER BY connection_id, collected_at DESC
         ),
-        latest_os_info AS (
-            SELECT DISTINCT ON (connection_id)
-                connection_id, name as os_name
-            FROM metrics.pg_sys_os_info
-            ORDER BY connection_id, collected_at DESC
-        ),
         active_alerts AS (
             SELECT connection_id, COUNT(*) as alert_count
             FROM alerts
@@ -861,6 +929,7 @@ func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, cl
                lsi.server_version,
                loi.os_name,
                lr.spock_node_name,
+               lsv.spock_version,
                COALESCE(NULLIF(lr.primary_role, 'standalone'), c.role, lr.primary_role, 'unknown') as primary_role,
                COALESCE(lr.status, 'unknown') as status,
                COALESCE(aa.alert_count, 0) as active_alert_count,
@@ -868,7 +937,18 @@ func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, cl
         FROM connections c
         LEFT JOIN latest_roles lr ON c.id = lr.connection_id
         LEFT JOIN latest_server_info lsi ON c.id = lsi.connection_id
-        LEFT JOIN latest_os_info loi ON c.id = loi.connection_id
+        LEFT JOIN LATERAL (
+            -- pg_sys_os_info writes a row every ten minutes, so read
+            -- only each connection's newest row through its
+            -- (connection_id, collected_at) index rather than sorting
+            -- every row in the table.
+            SELECT name AS os_name
+            FROM metrics.pg_sys_os_info
+            WHERE connection_id = c.id
+            ORDER BY collected_at DESC
+            LIMIT 1
+        ) loi ON true
+        ` + spockVersionJoinSQL + `
         LEFT JOIN active_alerts aa ON c.id = aa.connection_id
         WHERE c.cluster_id = $1
         ORDER BY
@@ -881,9 +961,9 @@ func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, cl
 		return nil, fmt.Errorf("failed to query servers: %w", err)
 	}
 	servers, err := scanAll(rows, func(r pgx.Rows, s *TopologyServerInfo) error {
-		var ownerUsername, description, role, version, osName, spockNodeName sql.NullString
+		var ownerUsername, description, role, version, osName, spockNodeName, spockVersion sql.NullString
 		if err := r.Scan(&s.ID, &s.Name, &description, &s.Host, &s.Port, &ownerUsername, &role,
-			&s.DatabaseName, &s.Username, &version, &osName, &spockNodeName,
+			&s.DatabaseName, &s.Username, &version, &osName, &spockNodeName, &spockVersion,
 			&s.PrimaryRole, &s.Status, &s.ActiveAlertCount, &s.MembershipSource); err != nil {
 			return err
 		}
@@ -906,6 +986,9 @@ func (d *Datastore) getServersInClusterWithRolesInternal(ctx context.Context, cl
 		}
 		if spockNodeName.Valid {
 			s.SpockNodeName = spockNodeName.String
+		}
+		if spockVersion.Valid {
+			s.SpockVersion = spockVersion.String
 		}
 		s.IsExpandable = false
 		return nil

@@ -49,8 +49,9 @@ type ConnectionInfoProvider interface {
 	// GetConnectionWithPassword returns the connection info and decrypted password.
 	GetConnectionWithPassword(ctx context.Context, connectionID int) (*MonitoredConnection, string, error)
 
-	// BuildConnectionString constructs a connection string from the connection info.
-	BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) string
+	// BuildConnectionString constructs a connection string from the
+	// connection info, refusing a stored row that is unsafe to connect to.
+	BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) (string, error)
 }
 
 // ClientResolver resolves the appropriate database Client for a request.
@@ -68,6 +69,11 @@ type ClientResolver struct {
 	// Access checks RBAC permissions for connections.
 	// May be nil if RBAC is not enabled.
 	Access AccessChecker
+
+	// Denied, when set, is called with the selected connection's ID
+	// when Access refuses it, so that the caller can audit the refusal
+	// (issue #706). May be nil.
+	Denied func(ctx context.Context, connectionID int)
 
 	// ConnInfo provides connection details and builds connection strings.
 	// May be nil if session-based connections are not available.
@@ -132,6 +138,9 @@ func (r *ClientResolver) ResolveClient(ctx context.Context) (*Client, error) {
 			if r.Access != nil {
 				canAccess, _ := r.Access.CanAccessConnection(ctx, session.ConnectionID)
 				if !canAccess {
+					if r.Denied != nil {
+						r.Denied(ctx, session.ConnectionID)
+					}
 					// Clear the stale session so subsequent calls get
 					// a clean "no connection selected" error.
 					//nolint:errcheck // Best effort cleanup; we return the access denied error regardless
@@ -147,7 +156,10 @@ func (r *ClientResolver) ResolveClient(ctx context.Context) (*Client, error) {
 			}
 
 			// Build connection string with the validated override.
-			connStr := r.ConnInfo.BuildConnectionString(conn, password, databaseOverride)
+			connStr, err := r.ConnInfo.BuildConnectionString(conn, password, databaseOverride)
+			if err != nil {
+				return nil, err
+			}
 
 			// Get or create client using the session helper
 			if r.ClientManager == nil {

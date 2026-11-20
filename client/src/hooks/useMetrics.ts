@@ -136,6 +136,12 @@ const buildMetricsUrl = (
         searchParams.append('queryid', params.queryId);
     }
 
+    if (params.statementDatabaseName) {
+        searchParams.append(
+            'statement_database_name', params.statementDatabaseName,
+        );
+    }
+
     if (params.buckets !== undefined) {
         searchParams.append('buckets', params.buckets.toString());
     }
@@ -287,6 +293,7 @@ export const useMetrics = (params: MetricQueryParams | null): UseMetricsReturn =
         customStart,
         customEnd,
         params?.queryId,
+        params?.statementDatabaseName,
     ]);
 
     // Fetch when dependencies change or refresh is triggered
@@ -307,8 +314,9 @@ export const useMetrics = (params: MetricQueryParams | null): UseMetricsReturn =
 
 /**
  * Custom hook for fetching metric baselines.
- * Returns statistical baselines (mean, stddev, percentiles)
- * for the specified probe and connection.
+ * Returns the metric_baselines rows (one per period, database and
+ * metric) for the specified probe and connection. The p50, p95 and p99
+ * fields are approximations from the mean and stddev, not percentiles.
  */
 export const useBaselines = (
     probeName: string | null,

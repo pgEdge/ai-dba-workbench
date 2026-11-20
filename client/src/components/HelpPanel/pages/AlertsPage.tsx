@@ -9,14 +9,15 @@
  */
 
 import type React from 'react';
-import { Box, Typography, Chip } from '@mui/material';
-import {
-    Warning as WarningIcon,
-    CheckCircleOutline as AckIcon,
-    Edit as EditIcon,
-    Psychology as AIIcon,
-    PlayArrow as RunIcon,
-} from '@mui/icons-material';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import Chip from '@mui/material/Chip';
+import WarningIcon from '@mui/icons-material/Warning';
+import AckIcon from '@mui/icons-material/CheckCircleOutline';
+import EditIcon from '@mui/icons-material/Edit';
+import AIIcon from '@mui/icons-material/Psychology';
+import RunIcon from '@mui/icons-material/PlayArrow';
+import ReasoningIcon from '@mui/icons-material/HelpOutline';
 import { SectionTitle, HelpTip, FeatureItem } from '../components';
 import { styles, getSeverityChipSx } from '../helpPanelStyles';
 
@@ -145,6 +146,16 @@ const AlertsPage: React.FC<AlertsPageProps> = ({ aiEnabled }) => (
                 description="Saving creates a new override or updates an existing one at the selected scope level."
             />
         </Box>
+
+        <SectionTitle icon={ReasoningIcon}>Anomaly Detection Reasoning</SectionTitle>
+        <Typography sx={styles.bodyTextMb2}>
+            Anomaly alerts have a &quot;Why was this flagged?&quot; button
+            (question mark icon) that shows why the anomaly detector
+            raised the alert. When the detector recorded only a verdict,
+            the server asks the configured LLM to explain it the first
+            time you click, which can take a few seconds; later views
+            are immediate.
+        </Typography>
 
         {aiEnabled && (
             <>

@@ -16,6 +16,28 @@ on:
             - 'v*'
     pull_request:
         branches: [main]
+        # The same filter as ci-docker.yml: pull requests that cannot
+        # change an image skip the build. Pushes to main and tags have no
+        # path filter and always build; a newer push to main cancels an
+        # older build still in progress (see concurrency below), so the
+        # published images follow the latest commit.
+        paths:
+            - 'collector/**'
+            - 'server/**'
+            - 'alerter/**'
+            - 'client/**'
+            - 'pkg/**'
+            - 'docker/**'
+            - 'docker-compose.yml'
+            - '**/Dockerfile'
+            - '.dockerignore'
+            - '.github/workflows/docker-publish.yml'
+            # Negations must follow the patterns they narrow, as GitHub
+            # applies the list in order and the last match wins.
+            - '!**/*_test.go'
+            - '!client/src/**/*.test.ts'
+            - '!client/src/**/*.test.tsx'
+            - '!**/__tests__/**'
     workflow_dispatch:
         inputs:
             publish:
@@ -53,15 +75,17 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+            # Pull requests build linux/amd64 only, so need no emulation.
             - name: Set up QEMU
-              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+              if: github.event_name != 'pull_request'
+              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
             - name: Log in to GHCR
               if: github.event_name != 'pull_request'
-              uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
               with:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
@@ -69,7 +93,7 @@ jobs:
 
             - name: Extract metadata
               id: meta
-              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
               with:
                   images: ${{ env.REGISTRY }}/${{ env.IMAGE_SERVER }}
                   tags: |
@@ -78,15 +102,15 @@ jobs:
                       type=semver,pattern={{version}}
                       type=semver,pattern={{major}}.{{minor}}
                       type=sha
-                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
                       type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
             - name: Build and push
-              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   context: .
                   file: server/Dockerfile
-                  platforms: linux/amd64,linux/arm64
+                  platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
                   push: ${{ github.event_name != 'pull_request' && github.event.inputs.publish != 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}
@@ -107,15 +131,17 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+            # Pull requests build linux/amd64 only, so need no emulation.
             - name: Set up QEMU
-              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+              if: github.event_name != 'pull_request'
+              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
             - name: Log in to GHCR
               if: github.event_name != 'pull_request'
-              uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
               with:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
@@ -123,7 +149,7 @@ jobs:
 
             - name: Extract metadata
               id: meta
-              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
               with:
                   images: ${{ env.REGISTRY }}/${{ env.IMAGE_COLLECTOR }}
                   tags: |
@@ -132,15 +158,15 @@ jobs:
                       type=semver,pattern={{version}}
                       type=semver,pattern={{major}}.{{minor}}
                       type=sha
-                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
                       type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
             - name: Build and push
-              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   context: .
                   file: collector/Dockerfile
-                  platforms: linux/amd64,linux/arm64
+                  platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
                   push: ${{ github.event_name != 'pull_request' && github.event.inputs.publish != 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}
@@ -161,15 +187,17 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+            # Pull requests build linux/amd64 only, so need no emulation.
             - name: Set up QEMU
-              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+              if: github.event_name != 'pull_request'
+              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
             - name: Log in to GHCR
               if: github.event_name != 'pull_request'
-              uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
               with:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
@@ -177,7 +205,7 @@ jobs:
 
             - name: Extract metadata
               id: meta
-              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
               with:
                   images: ${{ env.REGISTRY }}/${{ env.IMAGE_ALERTER }}
                   tags: |
@@ -186,15 +214,15 @@ jobs:
                       type=semver,pattern={{version}}
                       type=semver,pattern={{major}}.{{minor}}
                       type=sha
-                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
                       type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
             - name: Build and push
-              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   context: .
                   file: alerter/Dockerfile
-                  platforms: linux/amd64,linux/arm64
+                  platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
                   push: ${{ github.event_name != 'pull_request' && github.event.inputs.publish != 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}
@@ -215,15 +243,17 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+            # Pull requests build linux/amd64 only, so need no emulation.
             - name: Set up QEMU
-              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+              if: github.event_name != 'pull_request'
+              uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
             - name: Log in to GHCR
               if: github.event_name != 'pull_request'
-              uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
               with:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
@@ -231,7 +261,7 @@ jobs:
 
             - name: Extract metadata
               id: meta
-              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+              uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
               with:
                   images: ${{ env.REGISTRY }}/${{ env.IMAGE_CLIENT }}
                   tags: |
@@ -240,15 +270,15 @@ jobs:
                       type=semver,pattern={{version}}
                       type=semver,pattern={{major}}.{{minor}}
                       type=sha
-                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+                      type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
                       type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
 
             - name: Build and push
-              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   context: .
                   file: client/Dockerfile
-                  platforms: linux/amd64,linux/arm64
+                  platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
                   push: ${{ github.event_name != 'pull_request' && github.event.inputs.publish != 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}

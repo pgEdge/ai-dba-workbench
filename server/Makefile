@@ -17,12 +17,16 @@ BINARY := ai-dba-server
 
 # Minimum acceptable total statement coverage, in percent; the coverage
 # target fails below it. The project floor is 90% (see CLAUDE.md, Tests);
-# this default is pinned at the total measured on 16 October 2026
-# (88.0%, the lowest total across CI's PostgreSQL 14 to 18 matrix) so
-# the gate holds the line today, and it should be raised towards 90 as
-# coverage grows. Override for local experiments with
-# `make coverage COVERAGE_MIN=80`.
-COVERAGE_MIN ?= 90.2
+# this ratchet sits just below the lowest total across CI's PostgreSQL
+# 15 to 18 matrix. Measured on 6 November 2026 after the ColdFront
+# purge timeout and timeout-error fixes for issue #755: 94.4% locally on
+# PG 18, after CI reported 94.2% at the previous head. The total varies
+# by about 0.1 between runs and across PostgreSQL versions, so the floor
+# sits 0.1 below the measured total.
+# Raise it whenever a change lifts the total and never lower it.
+# Override for local experiments with `make coverage COVERAGE_MIN=80`.
+# The floor tracks the PG 15 legs, which skip the GENERIC_PLAN tests.
+COVERAGE_MIN ?= 95.7
 
 # Get absolute path to output directory
 ABS_BIN_DIR := $(abspath $(BIN_DIR))
@@ -42,16 +46,16 @@ openapi:
 	cd src && go run ./cmd/mcp-server -openapi ../../docs/admin-guide/api/openapi.json
 
 # Run tests
-# Use -p=1 to serialize per-package test binaries. Integration tests in
-# internal/database, internal/api, and internal/tools share Postgres schema
-# (DROP/CREATE the same tables), so running their test binaries concurrently
-# races.
+# Package test binaries run in parallel. Each database-backed package's
+# TestMain (internal/testutil/pkgdb) gives it a database of its own, named
+# after the one in TEST_AI_WORKBENCH_SERVER plus "_pkg_<package>", so
+# packages that DROP/CREATE the same tables no longer collide.
 # -race enables the data-race detector; CI runs the same target.
 # -timeout 20m: internal/api alone takes up to ~8 minutes under -race on
 # CI, too close to go test's 10-minute default per-binary timeout.
 test:
 	@echo "Running tests..."
-	cd src && go test -race -p=1 -timeout 20m -v ./...
+	cd src && go test -race -timeout 20m -v ./...
 
 # Run linting
 lint:
@@ -74,13 +78,13 @@ fmt-check:
 	@test -z "$$(cd src && gofmt -l .)" || (echo "Files not formatted:"; cd src && gofmt -l .; exit 1)
 
 # Run tests with coverage
-# Use -p=1 to serialize per-package test binaries (see note on the test target).
+# Package test binaries run in parallel (see note on the test target).
 # -race enables the data-race detector; CI runs the same target.
 # -v emits per-test output so this single invocation can replace the
 # separate `test` target inside `test-all` and halve total test time.
 coverage:
 	@echo "Running tests with coverage..."
-	cd src && go test -race -p=1 -timeout 20m -v -coverprofile=coverage.out ./...
+	cd src && go test -race -timeout 20m -v -coverprofile=coverage.out ./...
 	cd src && go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report generated: src/coverage.html"
 	@cd src && total=$$(go tool cover -func=coverage.out | tail -1 | awk '{gsub(/%/, "", $$3); print $$3}'); \

@@ -119,13 +119,21 @@ type OpenAPISecurityScheme struct {
 	Description  string `json:"description,omitempty"`
 }
 
+// Parameter and response descriptions shared by the overview endpoints.
+const (
+	overviewConnectionIDsParam = "Comma-separated connection IDs; cannot be combined with scope_type or scope_id"
+	overviewScopeNameParam     = "Display name for a connection_ids summary; trimmed, stripped of quotes and control characters and capped at 128 characters. Ignored with scope_type or scope_id, whose name is looked up on the server"
+	overviewBadRequest         = "connection_ids combined with scope_type or scope_id, or an invalid parameter"
+	overviewNotFound           = "The scope does not exist or is not visible to the caller"
+)
+
 // BuildOpenAPISpec generates the OpenAPI specification at runtime.
 func BuildOpenAPISpec() *OpenAPISpec {
 	return &OpenAPISpec{
 		OpenAPI: "3.0.3",
 		Info: OpenAPIInfo{
 			Title:       "AI DBA Workbench API",
-			Version:     "1.0.0",
+			Version:     "2.0.0-beta1",
 			Description: "REST API for AI DBA Workbench - PostgreSQL monitoring and AI-assisted database administration",
 		},
 		Servers: []OpenAPIServer{
@@ -225,10 +233,12 @@ func buildSchemas() map[string]*OpenAPISchema {
 		"UserInfoResponse": {
 			Type: "object",
 			Properties: map[string]*OpenAPISchema{
-				"authenticated": {Type: "boolean", Description: "Whether the user is authenticated"},
-				"username":      {Type: "string", Description: "Username of the authenticated user"},
-				"is_superuser":  {Type: "boolean", Description: "Whether the caller may pass a superuser-only gate: true for a superuser's session, and for a superuser's API token only when the token's admin scope is empty or holds the wildcard"},
-				"error":         {Type: "string", Description: "Error message if authentication failed"},
+				"authenticated":      {Type: "boolean", Description: "Whether the user is authenticated"},
+				"username":           {Type: "string", Description: "Username of the authenticated user"},
+				"is_superuser":       {Type: "boolean", Description: "Whether the caller may pass a superuser-only gate: true for a superuser's session, and for a superuser's API token only when the token's admin scope is empty or holds the wildcard"},
+				"admin_permissions":  {Type: "array", Items: &OpenAPISchema{Type: "string"}, Description: "Admin permissions the caller holds"},
+				"api_tokens_allowed": {Type: "boolean", Description: "Whether the authenticated user's account may own API tokens. False for an account that signs in through an identity provider while http.auth.oidc.allow_api_tokens is off, and omitted when the account cannot be read; it does not say whether the caller may manage tokens, which admin_permissions answers"},
+				"error":              {Type: "string", Description: "Error message if authentication failed"},
 			},
 		},
 		"Connection": {
@@ -237,7 +247,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"id":                {Type: "integer", Description: "Connection ID"},
 				"name":              {Type: "string", Description: "Display name"},
 				"host":              {Type: "string", Description: "Database host"},
-				"hostaddr":          {Type: "string", Description: "Database host IP address", Nullable: true},
+				"hostaddr":          {Type: "string", Description: "Database host IP address, which the server connects to in place of the address that host resolves to", Nullable: true},
 				"port":              {Type: "integer", Description: "Database port"},
 				"database_name":     {Type: "string", Description: "Default database name"},
 				"username":          {Type: "string", Description: "Database username"},
@@ -255,15 +265,15 @@ func buildSchemas() map[string]*OpenAPISchema {
 			Properties: map[string]*OpenAPISchema{
 				"name":               {Type: "string", Description: "Display name"},
 				"host":               {Type: "string", Description: "Database host"},
-				"hostaddr":           {Type: "string", Description: "Database host IP address"},
+				"hostaddr":           {Type: "string", Description: "Database host IP address, which the server connects to in place of the address that host resolves to. Must be a literal IPv4 or IPv6 address, optionally in one pair of square brackets, and passes the same connection_security blocklist, allowlist and internal-network checks as host; any other value is refused with status 400. An empty string names no address"},
 				"port":               {Type: "integer", Description: "Database port"},
 				"database_name":      {Type: "string", Description: "Default database name"},
 				"username":           {Type: "string", Description: "Database username"},
 				"password":           {Type: "string", Description: "Database password"},
 				"ssl_mode":           {Type: "string", Description: "SSL mode"},
-				"ssl_cert_path":      {Type: "string", Description: "SSL certificate path"},
-				"ssl_key_path":       {Type: "string", Description: "SSL key path"},
-				"ssl_root_cert_path": {Type: "string", Description: "SSL root certificate path"},
+				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_root_cert_path": {Type: "string", Description: "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
 				"is_shared":          {Type: "boolean", Description: "Whether the connection is shared"},
 				"is_monitored":       {Type: "boolean", Description: "Whether the connection is monitored"},
 			},
@@ -274,15 +284,15 @@ func buildSchemas() map[string]*OpenAPISchema {
 			Properties: map[string]*OpenAPISchema{
 				"name":               {Type: "string", Description: "Display name"},
 				"host":               {Type: "string", Description: "Database host"},
-				"hostaddr":           {Type: "string", Description: "Database host IP address"},
+				"hostaddr":           {Type: "string", Description: "Database host IP address, which the server connects to in place of the address that host resolves to. Must be a literal IPv4 or IPv6 address, optionally in one pair of square brackets, and passes the same connection_security blocklist, allowlist and internal-network checks as host; any other value is refused with status 400. An empty string names no address"},
 				"port":               {Type: "integer", Description: "Database port"},
 				"database_name":      {Type: "string", Description: "Default database name"},
 				"username":           {Type: "string", Description: "Database username"},
 				"password":           {Type: "string", Description: "Database password"},
 				"ssl_mode":           {Type: "string", Description: "SSL mode"},
-				"ssl_cert_path":      {Type: "string", Description: "SSL certificate path"},
-				"ssl_key_path":       {Type: "string", Description: "SSL key path"},
-				"ssl_root_cert_path": {Type: "string", Description: "SSL root certificate path"},
+				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_root_cert_path": {Type: "string", Description: "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
 				"is_shared":          {Type: "boolean", Description: "Whether the connection is shared"},
 				"is_monitored":       {Type: "boolean", Description: "Whether the connection is monitored"},
 			},
@@ -290,8 +300,10 @@ func buildSchemas() map[string]*OpenAPISchema {
 		"ConnectionClusterUpdateRequest": {
 			Type: "object",
 			Properties: map[string]*OpenAPISchema{
-				"cluster_id":        {Type: "integer", Description: "Target cluster ID; null resets the connection to auto-detection", Nullable: true},
-				"role":              {Type: "string", Description: "Cluster role for the connection", Nullable: true, Enum: []string{"standalone", "binary_primary", "binary_standby", "binary_cascading", "logical_publisher", "logical_subscriber", "logical_bidirectional", "spock_node", "spock_standby", "primary", "replica", "node", "unknown"}},
+				"cluster_id": {Type: "integer", Description: "Target cluster ID; null resets the connection to auto-detection", Nullable: true},
+				// The roles are listed in the description, not as an
+				// enum, so that null stays valid under OpenAPI 3.0.
+				"role":              {Type: "string", Description: "Cluster role for the connection, or null for none: one of standalone, binary_primary, binary_standby, binary_cascading, logical_publisher, logical_subscriber, logical_bidirectional, spock_node, spock_standby, primary, replica, node or unknown", Nullable: true},
 				"membership_source": {Type: "string", Description: "How the connection is assigned: auto or manual"},
 			},
 		},
@@ -425,6 +437,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"cluster_type":     {Type: "string", Description: "Auto-detected cluster type (spock, spock_ha, binary, logical, server, manual)"},
 				"replication_type": {Type: "string", Description: "User-set replication type from the database", Nullable: true},
 				"auto_cluster_key": {Type: "string", Description: "Auto-detection key for the cluster", Nullable: true},
+				"db_cluster_id":    {Type: "integer", Description: "Numeric ID of the clusters row backing an auto-detected cluster, for use as cluster_id in cluster-scoped requests such as blackouts; omitted for standalone servers and clusters without a row"},
 				"servers": {
 					Type:  "array",
 					Items: &OpenAPISchema{Ref: "#/components/schemas/TopologyServer"},
@@ -443,28 +456,44 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"status":       {Type: "string", Description: "Server status"},
 			},
 		},
+		// Alert mirrors database.Alert field for field. Its pointer fields
+		// carry omitempty, so they are absent rather than null when unset;
+		// only connection_id, which has no omitempty, is ever null.
+		// TestOpenAPIAlertSchemaMatchesStruct holds the two together.
 		"Alert": {
 			Type: "object",
 			Properties: map[string]*OpenAPISchema{
-				"id":              {Type: "integer", Format: "int64", Description: "Alert ID"},
-				"connection_id":   {Type: "integer", Description: "Associated connection ID; null for a system alert", Nullable: true},
-				"server_name":     {Type: "string", Description: "Server name; empty for a system alert"},
-				"alert_type":      {Type: "string", Enum: []string{"threshold", "anomaly", "connection", "system"}, Description: "Type of alert; a system alert reports a fault in the Workbench itself and belongs to no connection"},
-				"severity":        {Type: "string", Enum: []string{"critical", "warning", "info"}, Description: "Alert severity"},
-				"status":          {Type: "string", Enum: []string{"active", "acknowledged", "cleared"}, Description: "Alert status"},
-				"title":           {Type: "string", Description: "Alert title"},
-				"message":         {Type: "string", Description: "Alert message"},
-				"metric_name":     {Type: "string", Description: "Metric that triggered the alert", Nullable: true},
-				"metric_value":    {Type: "number", Description: "Metric value when alert was triggered", Nullable: true},
-				"threshold_value": {Type: "number", Description: "Threshold that was exceeded", Nullable: true},
-				"fired_at":        {Type: "string", Format: "date-time", Description: "When the alert fired"},
-				"cleared_at":      {Type: "string", Format: "date-time", Description: "When the alert was cleared", Nullable: true},
-				"last_updated":    {Type: "string", Format: "date-time", Description: "When the alert state was last updated by the alerter (severity changes, metric value updates, reactivation)", Nullable: true},
-				"acknowledged_at": {Type: "string", Format: "date-time", Description: "When the alert was acknowledged", Nullable: true},
-				"acknowledged_by": {Type: "string", Description: "Who acknowledged the alert", Nullable: true},
-				"ack_message":     {Type: "string", Description: "Acknowledgement message", Nullable: true},
-				"false_positive":  {Type: "boolean", Description: "Whether marked as false positive"},
+				"id":                       {Type: "integer", Format: "int64", Description: "Alert ID"},
+				"alert_type":               {Type: "string", Enum: []string{"threshold", "anomaly", "connection", "system"}, Description: "Type of alert; a system alert reports a fault in the Workbench itself and belongs to no connection"},
+				"rule_id":                  {Type: "integer", Format: "int64", Description: "Alert rule that raised the alert"},
+				"connection_id":            {Type: "integer", Description: "Associated connection ID; null for a system alert", Nullable: true},
+				"database_name":            {Type: "string", Description: "Database the alert concerns"},
+				"object_name":              {Type: "string", Description: "Database object the alert concerns"},
+				"probe_name":               {Type: "string", Description: "Probe whose data raised the alert"},
+				"metric_name":              {Type: "string", Description: "Metric that triggered the alert"},
+				"metric_value":             {Type: "number", Format: "double", Description: "Metric value when the alert was triggered or last updated"},
+				"metric_unit":              {Type: "string", Description: "Unit of the metric value, taken from the alert rule"},
+				"threshold_value":          {Type: "number", Format: "double", Description: "Threshold that was exceeded"},
+				"operator":                 {Type: "string", Description: "Comparison operator applied to the threshold"},
+				"severity":                 {Type: "string", Enum: []string{"critical", "warning", "info"}, Description: "Alert severity"},
+				"title":                    {Type: "string", Description: "Alert title"},
+				"description":              {Type: "string", Description: "Alert description, with any password masked"},
+				"correlation_id":           {Type: "string", Description: "Correlation identifier set by the alerter"},
+				"status":                   {Type: "string", Enum: []string{"active", "acknowledged", "cleared"}, Description: "Alert status"},
+				"triggered_at":             {Type: "string", Format: "date-time", Description: "When the alert was triggered"},
+				"cleared_at":               {Type: "string", Format: "date-time", Description: "When the alert was cleared"},
+				"last_updated":             {Type: "string", Format: "date-time", Description: "When the alert state was last updated by the alerter (severity changes, metric value updates, reactivation)"},
+				"anomaly_score":            {Type: "number", Format: "double", Description: "Anomaly score of an anomaly alert"},
+				"anomaly_details":          {Type: "string", Description: "JSON-encoded detail of how an anomaly alert was scored"},
+				"server_name":              {Type: "string", Description: "Server name; absent for a system alert"},
+				"acknowledged_at":          {Type: "string", Format: "date-time", Description: "When the alert was acknowledged"},
+				"acknowledged_by":          {Type: "string", Description: "Who acknowledged the alert"},
+				"ack_message":              {Type: "string", Description: "Acknowledgement message"},
+				"false_positive":           {Type: "boolean", Description: "Whether the acknowledgement marked the alert a false positive"},
+				"ai_analysis":              {Type: "string", Description: "Cached AI analysis report, with any password masked"},
+				"ai_analysis_metric_value": {Type: "number", Format: "double", Description: "Metric value the cached AI analysis was produced for"},
 			},
+			Required: []string{"id", "alert_type", "connection_id", "severity", "title", "description", "status", "triggered_at"},
 		},
 		"AlertListResult": {
 			Type: "object",
@@ -1083,6 +1112,16 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"default_enabled":   {Type: "boolean", Description: "Default enabled state"},
 			},
 		},
+		"AlertReasoningResponse": {
+			Type:     "object",
+			Required: []string{"alert_id", "status"},
+			Properties: map[string]*OpenAPISchema{
+				"alert_id":  {Type: "integer", Format: "int64", Description: "Alert ID"},
+				"status":    {Type: "string", Enum: []string{"available", "unavailable", "not_applicable"}, Description: "available when reasoning is returned; unavailable when it could not be generated now (no LLM configured, or the call failed) and a later request may succeed; not_applicable when the alert has no Tier 3 alert verdict to explain"},
+				"source":    {Type: "string", Enum: []string{"decision", "reasoning"}, Description: "The kind of model that made the Tier 3 verdict; omitted when not applicable"},
+				"reasoning": {Type: "string", Description: "Why the alert was raised; present only when status is available"},
+			},
+		},
 		"SaveAnalysisRequest": {
 			Type:     "object",
 			Required: []string{"alert_id", "analysis"},
@@ -1473,13 +1512,69 @@ func buildSchemas() map[string]*OpenAPISchema {
 						"named), one per metric per connection"},
 			},
 		},
-		"BaselinesResult": {
-			Type: "object",
+		"MetricBaseline": {
+			Type:        "object",
+			Description: "One stored metric_baselines row. Rows of different periods or databases are never averaged together.",
 			Properties: map[string]*OpenAPISchema{
-				"connection_id": {Type: "integer", Description: "Connection ID"},
-				"probe_name":    {Type: "string", Description: "Probe name"},
-				"baselines":     {Type: "object", Description: "Baseline values per metric", AdditionalProperties: &OpenAPISchema{Type: "object"}},
+				"metric":             {Type: "string", Description: "Metric name"},
+				"database_name":      {Type: "string", Description: "Database the row covers; null for a server-level metric", Nullable: true},
+				"period_type":        {Type: "string", Description: "Period the row covers", Enum: []string{"all", "hourly", "daily"}},
+				"hour_of_day":        {Type: "integer", Description: "UTC hour (0-23) of an hourly row; null otherwise", Nullable: true},
+				"day_of_week":        {Type: "integer", Description: "UTC weekday (Sunday = 0) of a daily row; null otherwise", Nullable: true},
+				"mean":               {Type: "number", Description: "Mean of the samples behind the row"},
+				"stddev":             {Type: "number", Description: "Standard deviation of the samples behind the row"},
+				"min":                {Type: "number", Description: "Smallest sample"},
+				"max":                {Type: "number", Description: "Largest sample"},
+				"p50":                {Type: "number", Description: "Not a percentile: the mean, kept for compatibility"},
+				"p95":                {Type: "number", Description: "Not a percentile: the approximation mean + 2 stddev, kept for compatibility"},
+				"p99":                {Type: "number", Description: "Not a percentile: the approximation mean + 3 stddev, kept for compatibility"},
+				"sample_count":       {Type: "integer", Description: "Number of raw samples behind the row"},
+				"earliest_sample_at": {Type: "string", Format: "date-time", Description: "Oldest sample behind the row; null when unknown", Nullable: true},
 			},
+		},
+		"ComparisonMetric": {
+			Type:        "object",
+			Description: "A baselined metric the anomaly comparison accepts",
+			Properties: map[string]*OpenAPISchema{
+				"name":         {Type: "string", Description: "Metric name, as used by alert rules and metric_baselines"},
+				"probe_name":   {Type: "string", Description: "Collector probe whose table the metric is read from"},
+				"per_database": {Type: "boolean", Description: "True when the metric is per database, so the comparison needs database_name"},
+			},
+			Required: []string{"name", "probe_name", "per_database"},
+		},
+		"AnomalyComparison": {
+			Type:        "object",
+			Description: "A metric's values against the band the alerter's Tier 1 anomaly detector scores them with",
+			Properties: map[string]*OpenAPISchema{
+				"metric":              {Type: "string", Description: "Metric name"},
+				"connection_id":       {Type: "integer", Description: "Connection ID"},
+				"database_name":       {Type: "string", Description: "Database of a per-database metric; null for a server-level metric", Nullable: true},
+				"model":               {Type: "string", Description: "Baseline model the band shows", Enum: []string{"as_scored", "daily", "hourly", "all"}},
+				"sensitivity":         {Type: "number", Description: "Band half-width in standard deviations used for outside"},
+				"default_sensitivity": {Type: "number", Description: "The scoring settings' default sensitivity"},
+				"scoring_source":      {Type: "string", Description: "alerter when the settings the alerter published were used; defaults when none could be read and the shipped defaults were used", Enum: []string{"alerter", "defaults"}},
+				"baselines_as_of":     {Type: "string", Format: "date-time", Description: "Most recent recalculation of the metric's baselines; null when there are none", Nullable: true},
+				"points":              {Type: "array", Items: &OpenAPISchema{Ref: "#/components/schemas/ComparisonPoint"}, Description: "At most buckets points in time order; each bucket keeps the sample with the largest absolute z-score, or the largest value when none is scored. Never null."},
+			},
+			Required: []string{"metric", "connection_id", "database_name", "model", "sensitivity", "default_sensitivity", "scoring_source", "baselines_as_of", "points"},
+		},
+		"ComparisonPoint": {
+			Type:        "object",
+			Description: "One sample scored against the baseline row the model selects at the sample's time; hourly and daily rows are keyed by UTC hour and weekday",
+			Properties: map[string]*OpenAPISchema{
+				"time":  {Type: "string", Format: "date-time", Description: "Sample time (UTC)"},
+				"value": {Type: "number", Description: "Sample value"},
+				// The values are listed in the description, not as an
+				// enum: OpenAPI 3.0 applies an enum to a nullable value
+				// too, so an enum without null would reject null.
+				"period_type": {Type: "string", Description: "Period of the baseline row applied (all, hourly or daily); null when no row applies", Nullable: true},
+				"mean":        {Type: "number", Description: "Baseline mean; null when no row applies", Nullable: true},
+				"stddev":      {Type: "number", Description: "Effective standard deviation, after the variance and metric floors, used as the z-score divisor; null when no row applies", Nullable: true},
+				"cold":        {Type: "boolean", Description: "True when the row shown has not passed the warmup gate (explicit models), or when rows apply to the sample but none is warm (as_scored); false when no row applies"},
+				"z_score":     {Type: "number", Description: "Clamped z-score; null when no row applies or the divisor is zero", Nullable: true},
+				"outside":     {Type: "boolean", Description: "True when the sample is scored, not cold, and outside the band; never true for a cold or unscored sample"},
+			},
+			Required: []string{"time", "value", "period_type", "mean", "stddev", "cold", "z_score", "outside"},
 		},
 		"PerfSummaryResponse": {
 			Type: "object",
@@ -1655,8 +1750,9 @@ func buildSchemas() map[string]*OpenAPISchema {
 		"OverviewResponse": {
 			Type: "object",
 			Properties: map[string]*OpenAPISchema{
-				"status":       {Type: "string", Description: "Overview status (ready, generating)"},
-				"summary":      {Type: "object", Description: "AI-generated summary", Nullable: true},
+				"status":       {Type: "string", Description: "Present only when no summary is available: generating (no summary yet), empty (the caller can see no connections in the scope) or error (generation failed)"},
+				"error":        {Type: "string", Description: "Generic failure message, present when status is error"},
+				"summary":      {Type: "string", Description: "AI-generated summary; null while a status is reported", Nullable: true},
 				"generated_at": {Type: "string", Format: "date-time", Description: "When the overview was generated"},
 			},
 		},
@@ -2134,7 +2230,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Put: &OpenAPIOperation{
 				Summary:     "Update connection cluster assignment",
-				Description: "Reassigns the connection to a different cluster or resets its membership source. Requires manage_connections permission.",
+				Description: "Reassigns the connection to a different cluster or resets its membership source. The change deletes every topology relationship that names the connection in any cluster other than its new one (all of them when it is unassigned). Requires manage_connections permission.",
 				OperationID: "updateConnectionCluster",
 				Tags:        []string{"Connections"},
 				Security:    bearerAuth,
@@ -2276,7 +2372,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Put: &OpenAPIOperation{
 				Summary:     "Update a cluster",
-				Description: "Updates cluster name, description, or group assignment. Also accepts the transient auto-detected IDs server-{id} and cluster-spock-{prefix}, with an optional auto_cluster_key that must name the same cluster. Requires manage_connections permission. A cluster or group the caller cannot see is answered with 404, as a missing one is; the default group is always writable.",
+				Description: "Updates cluster name, description, or group assignment. Also accepts the transient auto-detected IDs server-{id} and cluster-spock-{prefix}, with an optional auto_cluster_key that must name the same cluster. Requires manage_connections permission. A cluster or group the caller cannot see is answered with 404, as a missing one is; the default group is always writable. A change of group requires the caller to see every member connection of the cluster being moved.",
 				OperationID: "updateCluster",
 				Tags:        []string{"Clusters"},
 				Security:    bearerAuth,
@@ -2286,13 +2382,13 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("Cluster", "Updated cluster"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission, or the API token's connection scope does not cover the target, or the request changes the group of a cluster with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Cluster not found or not visible to the caller, or group not found or not visible to the caller"),
 				},
 			},
 			Delete: &OpenAPIOperation{
 				Summary:     "Delete a cluster",
-				Description: "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission. A cluster the caller cannot see is answered with 404, as a missing one is.",
+				Description: "Deletes a cluster. Manually created clusters are hard-deleted. Auto-detected clusters are soft-deleted by setting dismissed=true so they do not reappear in topology. This applies to persisted auto-detected clusters addressed by numeric ID and to transient auto-detected IDs (server-{id} or cluster-spock-{prefix}). Requires manage_connections permission, and the caller must see every member connection of the cluster. A cluster the caller cannot see is answered with 404, as a missing one is.",
 				OperationID: "deleteCluster",
 				Tags:        []string{"Clusters"},
 				Security:    bearerAuth,
@@ -2300,7 +2396,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"204": {Description: "Cluster deleted"},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission, or the API token's connection scope does not cover the target, or the cluster has a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Cluster not found, or not visible to the caller"),
 				},
 			},
@@ -2322,7 +2418,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Post: &OpenAPIOperation{
 				Summary:     "Add server to cluster",
-				Description: "Assigns a server connection to a cluster with an optional role. Requires manage_connections permission.",
+				Description: "Assigns a server connection to a cluster with an optional role. A connection moved from another cluster loses every topology relationship that names it outside this cluster. Requires manage_connections permission.",
 				OperationID: "addServerToCluster",
 				Tags:        []string{"Clusters"},
 				Security:    bearerAuth,
@@ -2399,7 +2495,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Delete: &OpenAPIOperation{
 				Summary:     "Delete a cluster group",
-				Description: "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
+				Description: "Deletes a cluster group. Requires manage_connections permission or ownership of the cluster group, and the caller must see every member connection of the group. A group the caller cannot see is answered with 404, as a missing one is. A group with no member connections is visible only to its owner and to callers who see every connection.",
 				OperationID: "deleteClusterGroup",
 				Tags:        []string{"Cluster Groups"},
 				Security:    bearerAuth,
@@ -2407,7 +2503,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"204": {Description: "Group deleted"},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission or ownership of the cluster group, or the API token's connection scope does not cover every connection"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission or ownership of the cluster group, or the API token's connection scope does not cover every connection, or the group has a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Group not found, or not visible to the caller"),
 				},
 			},
@@ -2464,11 +2560,14 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("alert_type", "Filter by alert type"),
 					queryParamString("start_time", "Filter by start time (RFC3339)"),
 					queryParamString("end_time", "Filter by end time (RFC3339)"),
+					queryParamString("active_start", "Keep only alerts not cleared before this time (RFC3339); with active_end, alerts active at some instant in the range"),
+					queryParamString("active_end", "Keep only alerts triggered at or before this time (RFC3339); with active_start, alerts active at some instant in the range"),
 					queryParamInt("limit", "Maximum number of results (default 100)"),
 					queryParamInt("offset", "Offset for pagination"),
 				},
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("AlertListResult", "List of alerts"),
+					"400": jsonResponse("ErrorResponse", "active_start is after active_end"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
 					"503": jsonResponse("ErrorResponse", "Datastore not configured"),
 				},
@@ -2587,7 +2686,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("StatusResponse", "Override saved"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Permission denied, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Permission denied, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 					"503": jsonResponse("ErrorResponse", "Datastore not configured"),
@@ -2607,7 +2706,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("StatusResponse", "Override deleted"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Permission denied, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Permission denied, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 					"503": jsonResponse("ErrorResponse", "Datastore not configured"),
@@ -2959,7 +3058,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/clusters/{id}/servers/{connectionId}": {
 			Delete: &OpenAPIOperation{
 				Summary:     "Remove server from cluster",
-				Description: "Removes a server connection from a cluster. Requires manage_connections permission.",
+				Description: "Removes a server connection from a cluster. Requires manage_connections permission. A connection the caller cannot see is answered with 404, as one that is not a member is.",
 				OperationID: "removeServerFromCluster",
 				Tags:        []string{"Clusters"},
 				Security:    bearerAuth,
@@ -2972,6 +3071,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
 					"403": jsonResponse("ErrorResponse", "Requires manage_connections permission, or the API token's connection scope does not cover the target"),
+					"404": jsonResponse("ErrorResponse", "Cluster not found or not visible to the caller, or connection not found in the cluster or not visible to the caller"),
 				},
 			},
 		},
@@ -3090,6 +3190,26 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 		},
 
+		// Alerts - Tier 3 reasoning
+		"/alerts/reasoning": {
+			Get: &OpenAPIOperation{
+				Summary:     "Get Tier 3 reasoning for alert",
+				Description: "Explains why an anomaly alert's Tier 3 classification raised it. For a verdict from a reasoning model, the model's stored reasoning is returned. A decision model returns a probability rather than text, so the first request for such an alert asks the configured LLM for an explanation, stores it on the alert and returns it; later requests return the stored text. Concurrent first requests share one LLM call. Generation failures are reported as status unavailable rather than as an error, so the request may be retried. Any caller who can see the alert may read, and so trigger, its reasoning; an alert the caller cannot see is answered with 404, exactly as a missing one",
+				OperationID: "getAlertReasoning",
+				Tags:        []string{"Alerts"},
+				Security:    bearerAuth,
+				Parameters:  []OpenAPIParameter{queryParamIntRequired("alert_id", "Alert ID")},
+				Responses: map[string]OpenAPIResponse{
+					"200": jsonResponse("AlertReasoningResponse", "Tier 3 reasoning, or why none is available"),
+					"400": jsonResponse("ErrorResponse", "Missing or invalid alert_id"),
+					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+					"404": jsonResponse("ErrorResponse", "Alert not found, or not visible to the caller"),
+					"405": {Description: "Method not allowed; the Allow header names GET"},
+					"500": jsonResponse("ErrorResponse", "Failed to load the alert"),
+				},
+			},
+		},
+
 		// Alert Rules
 		"/alert-rules": {
 			Get: &OpenAPIOperation{
@@ -3131,7 +3251,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("AlertRule", "Updated alert rule"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_alert_rules permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_alert_rules permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 					"404": jsonResponse("ErrorResponse", "Alert rule not found"),
 				},
 			},
@@ -3170,7 +3290,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"201": jsonResponse("Blackout", "Blackout created"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "The target connection, cluster or group was not found or is not visible to the caller"),
 				},
 			},
 		},
@@ -3186,7 +3307,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("Blackout", "Blackout details"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"404": jsonResponse("ErrorResponse", "Blackout not found"),
+					"404": jsonResponse("ErrorResponse", "Blackout not found, or its target is not visible to the caller"),
 				},
 			},
 			Put: &OpenAPIOperation{
@@ -3201,8 +3322,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("Blackout", "Updated blackout"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
-					"404": jsonResponse("ErrorResponse", "Blackout not found"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "Blackout not found, or its target is not visible to the caller"),
 				},
 			},
 			Delete: &OpenAPIOperation{
@@ -3220,8 +3341,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
-					"404": jsonResponse("ErrorResponse", "Blackout not found"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "Blackout not found, or its target is not visible to the caller"),
 				},
 			},
 		},
@@ -3237,8 +3358,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("Blackout", "Stopped blackout"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
-					"404": jsonResponse("ErrorResponse", "Blackout not found"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "Blackout not found, or its target is not visible to the caller"),
 				},
 			},
 		},
@@ -3276,7 +3397,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"201": jsonResponse("BlackoutSchedule", "Schedule created"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "The target connection, cluster or group was not found or is not visible to the caller"),
 				},
 			},
 		},
@@ -3292,7 +3414,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("BlackoutSchedule", "Schedule details"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"404": jsonResponse("ErrorResponse", "Schedule not found"),
+					"404": jsonResponse("ErrorResponse", "Schedule not found, or its target is not visible to the caller"),
 				},
 			},
 			Put: &OpenAPIOperation{
@@ -3307,8 +3429,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("BlackoutSchedule", "Updated schedule"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
-					"404": jsonResponse("ErrorResponse", "Schedule not found"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "Schedule not found, or its current target is not visible to the caller, or the new target connection, cluster or group was not found or is not visible to the caller"),
 				},
 			},
 			Delete: &OpenAPIOperation{
@@ -3326,8 +3448,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target"),
-					"404": jsonResponse("ErrorResponse", "Schedule not found"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_blackouts permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the target is the whole estate and the caller cannot see every connection"),
+					"404": jsonResponse("ErrorResponse", "Schedule not found, or its target is not visible to the caller"),
 				},
 			},
 		},
@@ -3367,7 +3489,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Put: &OpenAPIOperation{
 				Summary:     "Update probe configuration",
-				Description: "Updates a probe configuration. Requires manage_probes permission. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does, before the request body is read.",
+				Description: "Updates a probe configuration. Requires manage_probes permission. A configuration scoped to a connection, cluster or group the caller cannot see answers 404, as a missing one does, before the request body is read. Changing a configuration scoped to a connection, cluster or group marks it as an explicit override, which the collector no longer brings in step with the parent defaults.",
 				OperationID: "updateProbeConfig",
 				Tags:        []string{"Probe Configuration"},
 				Security:    bearerAuth,
@@ -3377,7 +3499,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("ProbeConfig", "Updated probe configuration"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see, or the config is global and the caller cannot see every connection"),
 					"404": jsonResponse("ErrorResponse", "Probe config not found or not visible to the caller"),
 				},
 			},
@@ -3425,7 +3547,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					},
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 				},
@@ -3449,7 +3571,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_probes permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 				},
@@ -3480,7 +3602,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"201": jsonResponse("NotificationChannel", "Channel created"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 				},
 			},
 		},
@@ -3511,7 +3633,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("NotificationChannel", "Updated channel"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 					"404": jsonResponse("ErrorResponse", "Channel not found"),
 				},
 			},
@@ -3530,7 +3652,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 					"404": jsonResponse("ErrorResponse", "Channel not found"),
 				},
 			},
@@ -3552,9 +3674,12 @@ func buildPaths() map[string]OpenAPIPathItem {
 							"application/json": {Schema: &OpenAPISchema{Type: "object", Properties: map[string]*OpenAPISchema{"status": {Type: "string"}}}},
 						},
 					},
+					"400": jsonResponse("ErrorResponse", "Invalid request body, channel incompletely configured or of an unsupported type, or the delivery host or a resolved address is refused"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
 					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission"),
 					"404": jsonResponse("ErrorResponse", "Channel not found"),
+					"500": jsonResponse("ErrorResponse", "Failed to fetch the notification channel"),
+					"502": jsonResponse("ErrorResponse", "The test notification could not be delivered"),
 				},
 			},
 		},
@@ -3585,7 +3710,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"201": jsonResponse("EmailRecipient", "Recipient added"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 				},
 			},
 		},
@@ -3606,7 +3731,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"200": jsonResponse("EmailRecipient", "Updated recipient"),
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 				},
 			},
 			Delete: &OpenAPIOperation{
@@ -3627,7 +3752,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the caller cannot see every connection"),
 				},
 			},
 		},
@@ -3674,7 +3799,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					},
 					"400": jsonResponse("ErrorResponse", "Invalid request"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 				},
@@ -3698,7 +3823,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_notification_channels permission, or the API token's connection scope does not cover the target, or the target is a cluster or group with a member connection the caller cannot see"),
 					"404": jsonResponse("ErrorResponse", "Scope not found, or not visible to the caller"),
 					"500": jsonResponse("ErrorResponse", "Failed to check scope visibility"),
 				},
@@ -3767,6 +3892,17 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("index_name", "Filter by index name"),
 					queryParamString("mount_point", "Filter by filesystem mount point"),
 					queryParamString("queryid", "Filter by pg_stat_statements query ID"),
+					queryParamString("statement_database_name",
+						"pg_stat_statements only, with exactly one "+
+							"connection: keep the rows of statements that "+
+							"ran in this database. database_name on that "+
+							"probe names the database the statistics were "+
+							"collected through, which carries every "+
+							"database's statements, so this is the filter "+
+							"that matches a Top Queries row. A statement "+
+							"whose database ID no longer resolves to a name "+
+							"is attributed to the database it was collected "+
+							"through, as Top Queries does"),
 					queryParamInt("buckets", "Number of time buckets, "+
 						"1 to 500 (default 150). The count is clamped so "+
 						"that no bucket is narrower than the probe's "+
@@ -3804,19 +3940,74 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/metrics/baselines": {
 			Get: &OpenAPIOperation{
 				Summary:     "Get metric baselines",
-				Description: "Returns baseline values for metrics on a specific connection",
+				Description: "Returns the stored baseline rows of one period type for a connection's metrics, one row per metric, database and period key, exactly as the alerter computed them; rows are never averaged across periods or databases",
 				OperationID: "getMetricBaselines",
 				Tags:        []string{"Metrics"},
 				Security:    bearerAuth,
 				Parameters: []OpenAPIParameter{
 					queryParamIntRequired("connection_id", "Connection ID"),
-					queryParamStringRequired("probe_name", "Probe name"),
+					queryParamStringRequired("probe_name", "Probe name; only metrics named after it with a dot (probe_name.column) are returned"),
 					queryParamString("metrics", "Comma-separated metric names"),
+					queryParamEnum("period_type", "Period type to return (default all): all is the whole lookback window, hourly one row per UTC hour of day, daily one row per UTC weekday", []string{"all", "hourly", "daily"}),
+					queryParamString("database_name", "Return only this database's rows, which excludes server-level metrics; when omitted, the rows for every database and the server-level rows are returned, each tagged with database_name"),
 				},
 				Responses: map[string]OpenAPIResponse{
-					"200": jsonResponse("BaselinesResult", "Baseline values"),
+					"200": jsonArrayResponse("MetricBaseline", "Baseline rows"),
 					"400": jsonResponse("ErrorResponse", "Invalid query parameters"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+					"403": jsonResponse("ErrorResponse", "Permission denied"),
+					"500": jsonResponse("ErrorResponse", "Failed to query metric baselines"),
+				},
+			},
+		},
+
+		"/metrics/anomaly-comparison/metrics": {
+			Get: &OpenAPIOperation{
+				Summary:     "List anomaly comparison metrics",
+				Description: "Returns every baselined metric, sorted by name, with whether it is per database",
+				OperationID: "listAnomalyComparisonMetrics",
+				Tags:        []string{"Metrics"},
+				Security:    bearerAuth,
+				Responses: map[string]OpenAPIResponse{
+					"200": jsonArrayResponse("ComparisonMetric", "Baselined metrics"),
+					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+				},
+			},
+		},
+
+		"/metrics/anomaly-comparison": {
+			Get: &OpenAPIOperation{
+				Summary:     "Compare a metric with its anomaly baselines",
+				Description: "Returns a metric's values on one connection over a time window, each scored against the baseline row and Tier 1 scoring settings the alerter uses, bucketed so that no deviation is averaged away",
+				OperationID: "getAnomalyComparison",
+				Tags:        []string{"Metrics"},
+				Security:    bearerAuth,
+				Parameters: []OpenAPIParameter{
+					queryParamIntRequired("connection_id", "Connection ID"),
+					queryParamStringRequired("metric", "Baselined metric name, as listed by /metrics/anomaly-comparison/metrics"),
+					queryParamString("database_name", "Database; required for a per-database metric and rejected for a server-level one"),
+					queryParamString("time_range",
+						"Time range (1h, 6h, 24h, 7d, 30d, custom; default 24h); custom requires time_start and time_end"),
+					queryParamString("time_start",
+						"Window start as an RFC 3339 timestamp; required when time_range is custom"),
+					queryParamString("time_end",
+						"Window end as an RFC 3339 timestamp; required when time_range is custom"),
+					queryParamEnum("model", "Baseline model (default as_scored): as_scored applies the row the alerter would score each sample against; the others show that period's row whether or not it is warm",
+						[]string{"as_scored", "daily", "hourly", "all"}),
+					{
+						Name:        "sensitivity",
+						In:          "query",
+						Description: "Band half-width in standard deviations, greater than 0 and at most 10 (default: the scoring settings' default sensitivity)",
+						Schema:      &OpenAPISchema{Type: "number"},
+					},
+					queryParamInt("buckets", "Maximum number of points, 1 to 500 (default 300)"),
+				},
+				Responses: map[string]OpenAPIResponse{
+					"200": jsonResponse("AnomalyComparison", "Anomaly comparison"),
+					"400": jsonResponse("ErrorResponse", "Invalid query parameters, an unknown metric, or a database_name that does not match the metric's scope"),
+					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+					"403": jsonResponse("ErrorResponse", "Permission denied"),
+					"500": jsonResponse("ErrorResponse", "Failed to load the comparison"),
 				},
 			},
 		},
@@ -3877,7 +4068,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/metrics/top-queries": {
 			Get: &OpenAPIOperation{
 				Summary:     "Get top queries",
-				Description: "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. A statement with no executions in the window is not reported. The query text is cut to 65,536 characters, and passwords in known forms in it are masked as ******** on a best-effort basis; a password in another form is returned as stored",
+				Description: "Returns the top queries by execution time, calls, or other metrics over the requested time range. The counters are cumulative in pg_stat_statements, so calls, rows, total_exec_time and the shared block counts are the summed differences between consecutive samples in the window, and mean_exec_time is derived from those sums; min_exec_time and max_exec_time remain lifetime values taken from the latest sample in the window. Each row covers one statement in one database: a statement run in several databases, such as BEGIN, is reported once for each database, with that database's figures only, and the database_name filter selects one of those rows. A statement with no executions in the window is not reported. The query text is cut to 65,536 characters, and passwords in known forms in it are masked as ******** on a best-effort basis; a password in another form is returned as stored",
 				OperationID: "getTopQueries",
 				Tags:        []string{"Metrics"},
 				Security:    bearerAuth,
@@ -3889,6 +4080,11 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("order", "Sort order (asc or desc)"),
 					queryParamString("queryid", "Filter by specific query ID"),
 					queryParamString("database_name", "Filter by exact database name"),
+					queryParamString("query_text",
+						"Keep only queries whose text contains this term, ignoring case, as a plain substring: % and _ match themselves rather than acting as wildcards. "+
+							"The term is matched against the query text with passwords in known forms already masked, so a masked password cannot be searched for. "+
+							"Empty or absent applies no filter; a term longer than 1000 characters, or one that is not valid UTF-8 or contains a NUL character, is rejected with status 400. "+
+							"X-Total-Count and paging reflect the filtered set"),
 					queryParamBool("exclude_collector",
 						"Exclude Workbench-internal queries, including "+
 							"collector probe queries and the collector's "+
@@ -3978,7 +4174,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("database_name", "Filter by database name"),
 					queryParamString("exclude_schemas", "Comma-separated schema names to exclude (probes with a schemaname column only; 'none' excludes nothing)"),
 					queryParamBool("exclude_system_schemas", "Exclude pg_catalog, information_schema and pg_toast* schemas, as pg_stat_user_tables does (probes with a schemaname column only)"),
-					queryParamString("order_by", "Column to sort by (default: the first entity key column that can be sorted on); the setting, reset_val and boot_val columns of pg_settings are refused"),
+					queryParamString("order_by", "Column to sort by (default: the first entity key column that can be sorted on); the setting, reset_val and boot_val columns of pg_settings are refused. On a probe with n_live_tup and n_dead_tup columns, dead_tuple_ratio sorts by n_dead_tup / (n_live_tup + n_dead_tup), counting a table with no tuples as 0, then by n_dead_tup"),
 					queryParamString("order", "Sort order: asc or desc (default: desc)"),
 					queryParamInt("limit", "Maximum rows to return (default 20, max 100)"),
 				},
@@ -4001,14 +4197,18 @@ func buildPaths() map[string]OpenAPIPathItem {
 				Security:    bearerAuth,
 				Parameters: []OpenAPIParameter{
 					queryParamBool("refresh", "Force regeneration of the overview"),
-					queryParamString("connection_ids", "Comma-separated connection IDs"),
-					queryParamString("scope_type", "Scope type (estate, group, cluster, server)"),
+					queryParamString("connection_ids", overviewConnectionIDsParam),
+					queryParamString("scope_type", "Scope type (server, cluster, group)"),
 					queryParamString("scope_id", "Scope entity ID"),
-					queryParamString("scope_name", "Scope display name"),
+					queryParamString("scope_name", overviewScopeNameParam),
 				},
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("OverviewResponse", "Estate overview"),
+					"400": jsonResponse("ErrorResponse", overviewBadRequest),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+					"404": jsonResponse("ErrorResponse", overviewNotFound),
+					"429": overviewRateLimitedResponse(),
+					"500": jsonResponse("ErrorResponse", "Connection visibility could not be resolved, or a scoped or connections summary could not be generated"),
 				},
 			},
 		},
@@ -4016,14 +4216,15 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/overview/stream": {
 			Get: &OpenAPIOperation{
 				Summary:     "Stream overview generation",
-				Description: "Streams overview generation progress via Server-Sent Events (SSE)",
+				Description: "Streams overviews via Server-Sent Events (SSE). Each overview event carries an OverviewResponse payload; every stream opens with the cached summary or, when none is fresh, a generating notice (the estate-wide stream sends an error notice instead once its first refresh has failed), a scoped stream then sends its summary, or an error notice, once it is ready, and a stream over no visible connections opens with an empty notice. Status notices carry no event id",
 				OperationID: "streamOverview",
 				Tags:        []string{"Overview"},
 				Security:    bearerAuth,
 				Parameters: []OpenAPIParameter{
-					queryParamString("connection_ids", "Comma-separated connection IDs"),
-					queryParamString("scope_type", "Scope type (estate, group, cluster, server)"),
+					queryParamString("connection_ids", overviewConnectionIDsParam),
+					queryParamString("scope_type", "Scope type (server, cluster, group)"),
 					queryParamString("scope_id", "Scope entity ID"),
+					queryParamString("scope_name", overviewScopeNameParam),
 				},
 				Responses: map[string]OpenAPIResponse{
 					"200": {
@@ -4032,7 +4233,11 @@ func buildPaths() map[string]OpenAPIPathItem {
 							"text/event-stream": {Schema: &OpenAPISchema{Type: "string", Description: "Server-Sent Events stream"}},
 						},
 					},
+					"400": jsonResponse("ErrorResponse", overviewBadRequest),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
+					"404": jsonResponse("ErrorResponse", overviewNotFound),
+					"429": overviewRateLimitedResponse(),
+					"500": jsonResponse("ErrorResponse", "Connection visibility could not be resolved, or the server does not support streaming"),
 				},
 			},
 		},
@@ -4078,7 +4283,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 			},
 			Patch: &OpenAPIOperation{
 				Summary:     "Update memory pin status",
-				Description: "Updates the pinned status of a memory",
+				Description: "Updates the pinned status of the caller's own memory, or of a system-scoped memory when the caller holds the store_system_memory permission",
 				OperationID: "updateMemoryPinned",
 				Tags:        []string{"Memory"},
 				Security:    bearerAuth,
@@ -4114,7 +4319,8 @@ func buildPaths() map[string]OpenAPIPathItem {
 						},
 					},
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"404": jsonResponse("ErrorResponse", "Memory not found"),
+					"403": jsonResponse("ErrorResponse", "Permission denied: a system-scoped memory requires the store_system_memory permission"),
+					"404": jsonResponse("ErrorResponse", "Memory not found or not accessible"),
 				},
 			},
 		},
@@ -4621,7 +4827,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 					"201": jsonResponse("TokenCreateResponse", "Token created with raw value"),
 					"400": jsonResponse("ErrorResponse", "Invalid request body or token name"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
-					"403": jsonResponse("ErrorResponse", "Requires manage_token_scopes permission; a caller who is not a superuser naming any owner but itself, or an owner that does not exist, is refused; or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session"),
+					"403": jsonResponse("ErrorResponse", "Requires manage_token_scopes permission; a caller who is not a superuser naming any owner but itself, or an owner that does not exist, is refused; or the new token owner's access exceeds the API token's access (its owner's privileges narrowed by its scope); a token for a superuser needs a superuser's token unrestricted in every scope kind, or a superuser's session; or the owner signs in through an identity provider while http.auth.oidc.allow_api_tokens is off"),
 					"500": jsonResponse("ErrorResponse", "Failed to create token, including when the owner could not be read; \"Failed to get user\" when the owner could not be looked up for a caller who is not a superuser"),
 				},
 			},
@@ -4795,6 +5001,24 @@ func jsonArrayResponseWithHeaders(
 	resp := jsonArrayResponse(itemSchemaRef, description)
 	resp.Headers = headers
 	return resp
+}
+
+// overviewRateLimitedResponse documents the plain-text 429 response the
+// overview endpoints return when the caller has used up their summary
+// generations and no cached summary exists for the scope.
+func overviewRateLimitedResponse() OpenAPIResponse {
+	return OpenAPIResponse{
+		Description: "Generation limit reached and no cached summary exists",
+		Headers: map[string]OpenAPIHeader{
+			"Retry-After": {
+				Description: "Seconds to wait before trying again",
+				Schema:      &OpenAPISchema{Type: "integer"},
+			},
+		},
+		Content: map[string]OpenAPIMediaType{
+			"text/plain": {Schema: &OpenAPISchema{Type: "string"}},
+		},
+	}
 }
 
 // totalCountHeader documents the X-Total-Count response header carrying the

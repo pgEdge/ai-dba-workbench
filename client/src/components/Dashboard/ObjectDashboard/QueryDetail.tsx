@@ -15,14 +15,15 @@ import Typography from '@mui/material/Typography';
 import CircularProgress from '@mui/material/CircularProgress';
 import IconButton from '@mui/material/IconButton';
 import Skeleton from '@mui/material/Skeleton';
-import { alpha, Paper, Collapse, Tooltip, useTheme } from '@mui/material';
-import {
-    AutoAwesome as SparkleIcon,
-    ExpandMore as ExpandMoreIcon,
-    ExpandLess as ExpandLessIcon,
-    Psychology as PsychologyIcon,
-    Refresh as RefreshIcon,
-} from '@mui/icons-material';
+import Paper from '@mui/material/Paper';
+import Collapse from '@mui/material/Collapse';
+import Tooltip from '@mui/material/Tooltip';
+import { alpha, useTheme } from '@mui/material/styles';
+import SparkleIcon from '@mui/icons-material/AutoAwesome';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import ExpandLessIcon from '@mui/icons-material/ExpandLess';
+import PsychologyIcon from '@mui/icons-material/Psychology';
+import RefreshIcon from '@mui/icons-material/Refresh';
 import { useAuth } from '../../../contexts/useAuth';
 import { useAICapabilities } from '../../../contexts/useAICapabilities';
 import { apiFetch } from '../../../utils/apiClient';
@@ -261,6 +262,15 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             queryid: objectName,
             limit: '1',
         });
+        /*
+         * The top-queries endpoint reports a statement once per
+         * database it ran in, so the request names the database the
+         * overlay was opened for; without it, the single row returned
+         * would be whichever database's figures sort first.
+         */
+        if (databaseName) {
+            params.set('database_name', databaseName);
+        }
         appendTimeRangeParams(params, selectedWindow);
 
         const url = `/api/v1/metrics/top-queries?${params.toString()}`;
@@ -313,7 +323,7 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             }
         }
     }, [
-        user, connectionId, objectName,
+        user, connectionId, databaseName, objectName,
         selectedRange, customStart, customEnd,
     ]);
 
@@ -337,6 +347,10 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
     // which are keyed by the database the statistics were collected
     // through rather than by the statement's own database, so they
     // filter on the former whenever the server reports it.
+    // Every probing database carries every database's counters for the
+    // statement, so the charts also name the statement's own database,
+    // the one the summary above them is scoped to; without it they would
+    // add up the statement's runs in every database.
     const chartDatabaseName =
         queryData?.sample_database_name || databaseName;
 
@@ -348,6 +362,7 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
                 probeName: 'pg_stat_statements',
                 connectionId,
                 databaseName: chartDatabaseName,
+                statementDatabaseName: databaseName,
                 queryId: queryData.queryid,
                 timeRange: timeRange.range,
                 buckets: CHART_BUCKETS,
@@ -360,8 +375,8 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             };
         },
         [
-            connectionId, chartDatabaseName, timeRange.range,
-            queryData?.queryid,
+            connectionId, chartDatabaseName, databaseName,
+            timeRange.range, queryData?.queryid,
         ]
     );
 
@@ -373,6 +388,7 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
                 probeName: 'pg_stat_statements',
                 connectionId,
                 databaseName: chartDatabaseName,
+                statementDatabaseName: databaseName,
                 queryId: queryData.queryid,
                 timeRange: timeRange.range,
                 buckets: CHART_BUCKETS,
@@ -381,8 +397,8 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             };
         },
         [
-            connectionId, chartDatabaseName, timeRange.range,
-            queryData?.queryid,
+            connectionId, chartDatabaseName, databaseName,
+            timeRange.range, queryData?.queryid,
         ]
     );
 

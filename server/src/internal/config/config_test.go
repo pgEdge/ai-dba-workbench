@@ -23,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pgedge/ai-workbench/pkg/fileutil"
+	"github.com/pgedge/ai-workbench/pkg/llmsettings"
 	"gopkg.in/yaml.v3"
 )
 
@@ -203,6 +204,33 @@ func TestBuildConnectionStringRoundTrip(t *testing.T) {
 			// is safe to run without a database.
 			if _, err := pgconn.ParseConfig(dsn); err != nil {
 				t.Errorf("pgconn.ParseConfig(%q) returned error: %v", dsn, err)
+			}
+		})
+	}
+}
+
+// TestBuildConnectionStringDatabaseNameRoundTrip confirms that a
+// database name with characters that are significant in a URI reaches
+// pgx intact. pgx parses URIs as libpq does since v5.12, so an
+// unescaped interior space is a parse error and '?' starts the query.
+func TestBuildConnectionStringDatabaseNameRoundTrip(t *testing.T) {
+	for _, name := range []string{"production", "my db", "a?b", "a+b", "a/b", "a%b"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := DatabaseConfig{
+				User:     "admin",
+				Host:     "db.example.com",
+				Port:     5432,
+				Database: name,
+				SSLMode:  "require",
+			}
+
+			dsn := cfg.BuildConnectionString()
+			parsed, err := pgconn.ParseConfig(dsn)
+			if err != nil {
+				t.Fatalf("pgconn.ParseConfig(%q) returned error: %v", dsn, err)
+			}
+			if parsed.Database != name {
+				t.Errorf("database = %q, want %q (dsn=%q)", parsed.Database, name, dsn)
 			}
 		})
 	}
@@ -2434,6 +2462,11 @@ func TestMergeConfigOverridesEveryField(t *testing.T) {
 			TemperaturePtr:          float64Ptr(0.5),
 			TimeoutSeconds:          99,
 			CompactToolDescriptions: "always",
+			RequestSettings: llmsettings.Settings{
+				ReasoningEffort: "high",
+				PromptCaching:   "auto",
+				ExtraBody:       map[string]any{"k": "v"},
+			},
 		},
 		Knowledgebase: KnowledgebaseConfig{
 			Enabled:                   true,
@@ -2529,6 +2562,9 @@ func TestMergeConfigOverridesEveryField(t *testing.T) {
 		{"llm max iterations", dest.LLM.MaxIterations, 7},
 		{"llm timeout", dest.LLM.TimeoutSeconds, 99},
 		{"llm compact tool descriptions", dest.LLM.CompactToolDescriptions, "always"},
+		{"llm reasoning effort", dest.LLM.RequestSettings.ReasoningEffort, "high"},
+		{"llm prompt caching", dest.LLM.RequestSettings.PromptCaching, "auto"},
+		{"llm extra body", dest.LLM.RequestSettings.ExtraBody["k"], "v"},
 		{"kb path", dest.Knowledgebase.DatabasePath, "/tmp/kb.db"},
 		{"kb provider", dest.Knowledgebase.EmbeddingProvider, "openai"},
 		{"kb model", dest.Knowledgebase.EmbeddingModel, "text-embedding-3-small"},
@@ -2741,6 +2777,108 @@ func TestMergeConfigMergesEveryToolsField(t *testing.T) {
 	}
 }
 
+// TestMergeConfigMergesEveryField is the structural guard against any
+// field being added to Config, or to a struct beneath it, without a
+// matching merge in mergeConfig. That is how the six llm custom header
+// maps came to be read from the configuration file and then silently
+// discarded (issue #754), and how six tools became unconfigurable before
+// them. It walks Config by reflection, gives every exported leaf field on
+// the source a distinct non-zero value, merges onto the defaults, and
+// names every field whose value did not arrive.
+func TestMergeConfigMergesEveryField(t *testing.T) {
+	src := &Config{}
+	counter := 0
+	fillMergeTestValue(t, reflect.ValueOf(src).Elem(), "Config", &counter)
+
+	dest := defaultConfig()
+	mergeConfig(dest, src)
+
+	var unmerged []string
+	compareMergedValue(reflect.ValueOf(dest).Elem(), reflect.ValueOf(src).Elem(),
+		"Config", &unmerged)
+	if len(unmerged) > 0 {
+		t.Fatalf("mergeConfig did not merge these fields: %s; add a merge "+
+			"for each in mergeConfig", strings.Join(unmerged, ", "))
+	}
+}
+
+// fillMergeTestValue sets v, and every exported field beneath it, to a
+// non-zero value that differs from every other field's, so that a field
+// left at its default by mergeConfig cannot match the source by chance.
+// It fails the test on a kind it does not know how to fill, so a field of
+// a new type forces this helper to be extended rather than skipped.
+func fillMergeTestValue(t *testing.T, v reflect.Value, path string, counter *int) {
+	t.Helper()
+	*counter++
+	n := *counter
+	switch v.Kind() {
+	case reflect.Struct:
+		typ := v.Type()
+		for i := 0; i < typ.NumField(); i++ {
+			if !typ.Field(i).IsExported() {
+				continue
+			}
+			fillMergeTestValue(t, v.Field(i), path+"."+typ.Field(i).Name, counter)
+		}
+	case reflect.Pointer:
+		elem := reflect.New(v.Type().Elem())
+		fillMergeTestValue(t, elem.Elem(), path, counter)
+		v.Set(elem)
+	case reflect.String:
+		v.SetString(fmt.Sprintf("merge-test-%d", n))
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(int64(100000 + n))
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(float64(n) + 0.25)
+	case reflect.Slice:
+		s := reflect.MakeSlice(v.Type(), 1, 1)
+		fillMergeTestValue(t, s.Index(0), path+"[0]", counter)
+		v.Set(s)
+	case reflect.Map:
+		m := reflect.MakeMap(v.Type())
+		key := reflect.New(v.Type().Key()).Elem()
+		fillMergeTestValue(t, key, path+"[key]", counter)
+		val := reflect.New(v.Type().Elem()).Elem()
+		fillMergeTestValue(t, val, path+"[value]", counter)
+		m.SetMapIndex(key, val)
+		v.Set(m)
+	case reflect.Interface:
+		v.Set(reflect.ValueOf(fmt.Sprintf("merge-test-%d", n)))
+	default:
+		t.Fatalf("%s has kind %s, which fillMergeTestValue cannot fill; "+
+			"extend it to cover this field", path, v.Kind())
+	}
+}
+
+// compareMergedValue records path in unmerged when dest does not hold
+// the value src set. Structs are walked field by field; pointers must be
+// the very pointer the source held, since mergeConfig copies pointers
+// rather than their targets, and a default pointing at an equal value
+// would otherwise hide a missing merge.
+func compareMergedValue(dest, src reflect.Value, path string, unmerged *[]string) {
+	switch src.Kind() {
+	case reflect.Struct:
+		typ := src.Type()
+		for i := 0; i < typ.NumField(); i++ {
+			if !typ.Field(i).IsExported() {
+				continue
+			}
+			compareMergedValue(dest.Field(i), src.Field(i),
+				path+"."+typ.Field(i).Name, unmerged)
+		}
+	case reflect.Pointer:
+		if dest.Pointer() != src.Pointer() {
+			*unmerged = append(*unmerged, path)
+		}
+	default:
+		if !reflect.DeepEqual(dest.Interface(), src.Interface()) {
+			*unmerged = append(*unmerged, path)
+		}
+	}
+}
+
 // TestToolsConfig_IsToolEnabledHonoursEveryField is the companion guard to
 // TestMergeConfigMergesEveryToolsField: every *bool on ToolsConfig must
 // have an IsToolEnabled case keyed on its yaml tag, so that a newly added
@@ -2805,5 +2943,74 @@ func TestToolsConfig_IsToolEnabledBlackoutsAndRequiredTestQuery(t *testing.T) {
 	}
 	if fromFile.Builtins.Tools.IsToolEnabled("get_blackouts") {
 		t.Error("IsToolEnabled(\"get_blackouts\") = true after get_blackouts: false in YAML, want false")
+	}
+}
+
+// TestLLMRequestSettingsFromYAML loads reasoning_effort, prompt_caching
+// and extra_body from the llm section and checks that a value the
+// library would refuse stops the configuration from loading.
+func TestLLMRequestSettingsFromYAML(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "valid settings",
+			yaml: "llm:\n    reasoning_effort: low\n    prompt_caching: auto\n" +
+				"    extra_body:\n        providerOptions:\n            gateway:\n                caching: auto\n",
+		},
+		{
+			name:    "unknown reasoning effort",
+			yaml:    "llm:\n    reasoning_effort: turbo\n",
+			wantErr: "llm.reasoning_effort must be one of",
+		},
+		{
+			name:    "unknown prompt caching",
+			yaml:    "llm:\n    prompt_caching: on\n",
+			wantErr: "llm.prompt_caching must be auto, off or empty",
+		},
+		{
+			name:    "stream in extra body",
+			yaml:    "llm:\n    extra_body:\n        stream: false\n",
+			wantErr: "llm.extra_body must not set stream",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := writeTempConfig(t, tt.yaml)
+			cfg, err := LoadConfig(configPath, CLIFlags{ConfigFileSet: true, ConfigFile: configPath})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("LoadConfig() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			got := cfg.LLM.RequestSettings
+			if got.ReasoningEffort != "low" || got.PromptCaching != "auto" {
+				t.Errorf("settings = %+v, want low and auto", got)
+			}
+			gateway, ok := got.ExtraBody["providerOptions"].(map[string]any)["gateway"].(map[string]any)
+			if !ok || gateway["caching"] != "auto" {
+				t.Errorf("extra_body = %v, want providerOptions.gateway.caching auto", got.ExtraBody)
+			}
+		})
+	}
+}
+
+// TestLLMRequestSettingsDefaultToUnset checks that a configuration
+// without the new keys leaves every request as it was before them.
+func TestLLMRequestSettingsDefaultToUnset(t *testing.T) {
+	configPath := writeTempConfig(t, "llm:\n    max_tokens: 100\n")
+	cfg, err := LoadConfig(configPath, CLIFlags{ConfigFileSet: true, ConfigFile: configPath})
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	got := cfg.LLM.RequestSettings
+	if got.ReasoningEffort != "" || got.PromptCaching != "" || got.ExtraBody != nil {
+		t.Errorf("settings = %+v, want all unset", got)
 	}
 }

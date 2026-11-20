@@ -1,4 +1,4 @@
-# Token Management
+# Managing Tokens
 
 The Workbench uses two kinds of tokens:
 
@@ -8,6 +8,10 @@ The Workbench uses two kinds of tokens:
 - An *API token* is a long-lived credential created explicitly via the CLI or
   the Workbench console; used for machine-to-machine access by service accounts
   or regular users. A service account may only authenticate with a token.
+
+A user who signs in through an identity provider gets a session that lasts as
+long as the provider's ID token instead, and by default cannot own API tokens
+at all; see [API Tokens and Federated Users](sso.md#api-tokens-and-federated-users).
 
 A token's scope restricts it to a subset of the owning user's permissions. A
 token without scope restrictions inherits the full access of the owner. A
@@ -67,7 +71,12 @@ notification channel, that creates a connection or a cluster, that creates,
 changes or deletes a cluster group, or that alters a cluster's definition or
 relationships, needs a connection scope that covers every connection at
 `read_write`. A connection or cluster group that a token creates is owned by
-the token's owner.
+the token's owner. A change to an override, a blackout or a blackout
+schedule on a cluster or a group also requires the token's owner to see every
+connection in that cluster or group, and a change to an estate-wide blackout
+or schedule, an alert rule, a global probe configuration or a notification
+channel requires the owner to see every connection, as described in
+[Administrative Permissions](permission_mgmt.md#administrative-permissions).
 
 A `read` entry in the connection scope means read-only access to the monitored
 server itself, so it still lets a token make changes that only record Workbench
@@ -181,6 +190,17 @@ Provide the following information in the `Create token` dialog:
 The `Create` button is disabled until both the `Name` and `Owner` fields are
 completed; select `Create` to create the described token.
 
+!!! note
+
+    While `allow_api_tokens` is off, a user who signs in through an
+    identity provider cannot own a token. For such a user, the Tokens
+    page hides the `+ Create Token` button and displays the message
+    "API tokens are disabled for federated logins in this installation.
+    Contact your system administrator." A superuser who signs in through
+    the provider keeps the button, but the `Owner` drop-down omits their
+    own account. See
+    [API Tokens and Federated Users](sso.md#api-tokens-and-federated-users).
+
 ![A newly generated token](../../images/new_token.png)
 
 You can also create a token at the command line. In the following example, the
@@ -205,7 +225,7 @@ invoking the `-add-token` command:
 # Create token for a user
 ./bin/ai-dba-server -add-token \
   -user alice \
-  -token-note "CI/CD Pipeline" \
+  -token-note "CI-CD Pipeline" \
   -token-expiry "90d"
 
 # Create token for a service account
@@ -235,8 +255,8 @@ Token: <generated-token-value>
 Hash:  <token-hash>
 ID:    1
 Owner: alice
-Note:  CI/CD Pipeline
-Expires: 2025-01-28T10:15:30-05:00
+Note:  CI-CD Pipeline
+Expires: 2027-02-02T10:15:30-05:00
 ===========================================================
 
 IMPORTANT: Save this token securely - it will not be
@@ -283,7 +303,7 @@ command line. To delete a token in the console, select the `Delete` icon
 (the garbage can) at the far-right of a token entry. A popup opens, asking
 you to confirm that you wish to delete the token:
 
-![The list of tokens](../../images/delete_token.png)
+![Confirming a token deletion](../../images/delete_token.png)
 
 Select `Delete` to permanently delete the specified token.
 
@@ -301,7 +321,7 @@ command and the token ID or hash prefix; in the following examples,
 
 The server records every token creation, deletion and scope change in
 the audit log, naming the user, token or command-line operator that made
-it; for details, see [Audit Log](audit-log.md).
+it; for details, see [Managing the Audit Log](../audit-log.md).
 
 ## Bounding What a Token Can Grant
 
@@ -466,7 +486,13 @@ beyond the token's is refused, unless the token holds everything a superuser
 does. Federated sign-in matches groups by the names in the OIDC `group_map`,
 so creating a group with such a name, renaming a group from or to such a
 name, or deleting such a group needs a token that holds everything a
-superuser does.
+superuser does. The check reads `group_map` as it stands after the most
+recent configuration reload, so a newly mapped group is protected at once.
+A group that a reload removes from `group_map` loses this protection at once,
+so a bounded token can then rename or delete it within the rest of the
+ceiling, even though its federated members keep their membership as
+[Configuring Single Sign-On](../../configuration/server/single_sign_on.md#mapping-provider-groups-to-workbench-groups)
+describes; remap the group rather than removing it to keep the protection.
 
 ### Changing Users and Tokens
 

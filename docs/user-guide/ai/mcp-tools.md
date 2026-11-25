@@ -334,7 +334,7 @@ These tools query alert data from the monitoring system.
 
 | Tool | Description |
 |------|-------------|
-| `get_alert_history` | Queries alerts for monitored connections. |
+| `get_alert_history` | Queries alerts for monitored connections, newest first; the output states how many alerts matched and the `offset` of the next page. |
 | `get_alert_rules` | Queries alert rules and their effective thresholds. |
 | `get_metric_baselines` | Queries statistical baselines for anomaly detection. |
 | `get_blackouts` | Queries blackout periods and recurring schedules for monitored connections. |

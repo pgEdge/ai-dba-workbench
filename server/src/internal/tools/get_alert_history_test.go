@@ -331,3 +331,30 @@ func ptrBool(b bool) *bool {
 func ptrString(s string) *string {
 	return &s
 }
+
+// TestAlertPageSummary covers each wording of the page summary,
+// including a total that a concurrent insert left below the page.
+func TestAlertPageSummary(t *testing.T) {
+	tests := []struct {
+		name                 string
+		shown, offset, total int
+		want                 string
+	}{
+		{"all shown", 3, 0, 3, "Showing all 3 matching alerts (newest first)."},
+		{"first page of more", 100, 0, 250,
+			"Showing alerts 1-100 of 250 matching (newest first); more available - use offset=100 for next page."},
+		{"middle page", 100, 100, 250,
+			"Showing alerts 101-200 of 250 matching (newest first); more available - use offset=200 for next page."},
+		{"last page", 50, 200, 250,
+			"Showing alerts 201-250 of 250 matching (newest first); no more matching alerts."},
+		{"stale total", 5, 10, 12,
+			"Showing alerts 11-15 of 15 matching (newest first); no more matching alerts."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := alertPageSummary(tt.shown, tt.offset, tt.total); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

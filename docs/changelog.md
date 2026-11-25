@@ -648,8 +648,12 @@ project adheres to
   the connection's role can read. The argument now accepts only a simple
   predicate over the named table, rejecting `SELECT`, `TABLE`, set
   operations, trailing clauses such as `ORDER BY` and `LIMIT`, and
-  table-reading functions; anything more needs `query_database`. An
-  unquoted column named `fetch` must now be written as `"fetch"`.
+  table-reading functions; anything more needs `query_database`. The
+  tool also refuses relations in `pg_catalog`, `information_schema` and
+  other `pg_` schemas, matches restricted function names however they
+  are spelt (including `U&"..."` escapes), and no longer returns the
+  text of data errors, which could carry a row's value. An unquoted
+  column named `fetch` must now be written as `"fetch"`.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

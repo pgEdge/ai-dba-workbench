@@ -108,6 +108,15 @@ func TestCountRows_Database(t *testing.T) {
 		`('{"k":"' || name || '"}')::jsonb ->> 'k' = 'resolver-test'`,
 		"updated_at > now() - interval '1 day'",
 		"connections.id > 0 AND " + resolverTestSchemaName + ".connections.id > 0",
+		"to_tsvector('simple', name) @@ plainto_tsquery('simple', 'resolver') AND " +
+			"to_tsvector('simple', name) @@ websearch_to_tsquery('simple', 'test')",
+		"port <@ int4range(1, 65536) AND updated_at <@ tstzrange(null, null)",
+		"date(updated_at) <= current_date + 1 AND timezone('UTC', updated_at) IS NOT NULL",
+		"host('10.0.0.1/8'::inet) = '10.0.0.1' AND masklen('10.0.0.1/8'::inet) = 8",
+		`name COLLATE "C" = 'resolver-test' AND name COLLATE pg_catalog."default" LIKE ('resolver' || '%')`,
+		"port > 0x1F AND id >= 0b1 AND port > 0o17",
+		"'1 s'::interval second(3) > '0 s' AND updated_at > date '2000-01-01'",
+		"'{1}'::_int4 = '{1}'::int[] AND ('{' || name || '}')::text[] IS NOT NULL AND port::int8 > 0",
 	} {
 		t.Run("allowed filter: "+where, func(t *testing.T) {
 			args := base()
@@ -128,6 +137,12 @@ func TestCountRows_Database(t *testing.T) {
 		"regclass 'pg_authid' IS NOT NULL",
 		"'pg_authid'::regclass IS NOT NULL",
 		"(name).pg_read_file IS NOT NULL",
+		"'{1260}'::_regclass::text LIKE '{pg%'",
+		"'{10}'::_regrole::text LIKE '{p%'",
+		"CAST('{10}' AS pg_catalog._regrole)::text LIKE '{p%'",
+		`'{1260}'::"_regclass"::text LIKE '{pg%'`,
+		"NULL::pg_authid IS NULL",
+		"lpad(name, 100000000) IS NULL",
 	} {
 		t.Run("reads the catalogs: "+where, func(t *testing.T) {
 			args := base()
@@ -140,6 +155,19 @@ func TestCountRows_Database(t *testing.T) {
 			}
 		})
 	}
+
+	// PostgreSQL reads connections.row_to_json as row_to_json(connections),
+	// which only the table's columns tell from a column.
+	t.Run("field-selected function of the table", func(t *testing.T) {
+		args := base()
+		args["where"] = "connections.row_to_json IS NOT NULL"
+		resp := callTool(t, tool, ctx, args)
+		text := responseText(resp)
+		if !resp.IsError || !strings.Contains(text, "not a column of the named table") ||
+			strings.Contains(text, "Count:") {
+			t.Fatalf("got %+v, want the qualified name refused", resp)
+		}
+	})
 
 	// Unicode-escaped spellings of listed functions, which PostgreSQL
 	// resolves to the real function, so a substring match missed them.

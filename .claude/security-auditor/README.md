@@ -63,22 +63,40 @@ moved.
   which rejects `SELECT`, `TABLE` and `EXISTS` (every subquery), set
   operations and trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`,
   `FOR` at depth 0 and so on). Every name followed by `(` must be on
-  `allowedPredicateFunctions` (string, numeric, date/time, array and
-  JSON functions that read only their arguments, plus grammar forms
-  such as `coalesce` and `trim`), or be a keyword that is not a call
-  (`and (`, `in (`, `any (`) or a type name after `::` or `AS` inside
-  `CAST`. A deny-list cannot work here, because field selection calls
-  any one-argument function (`(x).pg_read_file`) and the catalogue
-  readers (`pg_get_functiondef`, `obj_description`, `pg_stat_get_*`,
+  `allowedPredicateFunctions` (string, numeric, date/time, network,
+  text search, range, array and JSON functions that read only their
+  arguments, plus grammar forms such as `coalesce` and `trim`), or be
+  a keyword that is not a call (`and (`, `in (`, `any (`), `LIKE`,
+  `ILIKE`, `SIMILAR` or `ESCAPE` after an operand, or a type's
+  modifier. Functions that multiply their input's length (`repeat`,
+  `lpad`, `rpad`, `replace`, `regexp_replace`) are left off, since
+  nested they exhaust server memory. Every type after `::`, after `AS`
+  inside `CAST`, or before a literal (`date '...'`) must be on
+  `allowedPredicateTypes`: built-in scalar types, bare, quoted or
+  `pg_catalog.`-qualified, and their `_name` and `name[]` arrays
+  (`typeAt`). So row types (`NULL::pg_authid`), domains, enums, `oid`,
+  `name`, `xml` and the array forms of the `reg*` types (`_regclass`)
+  are refused. A deny-list cannot work here, because field selection
+  calls any one-argument function (`(x).pg_read_file`,
+  `t.row_to_json` is `row_to_json(t)`) and the catalogue readers
+  (`pg_get_functiondef`, `obj_description`, `pg_stat_get_*`,
   `version()`) are executable by every role. So a dot is allowed only
   in a name chain that qualifies a column with the named table or
-  schema and table, or a type or allowed function with `pg_catalog`;
-  a quoted name matches only as written (`"LOWER"` is refused). The
-  OID alias types (`regclass`, `regrole` and the other `reg*` types)
-  and `aclitem` are refused anywhere, since their input functions
-  read the catalogs. A number with a letter, `_`, `$` or quote glued
-  to it fails closed (`1x''`, `1.e0union`), beyond PostgreSQL 16's
-  digit separators (`1_000`). Errors never echo the caller's names.
+  schema and table, or a type, collation or allowed function with
+  `pg_catalog`. The handler re-checks the clause with the table's
+  columns from `pg_attribute` (`relationColumns`,
+  `checkWhereClauseColumns`), so a qualified name must end in a real
+  column (bare names are left to the server). A quoted name matches
+  only as written (`"LOWER"` is refused). The OID alias types
+  (`regclass`, `regrole` and the other `reg*` types) and `aclitem`,
+  with any leading underscores, are refused anywhere as a second
+  guard, since their input functions read the catalogs. A number with
+  a letter, `_`, `$` or quote glued to it fails closed (`1x''`,
+  `1.e0union`), beyond PostgreSQL 16's digit separators (`1_000`) and
+  hexadecimal, octal and binary integers (`0x1F`, `radixIntegerEnd`).
+  Implicit casts from integers to `regconfig` mean
+  `to_tsvector(99999, 'a')` says whether a text search configuration
+  OID exists; that is accepted. Errors never echo the caller's names.
   Only `;` and comments are checked as characters, and only outside
   literals. The side-effect check runs too, as a second guard. A new
   SQL-taking tool that is not `query_database` needs the same
@@ -88,7 +106,7 @@ moved.
     or whose schema is, a member of an extension (`pg_depend` with
     `deptype` `'e'`; `pg_stat_statements` and `pg_buffercache` show
     server state), with or without `where`, via `to_regclass` in the
-    same read-only transaction (`isRefusedRelation`, every operator
+    same read-only transaction (`lookupRelation`, every operator
     written `OPERATOR(pg_catalog.=)`), with the same message as a
     missing table.
   - Filtering the named application table reveals that table's
@@ -214,7 +232,9 @@ moved.
   `LoadMonitoredMetadata` applies the same deadline to the metadata
   load. Failures match `database.ErrConnectFailed`; replies use fixed
   text (`database.FailedConnectText`, or the HTTP handlers' "Failed to
-  connect to database"), and the cause goes only to the log. Check that
+  connect to database"), and the cause goes only to the log; this
+  includes `tools.BeginReadOnlyTx`, whose `pool.Begin` may dial
+  (`beginTxErrorText`). Check that
   a new monitored-connect path uses the helper, and that its reply text
   does not unwrap or print the error chain. `ClientManager` connects run
   outside `cm.mu`, with one connect shared per key and connection

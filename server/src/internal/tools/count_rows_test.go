@@ -695,19 +695,56 @@ func (q errQuerier) QueryRow(context.Context, string, ...any) pgx.Row {
 	return errRow(q)
 }
 
-func TestIsRefusedRelation_Errors(t *testing.T) {
+func TestLookupRelation_Errors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	refused, err := isRefusedRelation(ctx, errQuerier{pgx.ErrNoRows}, "public", "t")
+	_, refused, err := lookupRelation(ctx, errQuerier{pgx.ErrNoRows}, "public", "t")
 	if err != nil || !refused {
 		t.Errorf("no row: got refused=%v err=%v, want refused and no error", refused, err)
 	}
 
 	lookupErr := errors.New("lookup failed")
-	refused, err = isRefusedRelation(ctx, errQuerier{lookupErr}, "public", "t")
+	_, refused, err = lookupRelation(ctx, errQuerier{lookupErr}, "public", "t")
 	if !errors.Is(err, lookupErr) || refused {
 		t.Errorf("lookup error: got refused=%v err=%v, want the error and not refused", refused, err)
+	}
+}
+
+func TestRelationColumns_Error(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("lookup failed")
+	columns, err := relationColumns(context.Background(), errQuerier{lookupErr}, 1)
+	if !errors.Is(err, lookupErr) || columns != nil {
+		t.Errorf("got columns=%v err=%v, want the error and no columns", columns, err)
+	}
+}
+
+func TestCheckWhereClauseColumns(t *testing.T) {
+	t.Parallel()
+	columns := map[string]bool{"a": true}
+	tests := []struct {
+		clause  string
+		wantErr bool
+	}{
+		{"t.a = 1", false},
+		{"public.t.a = 1 AND a > 0", false},
+		{"t.row_to_json IS NOT NULL", true},
+		{"public.t.pg_typeof IS NOT NULL", true},
+	}
+	for _, tt := range tests {
+		err := checkWhereClauseColumns(tt.clause, "public", "t", columns)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("checkWhereClauseColumns(%q) = %v, wantErr %v", tt.clause, err, tt.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "not a column") {
+			t.Errorf("checkWhereClauseColumns(%q) = %v, want the column error", tt.clause, err)
+		}
+		// validateWhereClause, which runs before the table is looked
+		// up, accepts every one of them.
+		if err := validateWhereClause(tt.clause, "public", "t"); err != nil {
+			t.Errorf("validateWhereClause(%q) = %v, want nil", tt.clause, err)
+		}
 	}
 }
 

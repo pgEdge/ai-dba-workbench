@@ -91,6 +91,41 @@ func TestCheckPredicate(t *testing.T) {
 		{"OVERLAPS", "(a, b) OVERLAPS (c, d)", ""},
 		{"qualified columns", "t.a = 1 AND public.t.b = 2", ""},
 		{"quoted qualified column", `"t"."a" = 1`, ""},
+		{"cast to a quoted catalog type", `x::"int4" = 1 AND y::"_int4" = '{1}'`, ""},
+		{"cast to an array type by name", "x::_text = '{a}' AND y::pg_catalog._int8 IS NULL", ""},
+		{"cast to an array of arrays", "x::int[][] IS NULL AND y::integer ARRAY IS NULL", ""},
+		{"cast to a time zone type", "x::time with time zone IS NULL AND y::timestamp without time zone > now()", ""},
+		{"CAST to a time zone type", "CAST(x AS timestamp with time zone) > now()", ""},
+		{"cast to double precision", "x::double precision > 1", ""},
+		{"cast to an interval with fields", "x::interval second(3) > '1 s' AND y::interval day to second IS NULL", ""},
+		{"interval literal with fields", "x > interval '1' day AND y < interval '1:00' hour to minute", ""},
+		{"interval literal with seconds", "x > interval '1.5' second(3)", ""},
+		{"typed literals", "x = date '2024-01-01' AND y > timestamptz '2024-01-01' AND z = int4 '1'", ""},
+		{"typed literal of several words", "x = character varying '1' AND y = double precision '1.5'", ""},
+		{"qualified typed literal", "x = pg_catalog.date '2024-01-01'", ""},
+		{"typed literal with a dollar quote", "x = text $$a$$", ""},
+		{"cast to a range and a multirange", "x::int4range @> 1 AND y::datemultirange IS NULL", ""},
+		{"cast to network and text search types", "x::inet << '10.0.0.0/8' AND y::tsvector @@ 'a'::tsquery", ""},
+		{"text search functions", "to_tsvector('english', x) @@ plainto_tsquery(y) AND " +
+			"to_tsvector(x) @@ websearch_to_tsquery('a') OR phraseto_tsquery('a') @@ to_tsquery('a')", ""},
+		{"range constructors", "n <@ int4range(1, 5) AND ts <@ tstzrange(now(), null) AND " +
+			"d <@ daterange('2024-01-01', null) AND m <@ numrange(1, 2) AND b <@ int8range(1, 2) " +
+			"AND l <@ tsrange(null, null)", ""},
+		{"date and time zone functions", "date(ts) = '2024-01-01' AND timezone('UTC', ts) IS NOT NULL", ""},
+		{"network functions", "host(ip) = '10.0.0.1' AND masklen(ip) = 8 AND family(ip) = 4 AND " +
+			"network(ip) IS NOT NULL AND broadcast(ip) IS NOT NULL", ""},
+		{"LIKE of a parenthesised pattern", "x LIKE ('a' || '%')", ""},
+		{"NOT LIKE of a parenthesised pattern", "x NOT LIKE ('a' || '%') AND y ILIKE (z)", ""},
+		{"LIKE after a call", "lower(x) LIKE ('a%') ESCAPE ('!')", ""},
+		{"SIMILAR TO a parenthesised pattern", "x SIMILAR TO ('a%')", ""},
+		{"LIKE after a literal", "'a' LIKE (x)", ""},
+		{"COLLATE", `x COLLATE "C" = 'a' AND y COLLATE pg_catalog."default" < 'b'`, ""},
+		{"COLLATE unquoted", "x COLLATE ucs_basic = 'a'", ""},
+		{"hexadecimal, octal and binary integers", "x = 0x1F AND y = 0X1f AND z = 0o17 AND w = 0b101", ""},
+		{"radix integer with an underscore", "x = 0x_1F AND y = 0b_1 AND z = 0o_7 AND w = 0x1_F", ""},
+		{"radix integer in parentheses", "x IN (0x1F,0b1)", ""},
+		{"growth-bounded string functions", "translate(x, 'a', 'b') = 'c' AND overlay(x placing 'a' from 1) " +
+			"= 'b' AND concat_ws(',', x, y) = 'c'", ""},
 
 		// Subqueries.
 		{"subquery", "id = (SELECT max(id) FROM other)", "subquery (SELECT)"},
@@ -169,14 +204,60 @@ func TestCheckPredicate(t *testing.T) {
 		{"regprocedure", "x::regprocedure IS NULL", "regprocedure type"},
 		{"aclitem", "'x=r/y'::aclitem IS NULL", "aclitem type"},
 		{"regtype called", "regtype(x) IS NULL", "regtype type"},
+		{"cast to an array of regclass", "'{1260}'::_regclass::text LIKE '{pg%'", "regclass type"},
+		{"cast to an array of regrole", "'{10}'::_regrole::text LIKE '{p%'", "regrole type"},
+		{"CAST to a qualified array of regrole", "CAST('{10}' AS pg_catalog._regrole)::text LIKE '{p%'", "regrole type"},
+		{"array of regclass literal", "_regclass '{1260}' IS NULL", "regclass type"},
+		{"quoted array of regclass", `'{1260}'::"_regclass" IS NULL`, "regclass type"},
+		{"array of aclitem", "'{a=r/b}'::_aclitem IS NULL", "aclitem type"},
+		{"array of regclass with brackets", "'{1260}'::regclass[] IS NULL", "regclass type"},
+		{"array of regclass as a column", "_regclass = 1", "regclass type"},
+
+		// Types not on the list.
+		{"cast to a row type", "NULL::pg_authid IS NULL", notAllowed},
+		{"cast to a qualified row type", "NULL::pg_catalog.pg_authid IS NULL", notAllowed},
+		{"CAST to a row type", "CAST(NULL AS pg_shadow) IS NULL", notAllowed},
+		{"cast to a domain or enum", "x::mood = 'happy'", notAllowed},
+		{"cast to oid", "x::oid = 1", notAllowed},
+		{"cast to name", "x::name = 'a'", notAllowed},
+		{"cast to xml", "x::xml IS NULL", notAllowed},
+		{"cast to a quoted grammar type", `x::"integer" = 1`, notAllowed},
+		{"cast to a qualified grammar type", "x::pg_catalog.integer = 1", notAllowed},
+		{"cast to an array of a grammar type", "x::_integer IS NULL", notAllowed},
+		{"cast to double alone", "x::double = 1", notAllowed},
+		{"cast to national alone", "x::national = 'a'", notAllowed},
+		{"cast with no type", "x:: = 1", "no type name follows"},
+		{"cast at the end", "x::", "no type name follows"},
+		{"cast to a parenthesis", "x::(int) = 1", "no type name follows"},
+		{"typed literal of a row type", "pg_authid '(a)' IS NULL", notAllowed},
+		{"typed literal of an unlisted type", "mytype 'x' IS NULL", notAllowed},
+		{"typed literal of a quoted grammar type", `"integer" '1' = 1`, notAllowed},
+		{"modifier of a cast is checked", "x::numeric(lo_get(1)) IS NULL", notAllowed},
+		{"growing string functions", "lpad(x, 1000000) IS NULL", notAllowed},
+		{"rpad", "rpad(x, 1000000) IS NULL", notAllowed},
+		{"replace", "replace(x, 'a', 'bb') IS NULL", notAllowed},
+		{"regexp_replace", "regexp_replace(x, 'a', 'bb', 'g') IS NULL", notAllowed},
+		{"repeat", "repeat(x, 1000000) IS NULL", notAllowed},
+		{"interval as a function", "interval(x) IS NULL", notAllowed},
+		{"LIKE called after an operator word", "x AND like(a, b)", notAllowed},
+		{"COLLATE of another schema", "x COLLATE public.c = 'a'", "collation qualified"},
+		{"COLLATE then a call", "x COLLATE lo_get(1) = 'a'", notAllowed},
+		{"LIKE called after a parenthesis", "(like(a, b))", notAllowed},
+		{"double at the end", "x::double", notAllowed},
+		{"LIKE after a subscript", "arr[1] LIKE (x)", ""},
+		{"COLLATE at the end", "x COLLATE", ""},
 
 		// Types qualified with another schema.
-		{"cast to another schema's type", "x::public.mytype IS NULL", otherSchema},
-		{"CAST to another schema's type", "CAST(x AS public.mytype) IS NULL", otherSchema},
+		{"cast to another schema's type", "x::public.mytype IS NULL", notAllowed},
+		{"CAST to another schema's type", "CAST(x AS public.mytype) IS NULL", notAllowed},
+		{"cast to another schema's copy of a listed type", "x::public.int4 IS NULL", notAllowed},
+		{"cast to a type of three names", "x::db.pg_catalog.int4 IS NULL", notAllowed},
 
 		// Qualified names and field selection.
 		{"field-selected function of a column", "name.pg_read_file IS NOT NULL", otherQualifier},
-		{"field-selected large object", "(16385::oid).lo_get IS NULL", fieldSelection},
+		{"field-selected large object", "(16385::int8).lo_get IS NULL", fieldSelection},
+		{"field-selected large object by oid", "(16385::oid).lo_get IS NULL", notAllowed},
+		{"field after a radix integer", "0x1F.lo_get IS NULL", fieldSelection},
 		{"field-selected setting", "('data_directory'::text).current_setting IS NOT NULL", fieldSelection},
 		{"another table", "other.a = 1", otherQualifier},
 		{"another schema's table", "other.t.a = 1", otherQualifier},
@@ -208,7 +289,15 @@ func TestCheckPredicate(t *testing.T) {
 		{"literal after a number", "x = 1''", gluedNumber},
 		{"quoted identifier after a number", `x = 1"a"`, gluedNumber},
 		{"dollar after a number", "x = 1$a$ $a$", gluedNumber},
-		{"hexadecimal integer", "x = 0x1F", gluedNumber},
+		{"radix prefix alone", "x = 0x", gluedNumber},
+		{"hexadecimal integer with a letter", "x = 0x1g", gluedNumber},
+		{"binary integer with a digit", "x = 0b102", gluedNumber},
+		{"radix integer with a double underscore", "x = 0x1__F", gluedNumber},
+		{"radix integer with a trailing underscore", "x = 0x1F_", gluedNumber},
+		{"literal after a radix integer", "x = 0x1F'a'", gluedNumber},
+		{"radix prefix after a zero", "x = 00x1", gluedNumber},
+		{"dollar after a radix integer", "x = 0x1F$a", gluedNumber},
+		{"radix prefix after another digit", "x = 1x1", gluedNumber},
 		{"underscore that no digit follows", "x = 1_x", gluedNumber},
 		{"trailing underscore", "x = 1_", gluedNumber},
 		{"double underscore", "x = 1__0", gluedNumber},
@@ -235,6 +324,44 @@ func TestCheckPredicate(t *testing.T) {
 				t.Errorf("CheckPredicateUnderAnyReading(%q) = %v, want an error containing %q", tt.sql, err, tt.want)
 			}
 		})
+	}
+}
+
+// TestCheckPredicate_Columns covers a qualified name, which with the
+// table's columns known must be one of them: PostgreSQL reads t.f, for
+// an f that is not a column of t, as f(t).
+func TestCheckPredicate_Columns(t *testing.T) {
+	t.Parallel()
+	rel := PredicateRelation{Schema: "public", Table: "t",
+		Columns: map[string]bool{"a": true, "Mixed": true}}
+	tests := []struct {
+		sql      string
+		accepted bool
+	}{
+		{"t.a = 1", true},
+		{"public.t.a = 1", true},
+		{`t."Mixed" = 1`, true},
+		{"a = 1 AND row_to_json = 1", true},
+		{"t.row_to_json IS NOT NULL", false},
+		{"public.t.row_to_json IS NOT NULL", false},
+		{"t.mixed = 1", false},
+		{"t.ctid IS NOT NULL", false},
+	}
+	for _, tt := range tests {
+		err := CheckPredicateUnderAnyReading(tt.sql, rel)
+		switch {
+		case tt.accepted && err != nil:
+			t.Errorf("with columns, CheckPredicateUnderAnyReading(%q) = %v, want nil", tt.sql, err)
+		case !tt.accepted && (err == nil || !strings.Contains(err.Error(), "not a column")):
+			t.Errorf("with columns, CheckPredicateUnderAnyReading(%q) = %v, want a column error", tt.sql, err)
+		}
+		// Without the columns, which a caller that has not looked the
+		// table up passes, only the qualifier is checked.
+		if strings.HasPrefix(tt.sql, "t.") || strings.HasPrefix(tt.sql, "public.") {
+			if err := CheckPredicateUnderAnyReading(tt.sql, testRelation); err != nil {
+				t.Errorf("without columns, CheckPredicateUnderAnyReading(%q) = %v, want nil", tt.sql, err)
+			}
+		}
 	}
 }
 
@@ -400,6 +527,68 @@ func TestAllowedFunctions_MatchCatalog(t *testing.T) {
 			t.Errorf("allowed function %q is not in pg_catalog", name)
 		case kind == grammarFunction && exists:
 			t.Errorf("grammar function %q is a pg_catalog function; mark it catalogFunction", name)
+		}
+	}
+}
+
+// allowedTypeMinVersion holds the server_version_num of the first
+// release to ship each allowed pg_catalog type added after
+// PostgreSQL 13.
+var allowedTypeMinVersion = map[string]int{
+	"int4multirange": 140000, "int8multirange": 140000,
+	"nummultirange": 140000, "tsmultirange": 140000,
+	"tstzmultirange": 140000, "datemultirange": 140000,
+}
+
+// TestAllowedTypes_MatchCatalog checks the type allow-list against
+// pg_type on the test server: every catalogType name, and its array
+// type with a leading underscore, must be a pg_catalog type, so that a
+// misspelling, or a name whose array type is not the underscore form,
+// fails here.
+func TestAllowedTypes_MatchCatalog(t *testing.T) {
+	conn := connectSideEffectTestDB(t)
+	ctx := context.Background()
+
+	var serverVersion int
+	if err := conn.QueryRow(ctx,
+		"SELECT current_setting('server_version_num')::int").Scan(&serverVersion); err != nil {
+		t.Fatalf("failed to read server_version_num: %v", err)
+	}
+
+	for name := range allowedTypeMinVersion {
+		if allowedPredicateTypes[name] != catalogType {
+			t.Errorf("allowedTypeMinVersion names %q, which is not an allowed pg_catalog type", name)
+		}
+	}
+	for name, kind := range allowedPredicateTypes {
+		if kind != catalogType {
+			continue
+		}
+		if minVersion, ok := allowedTypeMinVersion[name]; ok && serverVersion < minVersion {
+			t.Logf("skipping %q: needs server_version_num %d, server is %d",
+				name, minVersion, serverVersion)
+			continue
+		}
+		var baseExists, arrayMatches bool
+		if err := conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_type "+
+				"WHERE typname = $1 AND typnamespace = 'pg_catalog'::regnamespace), "+
+				"EXISTS (SELECT 1 FROM pg_catalog.pg_type a JOIN pg_catalog.pg_type b "+
+				"ON a.typelem = b.oid WHERE a.typname = '_' || $1 AND b.typname = $1 "+
+				"AND a.typnamespace = 'pg_catalog'::regnamespace)",
+			name).Scan(&baseExists, &arrayMatches); err != nil {
+			t.Fatalf("failed to look up %q: %v", name, err)
+		}
+		if !baseExists {
+			t.Errorf("allowed type %q is not in pg_catalog", name)
+		}
+		if !arrayMatches {
+			t.Errorf("allowed type %q has no pg_catalog array type _%s", name, name)
+		}
+	}
+	for name := range oidAliasTypes {
+		if _, ok := allowedPredicateTypes[name]; ok {
+			t.Errorf("OID alias type %q is on the type allow-list", name)
 		}
 	}
 }

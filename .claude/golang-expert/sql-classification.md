@@ -78,25 +78,44 @@ do not copy either into another package.
     `substring(x FOR 3)` passes);
   - any name before `(` that is not in `allowedPredicateFunctions`,
     unless it is in `nonCallKeywords` (`and`, `in`, `any`, `row`;
-    `zone` only after `time`) or a type name (`isTypeName`: after
-    `::`, or after `AS` inside `CAST`, multi-word types included).
+    `zone` only after `time`), an `infixOperatorWords` entry after an
+    operand (`x LIKE (...)`, see `endsOperand`), or a type's modifier.
     `catalogFunction` entries may be quoted or `pg_catalog.`-qualified;
     `grammarFunction` entries (`coalesce`, `trim`, `cast`) only bare,
-    since quoted they resolve to a missing pg_catalog function;
+    since quoted they resolve to a missing pg_catalog function. Keep
+    length-multiplying functions (`repeat`, `lpad`, `replace`,
+    `regexp_replace`) off;
+  - a type not in `allowedPredicateTypes` after `::`, after `AS` in
+    `CAST`, or before a literal (`checkTypedLiteral`). `typeAt` reads
+    the type as the grammar does: `pg_catalog.` prefix, `_name` arrays
+    of `catalogType` entries, multi-word forms, a modifier (via the
+    precomputed `match`), `with time zone`, and interval fields
+    (`interval day to second(3)`). `grammarType` entries (`integer`,
+    `double precision`) count only bare. The type's names are then
+    `consumed`, so they are not checked again as columns;
+  - `COLLATE` followed by anything but a name or `pg_catalog.name`;
   - any dot outside a name chain, and a chain other than `col`,
     `table.col`, `schema.table.col` (matched on `exact`, so a quoted
-    name compares as written), `pg_catalog.type` or
+    name compares as written; with `rel.Columns` set, the last name
+    must be a column), `pg_catalog.type`, `pg_catalog.collation` or
     `pg_catalog.<allowed>(`, because field selection calls any
-    one-argument function;
-  - `oidAliasTypes` (the `reg*` types and `aclitem`) anywhere;
-  - a `glued` number (see below).
+    one-argument function (`t.row_to_json`). `count_rows` passes
+    `Columns` from `pg_attribute` in a second check once the table is
+    looked up (`checkWhereClauseColumns`);
+  - `oidAliasTypes` (the `reg*` types and `aclitem`, after trimming
+    leading underscores) anywhere;
+  - a `glued` number other than a `radix` one (see below).
   Match names by token, never by substring. They fail closed with
   `ErrPredicateUnreadable` on a tokeniser failure or unbalanced
   parentheses, and errors never quote the caller's text. Adding a
   function: it must read only its arguments (no catalogue lookups, no
-  text-to-query); add it to the map, and `TestAllowedFunctions_MatchCatalog`
-  checks it against `pg_proc` (version-gate a post-14 name in
-  `allowedFunctionMinVersion`). `formerlyRejectedFunctions` in the
+  text-to-query, no output much longer than its input); add it to the
+  map, and `TestAllowedFunctions_MatchCatalog` checks it against
+  `pg_proc` (version-gate a post-14 name in
+  `allowedFunctionMinVersion`). Adding a type: its input and output
+  must not read the catalogs; `TestAllowedTypes_MatchCatalog` checks
+  each `catalogType` and its `_` array against `pg_type`
+  (`allowedTypeMinVersion` for post-13 names). `formerlyRejectedFunctions` in the
   test keeps the old deny-list as refused cases.
 - Tokens carry `text` (folded with `strings.ToLower`, for deny-list
   matching, where over-matching is safe) and `exact` (ASCII-only
@@ -109,8 +128,11 @@ do not copy either into another package.
   separators, via `digitsEnd`), as an `otherToken`. It sets `glued`
   when an identifier character, `$` or quote follows (`gluesToNumber`),
   and the predicate check fails closed on that (`1x''`, `1b''`,
-  `1.e0union`, and `0x1F`, since hexadecimal integers are not
-  modelled). The side-effect check instead reads a glued word as a
+  `1.e0union`). It also sets `radix` on a lone `0` that, with the
+  word glued to it, is exactly a PostgreSQL 16 hexadecimal, octal or
+  binary integer (`radixIntegerEnd`: `0x_1F` yes, `0x1__F`, `0x1F_`
+  and `0x1F'a'` no), which the predicate check accepts and consumes.
+  Tokens also carry `literal` (any string constant) and `number`. The side-effect check instead reads a glued word as a
   `numeric` name token whose every suffix is checked, which catches
   what PostgreSQL 13 and 14 read as a number followed by a function
   (`1pg_reload_conf`). `::` is a `typeCastToken`.
@@ -153,7 +175,8 @@ already knows the session's string reading; it fails closed.
 - `count_rows` (`validateWhereClause`): refuses, and also refuses any
   clause `CheckPredicateUnderAnyReading` rejects, or with `;` or a
   comment outside a literal. The handler also refuses system-schema
-  and extension-member relations (`isRefusedRelation`) and returns
+  and extension-member relations (`lookupRelation`), re-checks the
+  clause with the table's columns (`checkWhereClauseColumns`), and returns
   only the SQLSTATE and a fixed hint for every server error
   (`countRowsQueryError`); filtering a named application table
   revealing its own contents is by design. `query_datastore`

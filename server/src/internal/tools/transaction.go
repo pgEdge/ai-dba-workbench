@@ -11,11 +11,15 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/server/internal/database"
+	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
@@ -45,7 +49,8 @@ type ReadOnlyTx = ManagedTx
 func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, errResp *mcp.ToolResponse, cleanup func()) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to begin transaction: %v", err)) //nolint:errcheck // NewToolError always succeeds
+		logging.Error("begin_read_only_tx_failed", "error", err.Error())
+		resp, _ := mcp.NewToolError(beginTxErrorText(err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}
 
@@ -76,4 +81,17 @@ func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, e
 	}
 
 	return rot, nil, cleanup
+}
+
+// beginTxErrorText is the reply when a pool cannot begin a transaction.
+// Begin dials a new connection when the pool has no idle one, and a
+// failed dial's text tells a refused port from a filtered one, so the
+// reply is fixed text in either case (issue #850) and the cause goes to
+// the log only.
+func beginTxErrorText(err error) string {
+	var connectErr *pgconn.ConnectError
+	if errors.As(err, &connectErr) {
+		return database.FailedConnectText
+	}
+	return "Failed to begin transaction"
 }

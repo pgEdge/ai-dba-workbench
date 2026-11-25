@@ -60,13 +60,17 @@ Use count_rows to efficiently determine data volume:
 - WHERE clause is optional - omit for total count
 - The WHERE clause must be a simple predicate over the named table's
   columns: comparisons, AND/OR/NOT, IN, BETWEEN, LIKE, IS NULL, CASE,
-  casts, literals, JSON and array operators, and a fixed set of
-  string, numeric, date/time, array and JSON functions (lower, upper,
-  length, substring, trim, replace, regexp_like, abs, round, now,
-  date_trunc, extract, age, to_char, coalesce, nullif, array_length,
-  jsonb_typeof, jsonb_path_exists and similar). A column may be
-  qualified only with the named table. Use query_database for
-  anything more, such as subqueries or other functions.
+  COLLATE, literals, JSON and array operators, casts to built-in
+  scalar types (numeric, text, date/time, boolean, JSON, UUID, network,
+  text search, range and bit string types, and their arrays), and a
+  fixed set of string, numeric, date/time, network, text search,
+  range, array and JSON functions (lower, upper, length, substring,
+  trim, regexp_like, abs, round, now, date_trunc, extract, age,
+  to_char, coalesce, nullif, host, to_tsvector, int4range,
+  array_length, jsonb_typeof, jsonb_path_exists and similar). A
+  qualified name must be a column of the named table, qualified with
+  that table. Use query_database for anything more, such as
+  subqueries, other functions or other types.
 - System catalogs (tables in pg_catalog, information_schema, pg_toast
   or any other pg_ schema) and tables or views that belong to an
   extension are refused, with or without a WHERE clause.
@@ -74,7 +78,7 @@ Use count_rows to efficiently determine data volume:
   returned, never the server's message.
 - Returns a single integer count - minimal token usage
 </important>`,
-			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns using comparisons, casts and common string, numeric, date/time, array and JSON functions (use query_database for anything more). System catalogs and extension-owned tables are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
+			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns using comparisons, casts to built-in scalar types and common string, numeric, date/time, network, text search, range, array and JSON functions (use query_database for anything more). System catalogs and extension-owned tables are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -97,7 +101,7 @@ Use count_rows to efficiently determine data volume:
 					},
 					"where": map[string]any{
 						"type":        "string",
-						"description": "Optional WHERE clause condition (without the WHERE keyword), written as a simple predicate over the named table's columns: comparisons, AND/OR/NOT, IN, BETWEEN, LIKE, IS NULL, CASE, casts, and common string, numeric, date/time, array and JSON functions such as lower, length, substring, round, now, date_trunc, extract, coalesce and jsonb_typeof. Any other function, a subquery, or a column qualified with anything but the named table is rejected; use query_database for anything more. Example: \"status = 'active' AND created_at > '2024-01-01'\"",
+						"description": "Optional WHERE clause condition (without the WHERE keyword), written as a simple predicate over the named table's columns: comparisons, AND/OR/NOT, IN, BETWEEN, LIKE, IS NULL, CASE, COLLATE, casts to built-in scalar types, and common string, numeric, date/time, network, text search, range, array and JSON functions such as lower, length, substring, round, now, date_trunc, extract, coalesce, host, to_tsvector, int4range and jsonb_typeof. Any other function or type, a subquery, or a qualified name that is not a column of the named table is rejected; use query_database for anything more. Example: \"status = 'active' AND created_at > '2024-01-01'\"",
 					},
 				},
 				Required: []string{"table"},
@@ -183,7 +187,7 @@ Use count_rows to efficiently determine data volume:
 			// roles' data and the server's own state, which a role may
 			// read without being allowed query_database, so count_rows
 			// never filters them.
-			refused, err := isRefusedRelation(ctx, rot.Tx, schema, table)
+			relOID, refused, err := lookupRelation(ctx, rot.Tx, schema, table)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Error: %s", countRowsQueryError(err)))
 			}
@@ -195,6 +199,24 @@ Use count_rows to efficiently determine data volume:
 				return mcp.NewToolError(fmt.Sprintf(
 					"Table %s.%s does not exist or is a system or extension relation, which count_rows does not count",
 					quoteIdentifier(schema), quoteIdentifier(table)))
+			}
+
+			// PostgreSQL reads t.f, for an f that is not a column of t,
+			// as the call f(t), which the allow-list cannot see without
+			// the table's columns, so check a qualified name against them.
+			if whereClause != "" {
+				columns, err := relationColumns(ctx, rot.Tx, relOID)
+				if err != nil {
+					return mcp.NewToolError(fmt.Sprintf("Error: %s", countRowsQueryError(err)))
+				}
+				if err := checkWhereClauseColumns(whereClause, schema, table, columns); err != nil {
+					logging.Warn("count_rows_where_rejected",
+						"schema", schema,
+						"table", table,
+						"reason", err.Error(),
+					)
+					return mcp.NewToolError(fmt.Sprintf("Invalid WHERE clause: %v", err))
+				}
 			}
 
 			var count int64
@@ -222,19 +244,20 @@ Use count_rows to efficiently determine data volume:
 	}
 }
 
-// rowQuerier is the part of a transaction isRefusedRelation needs.
+// rowQuerier is the part of a transaction lookupRelation and
+// relationColumns need.
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// relationNamespaceQuery returns the schema of the relation its
+// relationNamespaceQuery returns the OID and schema of the relation its
 // parameter, a quoted schema.table, resolves to, and whether the
 // relation or its schema is a member of an extension (a pg_depend entry
 // of type 'e'), and no row when it resolves to none. to_regclass returns
 // NULL rather than raising an error for a missing schema or relation.
 // Every operator is qualified with pg_catalog, so that no operator in a
 // schema on the search path can stand in for it.
-const relationNamespaceQuery = `SELECT n.nspname,
+const relationNamespaceQuery = `SELECT c.oid, n.nspname,
     EXISTS (
         SELECT 1 FROM pg_catalog.pg_depend d
         WHERE d.deptype OPERATOR(pg_catalog.=) 'e'
@@ -246,7 +269,8 @@ FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)`
 
-// isRefusedRelation reports whether count_rows must refuse schema.table:
+// lookupRelation returns the OID of schema.table, and reports whether
+// count_rows must refuse it:
 // when it does not exist; lives in pg_catalog, information_schema or
 // any schema whose name starts with pg_ (pg_toast, and the pg_temp_N and
 // pg_toast_temp_N schemas); or belongs to an extension, directly or
@@ -255,22 +279,47 @@ WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)`
 // Every case gives the caller the same answer, so the refusal says no
 // more about whether a relation exists than the error for a missing
 // table always has.
-func isRefusedRelation(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
+func lookupRelation(ctx context.Context, q rowQuerier, schema, table string) (oid uint32, refused bool, err error) {
 	var namespace string
 	var extensionMember bool
-	err := q.QueryRow(ctx, relationNamespaceQuery,
-		quoteIdentifier(schema)+"."+quoteIdentifier(table)).Scan(&namespace, &extensionMember)
+	err = q.QueryRow(ctx, relationNamespaceQuery,
+		quoteIdentifier(schema)+"."+quoteIdentifier(table)).Scan(&oid, &namespace, &extensionMember)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
+		return 0, true, nil
 	}
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
-	return extensionMember || isSystemNamespace(namespace), nil
+	return oid, extensionMember || isSystemNamespace(namespace), nil
+}
+
+// relationColumnsQuery returns the names of the user columns of the
+// relation whose OID is its parameter, leaving out system columns
+// (attnum below 1) and dropped ones. Every operator is qualified with
+// pg_catalog, as in relationNamespaceQuery.
+const relationColumnsQuery = `SELECT ARRAY(
+    SELECT a.attname::pg_catalog.text
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid OPERATOR(pg_catalog.=) $1
+      AND a.attnum OPERATOR(pg_catalog.>) 0
+      AND NOT a.attisdropped)`
+
+// relationColumns returns the set of the user columns of the relation
+// with the given OID, by the names PostgreSQL stores.
+func relationColumns(ctx context.Context, q rowQuerier, oid uint32) (map[string]bool, error) {
+	var names []string
+	if err := q.QueryRow(ctx, relationColumnsQuery, oid).Scan(&names); err != nil {
+		return nil, err
+	}
+	columns := make(map[string]bool, len(names))
+	for _, name := range names {
+		columns[name] = true
+	}
+	return columns, nil
 }
 
 // isSystemNamespace reports whether namespace is a system schema, in
-// the sense isRefusedRelation uses. PostgreSQL reserves the pg_ prefix
+// the sense lookupRelation uses. PostgreSQL reserves the pg_ prefix
 // for system schemas, so no application schema can be refused by it.
 func isSystemNamespace(namespace string) bool {
 	return namespace == "pg_catalog" || namespace == "information_schema" ||
@@ -320,8 +369,10 @@ func countRowsQueryError(err error) string {
 // terminator or comment outside a literal, calls to side-effecting
 // functions, and anything sqllex.CheckPredicate refuses: subqueries, set
 // operations, clauses that change the query's shape, calls to functions
-// off its allow-list, the OID alias types, and names qualified with
-// anything but the named table. Every check reads code only, so a
+// or types off its allow-lists, the OID alias types, and names qualified
+// with anything but the named table. Whether a qualified name is one of
+// the table's columns is checked later, by checkWhereClauseColumns, once
+// the table has been looked up. Every check reads code only, so a
 // literal such as '%;%' or '%copy %' and a column such as
 // generate_series_id are allowed. The query already runs in a read-only
 // transaction, which stops none of these.
@@ -346,6 +397,17 @@ func validateWhereClause(clause, schema, table string) error {
 		return fmt.Errorf("WHERE clause must be a simple predicate over the named table (use query_database for anything more): %w", err)
 	}
 
+	return nil
+}
+
+// checkWhereClauseColumns checks a clause that validateWhereClause has
+// accepted again, now with the named table's columns, so that a
+// qualified name must be one of them (see sqllex.PredicateRelation).
+func checkWhereClauseColumns(clause, schema, table string, columns map[string]bool) error {
+	rel := sqllex.PredicateRelation{Schema: schema, Table: table, Columns: columns}
+	if err := sqllex.CheckPredicateUnderAnyReading(clause, rel); err != nil {
+		return fmt.Errorf("WHERE clause must be a simple predicate over the named table (use query_database for anything more): %w", err)
+	}
 	return nil
 }
 

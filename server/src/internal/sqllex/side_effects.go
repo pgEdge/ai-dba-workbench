@@ -282,6 +282,16 @@ type callToken struct {
 	// reject that as trailing junk, whilst earlier releases read the two
 	// apart, in ways that differ between releases.
 	glued bool
+	// literal is set for a string constant in any of its forms, quoted
+	// or dollar-quoted, which a type name may come before to make a
+	// typed literal (date '2024-01-01').
+	literal bool
+	// number is set for a numeric constant.
+	number bool
+	// radix is set on a glued 0 that, with the word after it, makes a
+	// hexadecimal, octal or binary integer as PostgreSQL 16 lexes one
+	// (see radixIntegerEnd), and that nothing else is glued to.
+	radix bool
 }
 
 // isKeyword reports whether tok is the unquoted word keyword, which is
@@ -611,7 +621,7 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			case isCommentStart(sql, i):
 				// Comments are transparent, as whitespace is.
 			default:
-				tokens = append(tokens, callToken{kind: otherToken})
+				tokens = append(tokens, callToken{kind: otherToken, literal: true})
 			}
 			i = j
 			continue
@@ -623,10 +633,15 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			// is the number 1.e0 followed by UNION, and .5union is .5
 			// followed by UNION. PostgreSQL 15 and later reject such
 			// trailing junk, so reading it as a word is safe for both.
+			numberStart := i
 			i = numberEnd(sql, i)
+			radixEnd := radixIntegerEnd(sql, numberStart)
 			tokens = append(tokens, callToken{
-				kind:  otherToken,
-				glued: i < len(sql) && gluesToNumber(sql[i]),
+				kind:   otherToken,
+				number: true,
+				glued:  i < len(sql) && gluesToNumber(sql[i]),
+				radix: i == numberStart+1 && radixEnd > i && wordEnd(sql, i) == radixEnd &&
+					(radixEnd == len(sql) || !gluesToNumber(sql[radixEnd])),
 			})
 			if i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
 				start := i
@@ -666,7 +681,7 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			continue
 		}
 
-		tokens = append(tokens, callToken{kind: punctuationKind(ch)})
+		tokens = append(tokens, callToken{kind: punctuationKind(ch), text: string(ch)})
 		i++
 	}
 	return tokens, true
@@ -732,7 +747,8 @@ func wordEnd(s string, i int) int {
 // least one digit. An E that no digit follows is not part of the number
 // (realfail in scan.l). Each run of digits may hold PostgreSQL 16's
 // digit separators (see digitsEnd). Hexadecimal, octal and binary
-// integers (0x1F) are not modeled: they read as 0 glued to a word.
+// integers (0x1F) are not modeled here: they read as 0 glued to a word,
+// which radixIntegerEnd recognizes for a caller that allows them.
 func numberEnd(s string, i int) int {
 	i = digitsEnd(s, i)
 	if i < len(s) && s[i] == '.' && (i+1 >= len(s) || s[i+1] != '.') {
@@ -748,6 +764,44 @@ func numberEnd(s string, i int) int {
 		}
 	}
 	return i
+}
+
+// radixIntegerEnd returns the index just past the hexadecimal, octal or
+// binary integer starting at s[i], as PostgreSQL 16's lexer reads one
+// (hexinteger, octinteger and bininteger in scan.l): 0, then x, o or b
+// in either case, then digits of that base, each of which may follow a
+// single underscore (0x_1F). It returns i when none starts there, as
+// for 0x or 0b2. Releases before 16 read 0x1F as 0 followed by the word
+// x1F, which no predicate can hold, so the two readings differ only in
+// whether the server raises a syntax error.
+func radixIntegerEnd(s string, i int) int {
+	if i+1 >= len(s) || s[i] != '0' {
+		return i
+	}
+	var inBase func(byte) bool
+	switch s[i+1] {
+	case 'x', 'X':
+		inBase = func(b byte) bool {
+			return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		}
+	case 'o', 'O':
+		inBase = func(b byte) bool { return b >= '0' && b <= '7' }
+	case 'b', 'B':
+		inBase = func(b byte) bool { return b == '0' || b == '1' }
+	default:
+		return i
+	}
+	end := i
+	for j := i + 2; ; {
+		if j < len(s) && s[j] == '_' {
+			j++
+		}
+		if j >= len(s) || !inBase(s[j]) {
+			return end
+		}
+		j++
+		end = j
+	}
 }
 
 // punctuationKind is the token kind of the single character ch, which

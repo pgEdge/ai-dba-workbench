@@ -10,8 +10,14 @@
 package tools
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ---------------------------------------------------------------------------
@@ -331,7 +337,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "generate_series",
 			clause:    "id IN (SELECT * FROM generate_series(1, 1000000000))",
 			wantError: true,
-			errorText: "generate_series",
+			errorText: "subquery (SELECT)",
+		},
+		{
+			name:      "generate_series called directly",
+			clause:    "id = ANY(array(generate_series(1, 1000000000)))",
+			wantError: true,
+			errorText: "calls generate_series",
 		},
 
 		// Dangerous patterns - backend control
@@ -339,13 +351,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "pg_cancel_backend",
 			clause:    "pg_cancel_backend(123)",
 			wantError: true,
-			errorText: "pg_cancel_backend",
+			errorText: "side effects",
 		},
 		{
 			name:      "pg_terminate_backend",
 			clause:    "pg_terminate_backend(123)",
 			wantError: true,
-			errorText: "pg_terminate_backend",
+			errorText: "side effects",
 		},
 
 		// Dangerous patterns - external access
@@ -353,21 +365,40 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "dblink",
 			clause:    "dblink('host=evil.com', 'SELECT')",
 			wantError: true,
-			errorText: "dblink",
+			errorText: "side effects",
 		},
 
 		// Dangerous patterns - file system
 		{
-			name:      "copy with space",
-			clause:    "copy test FROM '/etc/passwd'",
-			wantError: true,
-			errorText: "copy ",
+			name:      "copy inside a literal",
+			clause:    "body ILIKE '%copy %'",
+			wantError: false,
+		},
+		{
+			name:      "semicolon inside a literal",
+			clause:    "note LIKE '%;%'",
+			wantError: false,
+		},
+		{
+			name:      "line comment marker inside a literal",
+			clause:    "url LIKE '%--%'",
+			wantError: false,
+		},
+		{
+			name:      "block comment marker inside a literal",
+			clause:    "path LIKE '/*%'",
+			wantError: false,
+		},
+		{
+			name:      "listed name as a column prefix",
+			clause:    "generate_series_id = 1",
+			wantError: false,
 		},
 		{
 			name:      "copy with paren",
 			clause:    "copy(SELECT * FROM users)",
 			wantError: true,
-			errorText: "copy(",
+			errorText: "subquery (SELECT)",
 		},
 		{
 			name:      "pg_read_file",
@@ -385,7 +416,7 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "pg_ls_dir",
 			clause:    "pg_ls_dir('/')",
 			wantError: true,
-			errorText: "pg_ls_dir",
+			errorText: "calls pg_ls_*",
 		},
 		{
 			name:      "pg_stat_file",
@@ -399,13 +430,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "lo_import",
 			clause:    "lo_import('/etc/passwd')",
 			wantError: true,
-			errorText: "lo_import",
+			errorText: "side effects",
 		},
 		{
 			name:      "lo_export",
 			clause:    "lo_export(12345, '/tmp/out')",
 			wantError: true,
-			errorText: "lo_export",
+			errorText: "side effects",
 		},
 
 		// Dangerous patterns - character obfuscation
@@ -413,13 +444,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "chr function",
 			clause:    "chr(59)||chr(68)",
 			wantError: true,
-			errorText: "chr(",
+			errorText: "calls chr",
 		},
 		{
 			name:      "convert_from",
 			clause:    "convert_from(decode('test', 'base64'), 'UTF8')",
 			wantError: true,
-			errorText: "convert_from(",
+			errorText: "calls convert_from",
 		},
 
 		// Dangerous patterns - lock contention
@@ -427,7 +458,7 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "pg_advisory_lock",
 			clause:    "pg_advisory_lock(1)",
 			wantError: true,
-			errorText: "pg_advisory_lock",
+			errorText: "side effects",
 		},
 
 		// Dangerous patterns - configuration disclosure
@@ -436,6 +467,30 @@ func TestValidateWhereClause(t *testing.T) {
 			clause:    "current_setting('config_file')",
 			wantError: true,
 			errorText: "current_setting",
+		},
+		{
+			name:      "Unicode escaped current_setting",
+			clause:    `U&"current_s\0065tting"('config_file') IS NOT NULL`,
+			wantError: true,
+			errorText: "calls current_setting",
+		},
+		{
+			name:      "Unicode escaped pg_read_file",
+			clause:    `U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`,
+			wantError: true,
+			errorText: "calls pg_read_file",
+		},
+		{
+			name:      "Unicode escaped pg_sleep",
+			clause:    `U&"pg_sl\0065ep"(10) IS NOT NULL`,
+			wantError: true,
+			errorText: "calls pg_sleep*",
+		},
+		{
+			name:      "raw page reader",
+			clause:    "get_raw_page('pg_authid', 0) IS NOT NULL",
+			wantError: true,
+			errorText: "calls get_raw_page",
 		},
 
 		// Injection patterns
@@ -457,6 +512,18 @@ func TestValidateWhereClause(t *testing.T) {
 			wantError: true,
 			errorText: "/*",
 		},
+		{
+			name:      "semicolon after a literal",
+			clause:    "note = 'a;b'; DROP TABLE users",
+			wantError: true,
+			errorText: ";",
+		},
+		{
+			name:      "comment that only standard strings expose",
+			clause:    `a = 'x\' -- '`,
+			wantError: true,
+			errorText: "--",
+		},
 	}
 
 	for _, tt := range tests {
@@ -473,6 +540,112 @@ func TestValidateWhereClause(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCountRowsQueryError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		err     error
+		want    string
+		notWant []string
+	}{
+		{
+			name: "data exception withholds the message and detail",
+			err: &pgconn.PgError{Code: "22P02",
+				Message: `invalid input syntax for type integer: "secret-value"`,
+				Detail:  "secret-detail"},
+			want:    "SQLSTATE 22P02",
+			notWant: []string{"secret"},
+		},
+		{
+			name: "wrapped data exception",
+			err: fmt.Errorf("scan: %w", &pgconn.PgError{Code: "22012",
+				Message: "division by zero"}),
+			want:    "data exception (SQLSTATE 22012)",
+			notWant: []string{"division"},
+		},
+		{
+			name: "undefined column keeps its message but not its detail",
+			err: &pgconn.PgError{Code: "42703",
+				Message: `column "no_such_column" does not exist`,
+				Detail:  "secret-detail"},
+			want:    `column "no_such_column" does not exist (SQLSTATE 42703)`,
+			notWant: []string{"secret"},
+		},
+		{
+			name: "timeout",
+			err:  context.DeadlineExceeded,
+			want: "query timed out",
+		},
+		{
+			name:    "internal error is hidden",
+			err:     errors.New("secret internal failure"),
+			want:    "an internal error occurred",
+			notWant: []string{"secret"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := countRowsQueryError(tt.err)
+			if !strings.Contains(got, tt.want) {
+				t.Errorf("countRowsQueryError() = %q, want it to contain %q", got, tt.want)
+			}
+			for _, bad := range tt.notWant {
+				if strings.Contains(got, bad) {
+					t.Errorf("countRowsQueryError() = %q, must not contain %q", got, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestIsSystemNamespace(t *testing.T) {
+	t.Parallel()
+	for namespace, want := range map[string]bool{
+		"pg_catalog":         true,
+		"information_schema": true,
+		"pg_toast":           true,
+		"pg_temp_3":          true,
+		"pg_toast_temp_3":    true,
+		"public":             false,
+		"sales":              false,
+		"Information_Schema": false,
+		"my_pg_schema":       false,
+	} {
+		if got := isSystemNamespace(namespace); got != want {
+			t.Errorf("isSystemNamespace(%q) = %v, want %v", namespace, got, want)
+		}
+	}
+}
+
+// errRow is a pgx.Row whose Scan fails with err.
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
+
+// errQuerier is a rowQuerier whose every row fails with err.
+type errQuerier struct{ err error }
+
+func (q errQuerier) QueryRow(context.Context, string, ...any) pgx.Row {
+	return errRow(q)
+}
+
+func TestIsRefusedRelation_Errors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	refused, err := isRefusedRelation(ctx, errQuerier{pgx.ErrNoRows}, "public", "t")
+	if err != nil || !refused {
+		t.Errorf("no row: got refused=%v err=%v, want refused and no error", refused, err)
+	}
+
+	lookupErr := errors.New("lookup failed")
+	refused, err = isRefusedRelation(ctx, errQuerier{lookupErr}, "public", "t")
+	if !errors.Is(err, lookupErr) || refused {
+		t.Errorf("lookup error: got refused=%v err=%v, want the error and not refused", refused, err)
 	}
 }
 

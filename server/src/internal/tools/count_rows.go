@@ -11,9 +11,12 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -60,9 +63,11 @@ Use count_rows to efficiently determine data volume:
   (UNION, INTERSECT, EXCEPT), clauses such as ORDER BY, GROUP BY or
   LIMIT, and functions that read other tables or run a query given as
   text are rejected. Use query_database for anything more.
+- System catalogs (tables in pg_catalog, information_schema, pg_toast
+  or any other pg_ schema) are refused, with or without a WHERE clause.
 - Returns a single integer count - minimal token usage
 </important>`,
-			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns (no subqueries, set operations or table-reading functions; use query_database for those). Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
+			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns (no subqueries, set operations or table-reading functions; use query_database for those). System catalogs are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -76,7 +81,7 @@ Use count_rows to efficiently determine data volume:
 					},
 					"table": map[string]any{
 						"type":        "string",
-						"description": "Name of the table to count rows from",
+						"description": "Name of the table to count rows from. Tables in system schemas (pg_catalog, information_schema, pg_toast and other pg_ schemas) are refused.",
 					},
 					"schema": map[string]any{
 						"type":        "string",
@@ -167,10 +172,27 @@ Use count_rows to efficiently determine data volume:
 			}
 			defer cleanup()
 
-			var count int64
-			err := rot.Tx.QueryRow(ctx, sqlQuery).Scan(&count)
+			// The system catalogs hold other roles' data and the
+			// server's own state, which a role may read without being
+			// allowed query_database, so count_rows never filters them.
+			refused, err := isRefusedRelation(ctx, rot.Tx, schema, table)
 			if err != nil {
-				return mcp.NewToolError(fmt.Sprintf("SQL Query:\n%s\n\nError: %v", sqlQuery, err))
+				return mcp.NewToolError(fmt.Sprintf("Error: %s", countRowsQueryError(err)))
+			}
+			if refused {
+				logging.Warn("count_rows_relation_refused",
+					"schema", schema,
+					"table", table,
+				)
+				return mcp.NewToolError(fmt.Sprintf(
+					"Table %s.%s does not exist or is a system catalog, which count_rows does not count",
+					quoteIdentifier(schema), quoteIdentifier(table)))
+			}
+
+			var count int64
+			err = rot.Tx.QueryRow(ctx, sqlQuery).Scan(&count)
+			if err != nil {
+				return mcp.NewToolError(fmt.Sprintf("SQL Query:\n%s\n\nError: %s", sqlQuery, countRowsQueryError(err)))
 			}
 
 			// Log execution
@@ -192,67 +214,83 @@ Use count_rows to efficiently determine data volume:
 	}
 }
 
+// rowQuerier is the part of a transaction isRefusedRelation needs.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// relationNamespaceQuery returns the schema of the relation its
+// parameter, a quoted schema.table, resolves to, and no row when it
+// resolves to none. to_regclass returns NULL rather than raising an
+// error for a missing schema or relation.
+const relationNamespaceQuery = `SELECT n.nspname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.oid = pg_catalog.to_regclass($1)`
+
+// isRefusedRelation reports whether count_rows must refuse schema.table:
+// when it does not exist, or lives in pg_catalog, information_schema or
+// any schema whose name starts with pg_ (pg_toast, and the pg_temp_N and
+// pg_toast_temp_N schemas). Both cases give the caller the same answer,
+// so the refusal says no more about whether a relation exists than the
+// error for a missing table always has.
+func isRefusedRelation(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
+	var namespace string
+	err := q.QueryRow(ctx, relationNamespaceQuery,
+		quoteIdentifier(schema)+"."+quoteIdentifier(table)).Scan(&namespace)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return isSystemNamespace(namespace), nil
+}
+
+// isSystemNamespace reports whether namespace is a system schema, in
+// the sense isRefusedRelation uses. PostgreSQL reserves the pg_ prefix
+// for system schemas, so no application schema can be refused by it.
+func isSystemNamespace(namespace string) bool {
+	return namespace == "pg_catalog" || namespace == "information_schema" ||
+		strings.HasPrefix(namespace, "pg_")
+}
+
+// countRowsQueryError describes a count_rows query error for the
+// caller. A data exception (SQLSTATE class 22), such as a failed cast,
+// can quote the value that failed, which may come from a row the
+// predicate never matched, so only its SQLSTATE is returned. Other
+// server errors give their message and SQLSTATE but never the detail
+// field, which can quote row values too. Anything else goes through
+// safeToolQueryError, which hides internal errors.
+func countRowsQueryError(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if strings.HasPrefix(pgErr.Code, "22") {
+			return fmt.Sprintf("the query failed with a data exception (SQLSTATE %s); "+
+				"the server's message is withheld because it can quote table values. "+
+				"Check that each literal and cast matches its column's type", pgErr.Code)
+		}
+		return fmt.Sprintf("%s (SQLSTATE %s)", pgErr.Message, pgErr.Code)
+	}
+	return safeToolQueryError("", err)
+}
+
 // validateWhereClause checks that a WHERE clause is a simple predicate
-// over the table count_rows names. It blocks patterns that could be used
-// for denial of service or file access, calls to side-effecting
-// functions, and anything that reads beyond the named table: subqueries,
-// set operations, clauses that change the query's shape and functions
-// that run a query given as text or dump a relation. The query already
-// runs in a read-only transaction, which stops none of these.
+// over the table count_rows names. It refuses a statement terminator or
+// comment outside a literal, calls to side-effecting functions, and
+// anything that reads beyond the named table or delays, disrupts or
+// obfuscates: subqueries, set operations, clauses that change the
+// query's shape, and the functions sqllex.CheckPredicate lists. Every
+// check reads code only, so a literal such as '%;%' or '%copy %' and a
+// column such as generate_series_id are allowed. The query already runs
+// in a read-only transaction, which stops none of these.
 func validateWhereClause(clause string) error {
-	lower := strings.ToLower(clause)
-
-	// Dangerous patterns that could enable attacks even in read-only mode
-	dangerousPatterns := []struct {
-		pattern string
-		reason  string
-	}{
-		{"pg_sleep", "time-based denial of service"},
-		{"pg_cancel_backend", "can cancel other queries"},
-		{"pg_terminate_backend", "can terminate connections"},
-		{"dblink", "can connect to external databases"},
-		{"copy ", "file system access"},
-		{"copy(", "file system access"},
-		{"chr(", "character obfuscation"},
-		{"convert_from(", "character obfuscation"},
-		{"lo_import", "large object file import"},
-		{"lo_export", "large object file export"},
-		{"pg_read_file", "file system read access"},
-		{"pg_read_binary_file", "file system read access"},
-		{"pg_ls_dir", "directory listing"},
-		{"pg_stat_file", "file system stat access"},
-		{"generate_series", "denial of service via large result sets"},
-		{"pg_advisory_lock", "lock contention"},
-		{"current_setting", "configuration disclosure"},
+	if err := checkWhereClauseCode(clause); err != nil {
+		return err
 	}
 
-	for _, dp := range dangerousPatterns {
-		if strings.Contains(lower, dp.pattern) {
-			return fmt.Errorf("WHERE clause contains disallowed pattern '%s' (%s)", dp.pattern, dp.reason)
-		}
-	}
-
-	// Block statement terminators and comment markers that could enable injection
-	// Note: Single statements without these are allowed for legitimate filtering
-	injectionPatterns := []struct {
-		pattern string
-		reason  string
-	}{
-		{";", "multiple statements not allowed"},
-		{"--", "SQL comments not allowed"},
-		{"/*", "SQL block comments not allowed"},
-	}
-
-	for _, ip := range injectionPatterns {
-		if strings.Contains(clause, ip.pattern) {
-			return fmt.Errorf("WHERE clause contains disallowed pattern '%s' (%s)", ip.pattern, ip.reason)
-		}
-	}
-
-	// The substring list above misses quoted, escaped and unlisted
-	// spellings, and a read-only transaction does not stop a
-	// side-effecting function, so check for such calls as the query
-	// endpoint does (issue #646).
+	// A read-only transaction does not stop a side-effecting function,
+	// so check for such calls as the query endpoint does (issue #646).
 	if sqllex.CallsSideEffectingFunctionUnderAnyReading(clause) {
 		return fmt.Errorf("WHERE clause calls a function with side effects, which is not allowed")
 	}
@@ -264,5 +302,32 @@ func validateWhereClause(clause string) error {
 		return fmt.Errorf("WHERE clause must be a simple predicate over the named table (use query_database for anything more): %w", err)
 	}
 
+	return nil
+}
+
+// checkWhereClauseCode refuses a semicolon, line comment or block
+// comment outside a literal under either reading of a plain '...'
+// literal (see sqllex.StringReadings). A comment is harmless to the
+// token checks, which skip it, but nothing a filter needs, so it is
+// refused rather than trusted to end where both readings agree.
+func checkWhereClauseCode(clause string) error {
+	for _, reading := range sqllex.StringReadings {
+		for i := 0; i < len(clause); {
+			if j := sqllex.SkipNonCode(clause, i, reading); j != i {
+				switch {
+				case strings.HasPrefix(clause[i:], "--"):
+					return fmt.Errorf("WHERE clause contains disallowed pattern '--' (SQL comments not allowed)")
+				case strings.HasPrefix(clause[i:], "/*"):
+					return fmt.Errorf("WHERE clause contains disallowed pattern '/*' (SQL block comments not allowed)")
+				}
+				i = j
+				continue
+			}
+			if clause[i] == ';' {
+				return fmt.Errorf("WHERE clause contains disallowed pattern ';' (multiple statements not allowed)")
+			}
+			i++
+		}
+	}
 	return nil
 }

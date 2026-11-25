@@ -67,78 +67,136 @@ var predicateTopLevelKeywords = map[string]string{
 	"for": "a locking clause (FOR)",
 }
 
-// tableReadingFunctionFamilies holds the exact names, lower case, of
-// functions that run a query given as text or read the contents of a
-// relation, large object or replication stream other than the table the
-// predicate filters. Every family named "core" lists functions shipped
-// with current PostgreSQL, which a database test checks against pg_proc.
+// rejectedFunctionFamilies holds the exact names, lower case, of the
+// functions a predicate may not call, grouped by family, each with the
+// reason an error gives. Most read data beyond the table the predicate
+// filters: they run a query given as text or read the contents of a
+// relation, large object, file or replication stream. The rest delay or
+// disrupt the server, disclose its configuration, or build text that
+// validation cannot see. Every family marked core lists functions
+// shipped with current PostgreSQL, which a database test checks against
+// pg_proc.
 //
 // The core lists were built from the PostgreSQL 18 documentation (the
-// XML, text search, large object, logical decoding, sequence and
-// statistics function tables) and checked against a survey of pg_proc
-// on PostgreSQL 18: every pg_catalog function with an argument named
-// like a query, command or cursor, or of type regclass or refcursor, or
-// returning xml.
-var tableReadingFunctionFamilies = []struct {
+// XML, text search, large object, logical decoding, sequence,
+// statistics and system administration function tables) and checked
+// against a survey of pg_proc on PostgreSQL 18: every pg_catalog
+// function with an argument named like a query, command or cursor, or
+// of type regclass or refcursor, or returning xml. The pageinspect list
+// is that extension's functions on PostgreSQL 18.
+//
+// Matching is by token, never by substring, so a name is caught however
+// it is written (see CheckPredicate) and a column such as
+// generate_series_id is not.
+var rejectedFunctionFamilies = []struct {
 	family string
 	core   bool
+	reason string
 	names  []string
 }{
-	{"functions that run a query given as text", true, []string{
+	{"functions that run a query given as text", true, readsBeyondTable, []string{
 		"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
 		"ts_stat", "ts_rewrite",
 	}},
-	{"functions that read an open cursor", true, []string{
+	{"functions that read an open cursor", true, readsBeyondTable, []string{
 		"cursor_to_xml", "cursor_to_xmlschema",
 	}},
-	{"functions that dump a table, schema or database", true, []string{
+	{"functions that dump a table, schema or database", true, readsBeyondTable, []string{
 		"table_to_xml", "table_to_xmlschema", "table_to_xml_and_xmlschema",
 		"schema_to_xml", "schema_to_xmlschema", "schema_to_xml_and_xmlschema",
 		"database_to_xml", "database_to_xmlschema",
 		"database_to_xml_and_xmlschema",
 	}},
-	{"large object readers", true, []string{"lo_get", "loread", "lo_open"}},
-	{"logical decoding readers", true, []string{
+	{"large object readers", true, readsBeyondTable, []string{
+		"lo_get", "loread", "lo_open",
+	}},
+	{"large object file transfer", true, "reads or writes the server's file system", []string{
+		"lo_import", "lo_export",
+	}},
+	{"logical decoding readers", true, readsBeyondTable, []string{
 		"pg_logical_slot_peek_changes", "pg_logical_slot_peek_binary_changes",
 		"pg_logical_slot_get_changes", "pg_logical_slot_get_binary_changes",
 	}},
-	{"sequence readers", true, []string{
+	{"sequence readers", true, readsBeyondTable, []string{
 		"pg_sequence_last_value", "pg_get_sequence_data",
 	}},
-	{"other sessions' query text", true, []string{
+	{"other sessions' query text", true, readsBeyondTable, []string{
 		"pg_stat_get_backend_activity",
+	}},
+	{"file readers", true, "reads the server's file system", []string{
+		"pg_read_file", "pg_read_binary_file", "pg_stat_file",
+		"pg_current_logfile",
+	}},
+	{"raw page readers in pageinspect", false, "reads raw relation pages", []string{
+		"get_raw_page", "page_header", "page_checksum", "fsm_page_contents",
+		"heap_page_items", "heap_page_item_attrs", "tuple_data_split",
+		"heap_tuple_infomask_flags",
+		"bt_metap", "bt_page_stats", "bt_multi_page_stats", "bt_page_items",
+		"brin_page_type", "brin_metapage_info", "brin_revmap_data",
+		"brin_page_items",
+		"gin_metapage_info", "gin_page_opaque_info", "gin_leafpage_items",
+		"gist_page_opaque_info", "gist_page_items", "gist_page_items_bytea",
+		"hash_page_type", "hash_page_stats", "hash_page_items",
+		"hash_bitmap_info", "hash_metapage_info",
+	}},
+	{"configuration disclosure", true, "discloses server configuration", []string{
+		"current_setting",
+	}},
+	{"backend control", true, "can cancel or terminate other sessions", []string{
+		"pg_cancel_backend", "pg_terminate_backend",
+	}},
+	{"large result sets", true, "can exhaust resources with a large result set", []string{
+		"generate_series",
+	}},
+	{"character obfuscation", true, "builds text that validation cannot see", []string{
+		"chr", "convert_from",
 	}},
 }
 
-// tableReadingFunctionPrefixes are the name prefixes of whole families
-// of such functions, so that a member added in a later release is caught
-// too: dblink, which runs SQL on any server, and logical decoding.
-var tableReadingFunctionPrefixes = []string{"dblink", "pg_logical_slot_"}
+// readsBeyondTable is the reason given for a function that reads data
+// beyond the named table.
+const readsBeyondTable = "reads data beyond the named table"
 
-// tableReadingFunctions is the union of the family lists, built once.
-var tableReadingFunctions = func() map[string]bool {
-	names := make(map[string]bool)
-	for _, family := range tableReadingFunctionFamilies {
+// rejectedFunctionPrefixes are the name prefixes of whole families of
+// such functions, so that a member added in a later release is caught
+// too. pg_ls_ leaves out the pg_lsn type and its functions.
+var rejectedFunctionPrefixes = []struct {
+	prefix string
+	reason string
+}{
+	{"dblink", "runs SQL on another server"},
+	{"pg_logical_slot_", readsBeyondTable},
+	{"pg_ls_", "lists the server's file system"},
+	{"pg_sleep", "can delay the query"},
+	{"pg_advisory_", "takes advisory locks"},
+	{"pg_try_advisory_", "takes advisory locks"},
+}
+
+// rejectedFunctions maps each listed name to its reason, built once.
+var rejectedFunctions = func() map[string]string {
+	names := make(map[string]string)
+	for _, family := range rejectedFunctionFamilies {
 		for _, name := range family.names {
-			names[name] = true
+			names[name] = family.reason
 		}
 	}
 	return names
 }()
 
-// tableReadingFunctionName returns the listed name or prefix that name,
-// already folded to lower case, matches, so that an error names the
-// list entry rather than echoing the caller's text.
-func tableReadingFunctionName(name string) (string, bool) {
-	if tableReadingFunctions[name] {
-		return name, true
+// rejectedFunctionName returns the listed name or prefix that name,
+// already folded to lower case, matches, and the reason it is rejected,
+// so that an error names the list entry rather than echoing the
+// caller's text.
+func rejectedFunctionName(name string) (entry, reason string, ok bool) {
+	if reason, ok := rejectedFunctions[name]; ok {
+		return name, reason, true
 	}
-	for _, prefix := range tableReadingFunctionPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return prefix + "*", true
+	for _, p := range rejectedFunctionPrefixes {
+		if strings.HasPrefix(name, p.prefix) {
+			return p.prefix + "*", p.reason, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // CheckPredicateUnderAnyReading checks sql with CheckPredicate under
@@ -160,15 +218,21 @@ func CheckPredicateUnderAnyReading(sql string) error {
 // names, returning an error that names the first construct that is not:
 // an unquoted keyword from predicateRejectedKeywords anywhere, one from
 // predicateTopLevelKeywords outside parentheses, or a call to a function
-// from tableReadingFunctionFamilies or tableReadingFunctionPrefixes.
+// from rejectedFunctionFamilies or rejectedFunctionPrefixes.
 //
 // Text inside string literals, quoted identifiers, dollar quotes and
 // comments is never read as a keyword or a name, so name = 'select' and
 // "select" = 1 are predicates. A keyword written after a dot that
 // follows a name is a column label (t.order), as PostgreSQL's grammar
-// reads it, and is allowed. A word that starts with a digit is checked
-// for a keyword or function name at every suffix, because PostgreSQL
-// before 15 lexes 1union as a number followed by UNION.
+// reads it, and is allowed.
+//
+// Numbers are lexed as PostgreSQL's scanner does (see numberEnd), so
+// that a word glued to one is read as the separate word PostgreSQL
+// before 15 makes of it: 1union, 1.e0union and .5union are each a
+// number followed by UNION there. Such a word is checked for a keyword
+// or function name at every suffix, because a later release may lex
+// more of it as the number (0x1F, 1_000), and the dot inside a number
+// never makes the word after it a column label.
 //
 // A function is matched as a call, a name followed by an opening
 // parenthesis, however it is written: in any case, with or without a
@@ -237,8 +301,8 @@ func checkPredicateName(tokens []callToken, k, depth int) error {
 		return nil
 	}
 	for _, word := range candidates {
-		if name, ok := tableReadingFunctionName(word); ok {
-			return fmt.Errorf("calls %s, which reads data beyond the named table", name)
+		if name, reason, ok := rejectedFunctionName(word); ok {
+			return fmt.Errorf("calls %s, which %s", name, reason)
 		}
 	}
 	return nil
@@ -246,9 +310,10 @@ func checkPredicateName(tokens []callToken, k, depth int) error {
 
 // isColumnLabel reports whether the name at tokens[k] follows a dot
 // that itself follows a name, which makes it a column label even when
-// it is spelled like a keyword. A dot after a word that starts with a
-// digit does not count, because 1.union is the number 1. followed by
-// UNION to PostgreSQL before 15.
+// it is spelled like a keyword. A dot after a number is part of the
+// number (1.union is 1. followed by UNION), and a dot after a number
+// and the word glued to it does not count either (1abc.union), so that
+// neither can hide a keyword.
 func isColumnLabel(tokens []callToken, k int) bool {
 	return k >= 2 && tokens[k-1].kind == dotToken &&
 		tokens[k-2].kind == nameToken && !tokens[k-2].numeric

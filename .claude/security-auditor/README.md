@@ -62,11 +62,34 @@ moved.
   `sqllex.CheckPredicateUnderAnyReading` (`internal/sqllex/predicate.go`),
   which rejects `SELECT` and `TABLE` (every subquery), set operations,
   trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`, `FOR` at depth 0
-  and so on) and calls to functions that run a query given as text or
-  dump a relation (`query_to_xml`, `table_to_xml`, `lo_get`, `dblink*`
-  and others). A new SQL-taking tool that is not `query_database` needs
-  the same treatment; set-returning functions are inert in `WHERE`
-  because PostgreSQL rejects them there.
+  and so on) and calls, matched by token in any spelling (qualified,
+  quoted, `U&"..."`, `arg.func`), to `rejectedFunctionFamilies` and
+  `rejectedFunctionPrefixes`: functions that run a query given as text
+  or dump a relation (`query_to_xml`, `table_to_xml`, `lo_get`,
+  `dblink*`), read files or raw pages (`pg_read_file`, `pg_ls_*`,
+  pageinspect's `get_raw_page` and friends), or delay, signal or
+  obfuscate (`pg_sleep*`, `pg_terminate_backend`, `chr`). Only `;` and
+  comments are checked as characters, and only outside literals. A new
+  SQL-taking tool that is not `query_database` needs the same
+  treatment. Further rules for `count_rows`:
+  - It refuses any relation in `pg_catalog`, `information_schema` or a
+    `pg_*` schema (`pg_toast`, `pg_temp_N`), with or without `where`,
+    via `to_regclass` in the same read-only transaction
+    (`isRefusedRelation`), with the same message as a missing table.
+  - Filtering the named application table reveals that table's
+    contents one predicate at a time; that is by design, and bounded by
+    the connection role's grants on the table.
+  - A data exception (SQLSTATE class 22, such as a failed cast) can
+    quote a row value, so `countRowsQueryError` returns only its
+    SQLSTATE; other server errors give message and SQLSTATE, never
+    `Detail`.
+  - Set-returning functions are inert in `WHERE` (PostgreSQL rejects
+    them there) only while `ORDER BY` and `GROUP BY` cannot be
+    smuggled in. Numbers are lexed as PostgreSQL does (`numberEnd` in
+    `sqllex/side_effects.go`) so that `1.e0union` or `.5union`, which
+    PostgreSQL 13 and 14 read as a number then `UNION`, are caught.
+  - A user-defined function or view that reads elsewhere is not
+    detected; that is an accepted limitation.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.
   `ValidateDatabaseName` must still run on every override path: it is

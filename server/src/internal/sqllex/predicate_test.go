@@ -92,6 +92,50 @@ func TestCheckPredicate(t *testing.T) {
 		{"dblink prefix", "dblink_exec('x') IS NULL", "calls dblink*"},
 		{"after a number before 15", "1table_to_xml('t', true, false, '') IS NULL", "calls table_to_xml"},
 
+		// Functions that read files, pages or configuration, or that
+		// delay, disrupt or obfuscate, matched by token however written.
+		{"file reader", "pg_read_file('PG_VERSION') IS NOT NULL", "calls pg_read_file"},
+		{"Unicode escaped file reader", `U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`, "calls pg_read_file"},
+		{"Unicode binary file reader", `U&"pg_read_binary_file"('PG_VERSION') IS NOT NULL`, "calls pg_read_binary_file"},
+		{"Unicode file stat", `U&"pg_stat_fil\0065"('PG_VERSION') IS NOT NULL`, "calls pg_stat_file"},
+		{"Unicode sleep", `U&"pg_sl\0065ep"(1) IS NOT NULL`, "calls pg_sleep*"},
+		{"Unicode setting", `U&"current_s\0065tting"('data_directory') IS NOT NULL`, "calls current_setting"},
+		{"qualified sleep_for", "pg_catalog.pg_sleep_for('1s') IS NOT NULL", "calls pg_sleep*"},
+		{"log file", "pg_current_logfile() IS NOT NULL", "calls pg_current_logfile"},
+		{"directory listing", `"pg_ls_waldir"() IS NOT NULL`, "calls pg_ls_*"},
+		{"advisory lock", "pg_try_advisory_lock(1)", "calls pg_try_advisory_*"},
+		{"large object import", "lo_import('/etc/hostname') > 0", "calls lo_import"},
+		{"terminate", "pg_terminate_backend(1)", "calls pg_terminate_backend"},
+		{"series", "id = ANY(array(generate_series(1, 3)))", "calls generate_series"},
+		{"chr", "name = chr(65)", "calls chr"},
+		{"convert_from", "name = convert_from('\\x41', 'UTF8')", "calls convert_from"},
+		{"raw page", "get_raw_page('pg_authid', 0) IS NOT NULL", "calls get_raw_page"},
+		{"heap page items", "heap_page_items('\\x00') IS NOT NULL", "calls heap_page_items"},
+		{"field-selected setting", "('data_directory'::text).current_setting IS NOT NULL", "calls current_setting"},
+		{"LSN function is not a listing", "pg_lsn_cmp('0/0', '0/0') = 0", ""},
+
+		// Filters that a substring match would have refused.
+		{"semicolon in a literal", "note LIKE '%;%'", ""},
+		{"dashes in a literal", "url LIKE '%--%'", ""},
+		{"comment opener in a literal", "path LIKE '/*%'", ""},
+		{"copy in a literal", "body ILIKE '%copy %'", ""},
+		{"listed name as a column prefix", "generate_series_id = 1 AND chr_count > 0", ""},
+
+		// Numbers glued to a keyword, as PostgreSQL before 15 lexes them.
+		{"after an exponent", "x = 1.e0union all values (1)", "set operation (UNION)"},
+		{"after a leading-dot decimal", "x BETWEEN 0 AND.5union all values (1)", "set operation (UNION)"},
+		{"after a leading-dot decimal and FROM", "x IS DISTINCT FROM.5union all values (1)", "set operation (UNION)"},
+		{"ORDER BY after an exponent", "x = 1.e0order by 1", "ORDER BY"},
+		{"GROUP BY after an exponent", "x = 1.e0group by 1.e0having true", "GROUP BY"},
+		{"after a signed exponent", "x = 1e+5union all values (1)", "set operation (UNION)"},
+		{"after a negative exponent", "x = 2.5E-3union all values (1)", "set operation (UNION)"},
+		{"after an exponent with no digits", "x = 1eunion", "set operation (UNION)"},
+		{"after a dot after a number", "x = 1 .union", "set operation (UNION)"},
+		{"after a dot after a glued word", "x = 1abc.union", "set operation (UNION)"},
+		{"call after an exponent", "x = 1.e0table_to_xml('t', true, false, '') IS NULL", "calls table_to_xml"},
+		{"decimal comparisons", "x > 1.5e3 AND y < .25 AND z BETWEEN 1. AND 2", ""},
+		{"range of numbers", "x::text = '1..2'", ""},
+
 		// Unreadable input fails closed.
 		{"UESCAPE", `U&"d!0061ta" UESCAPE '!' = 1`, ErrPredicateUnreadable.Error()},
 		{"undecodable Unicode identifier", `U&"\zzzz" = 1`, ErrPredicateUnreadable.Error()},
@@ -157,17 +201,17 @@ func TestCheckPredicate_ErrorDoesNotEchoInput(t *testing.T) {
 	}
 }
 
-// tableReadingFunctionMinVersion holds the server_version_num of the
+// rejectedFunctionMinVersion holds the server_version_num of the
 // first release to ship each listed core function added after
 // PostgreSQL 14, the oldest release CI tests against.
-var tableReadingFunctionMinVersion = map[string]int{
+var rejectedFunctionMinVersion = map[string]int{
 	"pg_get_sequence_data": 180000,
 }
 
-// TestTableReadingFunctions_CoreNamesExist checks every name in a core
+// TestRejectedFunctions_CoreNamesExist checks every name in a core
 // family against pg_proc on the test server, so that a misspelled name,
 // which would never match a real call, fails here.
-func TestTableReadingFunctions_CoreNamesExist(t *testing.T) {
+func TestRejectedFunctions_CoreNamesExist(t *testing.T) {
 	conn := connectSideEffectTestDB(t)
 	ctx := context.Background()
 
@@ -177,17 +221,17 @@ func TestTableReadingFunctions_CoreNamesExist(t *testing.T) {
 		t.Fatalf("failed to read server_version_num: %v", err)
 	}
 
-	for name := range tableReadingFunctionMinVersion {
-		if !tableReadingFunctions[name] {
-			t.Errorf("tableReadingFunctionMinVersion names %q, which no family lists", name)
+	for name := range rejectedFunctionMinVersion {
+		if _, ok := rejectedFunctions[name]; !ok {
+			t.Errorf("rejectedFunctionMinVersion names %q, which no family lists", name)
 		}
 	}
-	for _, family := range tableReadingFunctionFamilies {
+	for _, family := range rejectedFunctionFamilies {
 		if !family.core {
 			continue
 		}
 		for _, name := range family.names {
-			if minVersion, ok := tableReadingFunctionMinVersion[name]; ok && serverVersion < minVersion {
+			if minVersion, ok := rejectedFunctionMinVersion[name]; ok && serverVersion < minVersion {
 				t.Logf("skipping %q: needs server_version_num %d, server is %d",
 					name, minVersion, serverVersion)
 				continue
@@ -203,4 +247,53 @@ func TestTableReadingFunctions_CoreNamesExist(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestRejectedFunctions_PageinspectNamesExist checks the pageinspect
+// family against that extension's functions, created inside a
+// transaction that is rolled back so the test database is left as it
+// was. It skips when the server does not ship pageinspect.
+func TestRejectedFunctions_PageinspectNamesExist(t *testing.T) {
+	conn := connectSideEffectTestDB(t)
+	ctx := context.Background()
+
+	var available bool
+	if err := conn.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pageinspect')").
+		Scan(&available); err != nil {
+		t.Fatalf("failed to read pg_available_extensions: %v", err)
+	}
+	if !available {
+		t.Skip("pageinspect is not available on the test server")
+	}
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx,
+		"CREATE SCHEMA ai_wb_pageinspect_check; "+
+			"CREATE EXTENSION pageinspect SCHEMA ai_wb_pageinspect_check"); err != nil {
+		t.Skipf("could not create pageinspect (it may already exist): %v", err)
+	}
+
+	for _, family := range rejectedFunctionFamilies {
+		if family.family != "raw page readers in pageinspect" {
+			continue
+		}
+		for _, name := range family.names {
+			var exists bool
+			if err := tx.QueryRow(ctx,
+				"SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1)",
+				name).Scan(&exists); err != nil {
+				t.Fatalf("failed to look up %q: %v", name, err)
+			}
+			if !exists {
+				t.Errorf("pageinspect function %q is not in pg_proc", name)
+			}
+		}
+		return
+	}
+	t.Fatal("no pageinspect family found")
 }

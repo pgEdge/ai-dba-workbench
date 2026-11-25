@@ -262,9 +262,11 @@ type callToken struct {
 	text string
 	// quoted is set for a quoted identifier, which is never a keyword.
 	quoted bool
-	// numeric is set for a word that starts with a digit. PostgreSQL
-	// before 15 lexes 1pg_reload_conf as a number followed by an
-	// identifier, so every suffix of such a word is a candidate name.
+	// numeric is set for a word glued to the number before it, as in
+	// 1pg_reload_conf, which PostgreSQL before 15 lexes as a number
+	// followed by an identifier. Numbers themselves are otherToken
+	// (see numberEnd), and every suffix of such a word is a candidate
+	// name.
 	numeric bool
 }
 
@@ -337,7 +339,7 @@ func CallsSideEffectingFunction(sql string, reading StringReading) bool {
 // callsWithParenthesis reports whether the name at tokens[k], which an
 // opening parenthesis follows, calls a side-effecting function: it is
 // qualified with a schema in sideEffectingSchemas, it is listed, or it
-// is a word starting with a digit with a listed suffix.
+// is a word glued to a number with a listed suffix.
 func callsWithParenthesis(tokens []callToken, k int) bool {
 	tok := tokens[k]
 	if k >= 2 && tokens[k-1].kind == dotToken &&
@@ -600,20 +602,40 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			continue
 		}
 
+		if isDigit(ch) || (ch == '.' && i+1 < len(sql) && isDigit(sql[i+1])) {
+			// A number, then any identifier characters that follow it,
+			// which PostgreSQL before 15 lexes as a separate word: 1.e0union
+			// is the number 1.e0 followed by UNION, and .5union is .5
+			// followed by UNION. PostgreSQL 15 and later reject such
+			// trailing junk, so reading it as a word is safe for both.
+			i = numberEnd(sql, i)
+			tokens = append(tokens, callToken{kind: otherToken})
+			if i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
+				start := i
+				i = wordEnd(sql, i)
+				word := strings.ToLower(sql[start:i])
+				if word == "uescape" {
+					return nil, false
+				}
+				// numeric marks a word glued to a number, every suffix
+				// of which is a candidate name: a later release may lex
+				// more of it as the number (0x1F, 1_000), and reading
+				// too many candidates is the safe direction.
+				tokens = append(tokens, callToken{
+					kind: nameToken, text: word, numeric: true,
+				})
+			}
+			continue
+		}
+
 		if IsIdentChar(ch) {
 			start := i
-			for i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
-				i++
-			}
+			i = wordEnd(sql, i)
 			word := strings.ToLower(sql[start:i])
 			if word == "uescape" {
 				return nil, false
 			}
-			tokens = append(tokens, callToken{
-				kind:    nameToken,
-				text:    word,
-				numeric: ch >= '0' && ch <= '9',
-			})
+			tokens = append(tokens, callToken{kind: nameToken, text: word})
 			continue
 		}
 
@@ -621,6 +643,49 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 		i++
 	}
 	return tokens, true
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// wordEnd returns the index just past the unquoted word starting at
+// s[i]: identifier characters and $, as in PostgreSQL's ident_cont.
+func wordEnd(s string, i int) int {
+	for i < len(s) && (IsIdentChar(s[i]) || s[i] == '$') {
+		i++
+	}
+	return i
+}
+
+// numberEnd returns the index just past the numeric literal starting at
+// s[i], a digit or a dot before a digit, following the integer, decimal
+// and real rules of PostgreSQL's lexer: digits, an optional dot and
+// digits (but not a dot that another dot follows, which is decimalfail
+// in scan.l), then an optional exponent of E, an optional sign and at
+// least one digit. An E that no digit follows is not part of the number
+// (realfail in scan.l).
+func numberEnd(s string, i int) int {
+	for i < len(s) && isDigit(s[i]) {
+		i++
+	}
+	if i < len(s) && s[i] == '.' && (i+1 >= len(s) || s[i+1] != '.') {
+		i++
+		for i < len(s) && isDigit(s[i]) {
+			i++
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if j < len(s) && isDigit(s[j]) {
+			for j < len(s) && isDigit(s[j]) {
+				j++
+			}
+			i = j
+		}
+	}
+	return i
 }
 
 // punctuationKind is the token kind of the single character ch, which

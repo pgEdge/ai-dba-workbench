@@ -75,13 +75,26 @@ do not copy either into another package.
   `tokenizeForCalls`, reject unquoted `SELECT`, `TABLE`, set operations
   and trailing-clause keywords (`FOR` only outside parentheses, so
   `substring(x FOR 3)` passes; a keyword after `name.` is a column
-  label and passes), check every suffix of a word starting with a digit
-  (`1union`), and reject calls, including field selection, to
-  `tableReadingFunctionFamilies` and the `dblink`/`pg_logical_slot_`
-  prefixes. They fail closed with `ErrPredicateUnreadable` on a
-  tokeniser failure or unbalanced parentheses, and errors name the list
-  entry, never the caller's text. Version-gate a new core name in
-  `tableReadingFunctionMinVersion`.
+  label and passes), and reject calls, including field selection, to
+  `rejectedFunctionFamilies` and `rejectedFunctionPrefixes` (`dblink`,
+  `pg_logical_slot_`, `pg_ls_`, `pg_sleep`, `pg_advisory_`,
+  `pg_try_advisory_`). Each family carries the reason its error gives.
+  Match names by token, never by substring: a substring list misses
+  `U&"pg_r\0065ad_file"` and refuses a `generate_series_id` column.
+  They fail closed with `ErrPredicateUnreadable` on a tokeniser failure
+  or unbalanced parentheses, and errors name the list entry, never the
+  caller's text. Version-gate a new core name in
+  `rejectedFunctionMinVersion`; the pageinspect family is checked by
+  its own test, which creates the extension in a rolled-back
+  transaction.
+- Numbers: `tokenizeForCalls` lexes a number as PostgreSQL's scanner
+  does (`numberEnd`: digits, a dot, digits, then an exponent only when
+  digits follow it), as an `otherToken`, and any word glued to it as a
+  `numeric` name token whose every suffix is checked. That catches
+  what PostgreSQL 13 and 14 read as a number followed by a keyword or
+  function (`1union`, `1.e0union`, `.5union`, `1e+5union`), and a dot
+  inside a number never makes the next word a column label. PostgreSQL
+  15 and later reject such trailing junk.
 
 ## Prefixing EXPLAIN
 
@@ -119,7 +132,11 @@ already knows the session's string reading; it fails closed.
   does not start with a keyword EXPLAIN only plans (`explainOnlyPlans`),
   as a second guard behind `PlainExplainPrefix`.
 - `count_rows` (`validateWhereClause`): refuses, and also refuses any
-  clause `CheckPredicateUnderAnyReading` rejects. `query_datastore`
+  clause `CheckPredicateUnderAnyReading` rejects, or with `;` or a
+  comment outside a literal. The handler also refuses system-schema
+  relations (`isRefusedRelation`) and withholds class-22 error text
+  (`countRowsQueryError`); filtering a named application table
+  revealing its own contents is by design. `query_datastore`
   takes no SQL since #566, so it needs no check.
 
 Any new path that classifies user SQL by its first keyword must use
@@ -130,4 +147,7 @@ side-effect check.
 
 A user-defined function, view, operator or cast that calls one of
 these functions internally is not detected; only the database knows
-what it does.
+what it does. For `count_rows` this is an accepted limitation.
+Set-returning functions are inert in a `WHERE` clause only because
+PostgreSQL rejects them there, which holds only while `ORDER BY` and
+`GROUP BY` cannot be smuggled in, so keep those rejected.

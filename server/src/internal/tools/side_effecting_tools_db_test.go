@@ -91,6 +91,66 @@ func TestCountRows_Database(t *testing.T) {
 		})
 	}
 
+	// Unicode-escaped spellings of listed functions, which PostgreSQL
+	// resolves to the real function, so a substring match missed them.
+	for _, where := range []string{
+		`U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`,
+		`U&"pg_read_binary_file"('PG_VERSION') IS NOT NULL`,
+		`U&"pg_stat_fil\0065"('PG_VERSION') IS NOT NULL`,
+		`U&"pg_sl\0065ep"(0) IS NOT NULL`,
+		`U&"current_s\0065tting"('data_directory') IS NOT NULL`,
+	} {
+		t.Run("Unicode-escaped function: "+where, func(t *testing.T) {
+			args := base()
+			args["where"] = where
+			resp := callTool(t, tool, ctx, args)
+			text := responseText(resp)
+			if !resp.IsError || !strings.Contains(text, "Invalid WHERE clause") ||
+				strings.Contains(text, "Count:") {
+				t.Fatalf("got %+v, want the WHERE clause refused", resp)
+			}
+		})
+	}
+
+	// System catalogs are refused with or without a WHERE clause,
+	// with the same message as a table that does not exist.
+	for _, tc := range []struct{ schema, table, where string }{
+		{"pg_catalog", "pg_authid", ""},
+		{"pg_catalog", "pg_authid", "rolname = 'postgres'"},
+		{"information_schema", "tables", ""},
+		{"pg_toast", "pg_toast_1255", ""},
+		{resolverTestSchemaName, "no_such_table", ""},
+	} {
+		t.Run("refused relation: "+tc.schema+"."+tc.table+" "+tc.where, func(t *testing.T) {
+			args := base()
+			args["schema"] = tc.schema
+			args["table"] = tc.table
+			if tc.where != "" {
+				args["where"] = tc.where
+			}
+			resp := callTool(t, tool, ctx, args)
+			text := responseText(resp)
+			if !resp.IsError ||
+				!strings.Contains(text, "does not exist or is a system catalog") ||
+				strings.Contains(text, "Count:") {
+				t.Fatalf("got %+v, want the relation refused", resp)
+			}
+		})
+	}
+
+	// A failed cast reports a data exception whose message would quote
+	// the row value; only the SQLSTATE may reach the caller.
+	t.Run("data exception withholds the value", func(t *testing.T) {
+		args := base()
+		args["where"] = "CASE WHEN id > 0 THEN name::int = 0 END"
+		resp := callTool(t, tool, ctx, args)
+		text := responseText(resp)
+		if !resp.IsError || !strings.Contains(text, "SQLSTATE 22P02") ||
+			strings.Contains(text, "resolver-test") {
+			t.Fatalf("got %+v, want SQLSTATE 22P02 without the row value", resp)
+		}
+	})
+
 	t.Run("invalid WHERE clause", func(t *testing.T) {
 		args := base()
 		args["where"] = "no_such_column = 1"

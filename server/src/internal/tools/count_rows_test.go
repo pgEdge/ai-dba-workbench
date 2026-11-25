@@ -255,6 +255,55 @@ func TestValidateWhereClause(t *testing.T) {
 			wantError: false,
 		},
 
+		{
+			name:      "allowed functions and casts",
+			clause:    "lower(name) LIKE 'x%' AND CAST(n AS numeric(10,2)) > 1 AND ts > now() - interval '1 day'",
+			wantError: false,
+		},
+		{
+			name:      "column qualified with the named table",
+			clause:    "t.id = 1 AND public.t.id < 9",
+			wantError: false,
+		},
+
+		// Catalog readers off the allow-list
+		{
+			name:      "pg_get_functiondef",
+			clause:    "pg_get_functiondef(1) IS NULL",
+			wantError: true,
+			errorText: "does not allow",
+		},
+		{
+			name:      "obj_description",
+			clause:    "obj_description(1) IS NULL",
+			wantError: true,
+			errorText: "does not allow",
+		},
+		{
+			name:      "regclass literal",
+			clause:    "regclass 'pg_authid' IS NOT NULL",
+			wantError: true,
+			errorText: "regclass type",
+		},
+		{
+			name:      "cast to regclass",
+			clause:    "'pg_authid'::regclass IS NOT NULL",
+			wantError: true,
+			errorText: "regclass type",
+		},
+		{
+			name:      "column of another table",
+			clause:    "other.id = 1",
+			wantError: true,
+			errorText: "something other than the named table",
+		},
+		{
+			name:      "number glued to a literal",
+			clause:    "id = 1x''",
+			wantError: true,
+			errorText: "number with a letter",
+		},
+
 		// Reads beyond the named table
 		{
 			name:      "UNION read of another table",
@@ -277,7 +326,7 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "EXISTS subquery",
 			clause:    "EXISTS (SELECT 1 FROM pg_authid)",
 			wantError: true,
-			errorText: "subquery (SELECT)",
+			errorText: "subquery (EXISTS)",
 		},
 		{
 			name:      "IN TABLE",
@@ -301,13 +350,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "qualified table_to_xml",
 			clause:    "pg_catalog.table_to_xml('pg_authid', true, false, '') IS NULL",
 			wantError: true,
-			errorText: "calls table_to_xml",
+			errorText: "does not allow",
 		},
 		{
 			name:      "quoted table_to_xml",
 			clause:    `"table_to_xml"('pg_authid', true, false, '') IS NULL`,
 			wantError: true,
-			errorText: "calls table_to_xml",
+			errorText: "does not allow",
 		},
 		{
 			name:      "qualified query_to_xml",
@@ -325,13 +374,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "pg_sleep",
 			clause:    "1=1 AND pg_sleep(10)=''",
 			wantError: true,
-			errorText: "pg_sleep",
+			errorText: "does not allow",
 		},
 		{
 			name:      "pg_sleep uppercase",
 			clause:    "1=1 AND PG_SLEEP(10)=''",
 			wantError: true,
-			errorText: "pg_sleep",
+			errorText: "does not allow",
 		},
 		{
 			name:      "generate_series",
@@ -343,7 +392,7 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "generate_series called directly",
 			clause:    "id = ANY(array(generate_series(1, 1000000000)))",
 			wantError: true,
-			errorText: "calls generate_series",
+			errorText: "does not allow",
 		},
 
 		// Dangerous patterns - backend control
@@ -398,31 +447,31 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "copy with paren",
 			clause:    "copy(SELECT * FROM users)",
 			wantError: true,
-			errorText: "subquery (SELECT)",
+			errorText: "does not allow",
 		},
 		{
 			name:      "pg_read_file",
 			clause:    "pg_read_file('/etc/passwd')",
 			wantError: true,
-			errorText: "pg_read_file",
+			errorText: "does not allow",
 		},
 		{
 			name:      "pg_read_binary_file",
 			clause:    "pg_read_binary_file('/etc/passwd')",
 			wantError: true,
-			errorText: "pg_read_binary_file",
+			errorText: "does not allow",
 		},
 		{
 			name:      "pg_ls_dir",
 			clause:    "pg_ls_dir('/')",
 			wantError: true,
-			errorText: "calls pg_ls_*",
+			errorText: "does not allow",
 		},
 		{
 			name:      "pg_stat_file",
 			clause:    "pg_stat_file('/etc/passwd')",
 			wantError: true,
-			errorText: "pg_stat_file",
+			errorText: "does not allow",
 		},
 
 		// Dangerous patterns - large objects
@@ -444,13 +493,13 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "chr function",
 			clause:    "chr(59)||chr(68)",
 			wantError: true,
-			errorText: "calls chr",
+			errorText: "does not allow",
 		},
 		{
 			name:      "convert_from",
 			clause:    "convert_from(decode('test', 'base64'), 'UTF8')",
 			wantError: true,
-			errorText: "calls convert_from",
+			errorText: "does not allow",
 		},
 
 		// Dangerous patterns - lock contention
@@ -466,31 +515,31 @@ func TestValidateWhereClause(t *testing.T) {
 			name:      "current_setting",
 			clause:    "current_setting('config_file')",
 			wantError: true,
-			errorText: "current_setting",
+			errorText: "does not allow",
 		},
 		{
 			name:      "Unicode escaped current_setting",
 			clause:    `U&"current_s\0065tting"('config_file') IS NOT NULL`,
 			wantError: true,
-			errorText: "calls current_setting",
+			errorText: "does not allow",
 		},
 		{
 			name:      "Unicode escaped pg_read_file",
 			clause:    `U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`,
 			wantError: true,
-			errorText: "calls pg_read_file",
+			errorText: "does not allow",
 		},
 		{
 			name:      "Unicode escaped pg_sleep",
 			clause:    `U&"pg_sl\0065ep"(10) IS NOT NULL`,
 			wantError: true,
-			errorText: "calls pg_sleep*",
+			errorText: "does not allow",
 		},
 		{
 			name:      "raw page reader",
 			clause:    "get_raw_page('pg_authid', 0) IS NOT NULL",
 			wantError: true,
-			errorText: "calls get_raw_page",
+			errorText: "does not allow",
 		},
 
 		// Injection patterns
@@ -528,7 +577,7 @@ func TestValidateWhereClause(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateWhereClause(tt.clause)
+			err := validateWhereClause(tt.clause, "public", "t")
 			if (err != nil) != tt.wantError {
 				t.Errorf("validateWhereClause(%q) error = %v, wantError %v",
 					tt.clause, err, tt.wantError)
@@ -563,16 +612,29 @@ func TestCountRowsQueryError(t *testing.T) {
 			name: "wrapped data exception",
 			err: fmt.Errorf("scan: %w", &pgconn.PgError{Code: "22012",
 				Message: "division by zero"}),
-			want:    "data exception (SQLSTATE 22012)",
+			want:    "SQLSTATE 22012); the server's message is withheld",
 			notWant: []string{"division"},
 		},
 		{
-			name: "undefined column keeps its message but not its detail",
+			name: "undefined column gives a fixed hint without the name",
 			err: &pgconn.PgError{Code: "42703",
-				Message: `column "no_such_column" does not exist`,
-				Detail:  "secret-detail"},
-			want:    `column "no_such_column" does not exist (SQLSTATE 42703)`,
+				Message: `column "secret_column" does not exist`,
+				Detail:  "secret-detail", Hint: "secret-hint", Where: "secret-where"},
+			want:    "(SQLSTATE 42703); the server's message is withheld because it can quote table values. Hint: a column named in the where clause does not exist",
 			notWant: []string{"secret"},
+		},
+		{
+			name: "syntax error quoting a converted value",
+			err: &pgconn.PgError{Code: "42601",
+				Message: `syntax error in tsquery: "secret value"`},
+			want:    "SQLSTATE 42601",
+			notWant: []string{"secret", "tsquery"},
+		},
+		{
+			name:    "code with no hint",
+			err:     &pgconn.PgError{Code: "XX000", Message: "secret internal"},
+			want:    "(SQLSTATE XX000); the server's message is withheld because it can quote table values",
+			notWant: []string{"secret", "Hint"},
 		},
 		{
 			name: "timeout",

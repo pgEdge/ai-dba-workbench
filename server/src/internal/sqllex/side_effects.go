@@ -246,6 +246,8 @@ const (
 	commaToken
 	// semicolonToken is ";".
 	semicolonToken
+	// typeCastToken is "::".
+	typeCastToken
 	// otherToken is any other operator, punctuation or literal.
 	otherToken
 )
@@ -262,12 +264,24 @@ type callToken struct {
 	text string
 	// quoted is set for a quoted identifier, which is never a keyword.
 	quoted bool
+	// exact is the name as PostgreSQL resolves it: an unquoted word with
+	// only ASCII letters folded to lower case, as the server folds it in
+	// a multibyte encoding, and a quoted identifier exactly as written,
+	// after decoding. text folds every letter, which can only make a
+	// match against a list of names to refuse more likely, whilst exact
+	// is what a list of names to allow must match.
+	exact string
 	// numeric is set for a word glued to the number before it, as in
 	// 1pg_reload_conf, which PostgreSQL before 15 lexes as a number
 	// followed by an identifier. Numbers themselves are otherToken
 	// (see numberEnd), and every suffix of such a word is a candidate
 	// name.
 	numeric bool
+	// glued is set on a number that an identifier character, $ or quote
+	// follows directly, as in 1x'' or 1.e0union. PostgreSQL 15 and later
+	// reject that as trailing junk, whilst earlier releases read the two
+	// apart, in ways that differ between releases.
+	glued bool
 }
 
 // isKeyword reports whether tok is the unquoted word keyword, which is
@@ -591,7 +605,8 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 				return nil, false
 			case isIdent:
 				tokens = append(tokens, callToken{
-					kind: nameToken, text: name, quoted: true,
+					kind: nameToken, text: strings.ToLower(name),
+					exact: name, quoted: true,
 				})
 			case isCommentStart(sql, i):
 				// Comments are transparent, as whitespace is.
@@ -609,7 +624,10 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			// followed by UNION. PostgreSQL 15 and later reject such
 			// trailing junk, so reading it as a word is safe for both.
 			i = numberEnd(sql, i)
-			tokens = append(tokens, callToken{kind: otherToken})
+			tokens = append(tokens, callToken{
+				kind:  otherToken,
+				glued: i < len(sql) && gluesToNumber(sql[i]),
+			})
 			if i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
 				start := i
 				i = wordEnd(sql, i)
@@ -622,7 +640,8 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 				// more of it as the number (0x1F, 1_000), and reading
 				// too many candidates is the safe direction.
 				tokens = append(tokens, callToken{
-					kind: nameToken, text: word, numeric: true,
+					kind: nameToken, text: word, exact: asciiLower(sql[start:i]),
+					numeric: true,
 				})
 			}
 			continue
@@ -635,7 +654,15 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 			if word == "uescape" {
 				return nil, false
 			}
-			tokens = append(tokens, callToken{kind: nameToken, text: word})
+			tokens = append(tokens, callToken{
+				kind: nameToken, text: word, exact: asciiLower(sql[start:i]),
+			})
+			continue
+		}
+
+		if ch == ':' && i+1 < len(sql) && sql[i+1] == ':' {
+			tokens = append(tokens, callToken{kind: typeCastToken})
+			i += 2
 			continue
 		}
 
@@ -646,6 +673,47 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 }
 
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// gluesToNumber reports whether b, directly after a number, makes
+// PostgreSQL 15 and later reject the number as trailing junk: an
+// identifier character, $, or the quote that starts a literal or a
+// quoted identifier.
+func gluesToNumber(b byte) bool {
+	return IsIdentChar(b) || b == '$' || b == '\'' || b == '"'
+}
+
+// asciiLower folds the ASCII letters of s to lower case and leaves every
+// other byte alone, as PostgreSQL folds an unquoted identifier in a
+// multibyte encoding.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// digitsEnd returns the index just past the run of digits starting at
+// s[i], a digit, allowing the single underscores between two digits
+// that PostgreSQL 16 accepts as digit separators (1_000). An underscore
+// that no digit follows ends the run, so 1_x is a number glued to a
+// word.
+func digitsEnd(s string, i int) int {
+	for i < len(s) {
+		switch {
+		case isDigit(s[i]):
+			i++
+		case s[i] == '_' && i > 0 && isDigit(s[i-1]) &&
+			i+1 < len(s) && isDigit(s[i+1]):
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
 
 // wordEnd returns the index just past the unquoted word starting at
 // s[i]: identifier characters and $, as in PostgreSQL's ident_cont.
@@ -662,16 +730,13 @@ func wordEnd(s string, i int) int {
 // digits (but not a dot that another dot follows, which is decimalfail
 // in scan.l), then an optional exponent of E, an optional sign and at
 // least one digit. An E that no digit follows is not part of the number
-// (realfail in scan.l).
+// (realfail in scan.l). Each run of digits may hold PostgreSQL 16's
+// digit separators (see digitsEnd). Hexadecimal, octal and binary
+// integers (0x1F) are not modeled: they read as 0 glued to a word.
 func numberEnd(s string, i int) int {
-	for i < len(s) && isDigit(s[i]) {
-		i++
-	}
+	i = digitsEnd(s, i)
 	if i < len(s) && s[i] == '.' && (i+1 >= len(s) || s[i+1] != '.') {
-		i++
-		for i < len(s) && isDigit(s[i]) {
-			i++
-		}
+		i = digitsEnd(s, i+1)
 	}
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
 		j := i + 1
@@ -679,10 +744,7 @@ func numberEnd(s string, i int) int {
 			j++
 		}
 		if j < len(s) && isDigit(s[j]) {
-			for j < len(s) && isDigit(s[j]) {
-				j++
-			}
-			i = j
+			i = digitsEnd(s, j)
 		}
 	}
 	return i
@@ -715,10 +777,8 @@ func isCommentStart(s string, i int) bool {
 
 // quotedIdentifierAt reports whether the non-code region s[i:end] that
 // SkipNonCode found is a quoted identifier, "..." or U&"...", and if so
-// returns its name folded to lower case. decoded is false when a U&"..."
-// identifier holds an escape that cannot be decoded. Folding a quoted
-// name, which PostgreSQL keeps as written, can only make a match more
-// likely, which is the safe direction.
+// returns its name as written, after decoding. decoded is false when a
+// U&"..." identifier holds an escape that cannot be decoded.
 func quotedIdentifierAt(s string, i, end int) (name string, isIdent, decoded bool) {
 	unicode := false
 	switch {
@@ -744,7 +804,7 @@ func quotedIdentifierAt(s string, i, end int) (name string, isIdent, decoded boo
 			return "", true, false
 		}
 	}
-	return strings.ToLower(body), true, true
+	return body, true, true
 }
 
 // decodeUnicodeEscapes decodes the escapes of a U&"..." identifier body

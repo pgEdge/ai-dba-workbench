@@ -69,32 +69,51 @@ do not copy either into another package.
   `pg_proc`, skipping names in `coreFunctionMinVersion` that are newer
   than the server under test; add an entry there for any core name
   added after PostgreSQL 14.
-- `predicate.go`: `CheckPredicate(sql, reading)` and
-  `CheckPredicateUnderAnyReading(sql)` check that a `WHERE` condition
-  is a simple predicate over the one table a query names. They reuse
-  `tokenizeForCalls`, reject unquoted `SELECT`, `TABLE`, set operations
-  and trailing-clause keywords (`FOR` only outside parentheses, so
-  `substring(x FOR 3)` passes; a keyword after `name.` is a column
-  label and passes), and reject calls, including field selection, to
-  `rejectedFunctionFamilies` and `rejectedFunctionPrefixes` (`dblink`,
-  `pg_logical_slot_`, `pg_ls_`, `pg_sleep`, `pg_advisory_`,
-  `pg_try_advisory_`). Each family carries the reason its error gives.
-  Match names by token, never by substring: a substring list misses
-  `U&"pg_r\0065ad_file"` and refuses a `generate_series_id` column.
-  They fail closed with `ErrPredicateUnreadable` on a tokeniser failure
-  or unbalanced parentheses, and errors name the list entry, never the
-  caller's text. Version-gate a new core name in
-  `rejectedFunctionMinVersion`; the pageinspect family is checked by
-  its own test, which creates the extension in a rolled-back
-  transaction.
+- `predicate.go`: `CheckPredicate(sql, reading, rel)` and
+  `CheckPredicateUnderAnyReading(sql, rel)` check that a `WHERE`
+  condition is a simple predicate over `rel` (a `PredicateRelation`,
+  schema and table). They reuse `tokenizeForCalls` and reject:
+  - unquoted `SELECT`, `TABLE`, `EXISTS`, set operations and
+    trailing-clause keywords (`FOR` only outside parentheses, so
+    `substring(x FOR 3)` passes);
+  - any name before `(` that is not in `allowedPredicateFunctions`,
+    unless it is in `nonCallKeywords` (`and`, `in`, `any`, `row`;
+    `zone` only after `time`) or a type name (`isTypeName`: after
+    `::`, or after `AS` inside `CAST`, multi-word types included).
+    `catalogFunction` entries may be quoted or `pg_catalog.`-qualified;
+    `grammarFunction` entries (`coalesce`, `trim`, `cast`) only bare,
+    since quoted they resolve to a missing pg_catalog function;
+  - any dot outside a name chain, and a chain other than `col`,
+    `table.col`, `schema.table.col` (matched on `exact`, so a quoted
+    name compares as written), `pg_catalog.type` or
+    `pg_catalog.<allowed>(`, because field selection calls any
+    one-argument function;
+  - `oidAliasTypes` (the `reg*` types and `aclitem`) anywhere;
+  - a `glued` number (see below).
+  Match names by token, never by substring. They fail closed with
+  `ErrPredicateUnreadable` on a tokeniser failure or unbalanced
+  parentheses, and errors never quote the caller's text. Adding a
+  function: it must read only its arguments (no catalogue lookups, no
+  text-to-query); add it to the map, and `TestAllowedFunctions_MatchCatalog`
+  checks it against `pg_proc` (version-gate a post-14 name in
+  `allowedFunctionMinVersion`). `formerlyRejectedFunctions` in the
+  test keeps the old deny-list as refused cases.
+- Tokens carry `text` (folded with `strings.ToLower`, for deny-list
+  matching, where over-matching is safe) and `exact` (ASCII-only
+  folding for unquoted words, as written for quoted ones, as the server
+  resolves them), which an allow-list must match: Go folds the Kelvin
+  sign to `k`, PostgreSQL does not.
 - Numbers: `tokenizeForCalls` lexes a number as PostgreSQL's scanner
   does (`numberEnd`: digits, a dot, digits, then an exponent only when
-  digits follow it), as an `otherToken`, and any word glued to it as a
-  `numeric` name token whose every suffix is checked. That catches
-  what PostgreSQL 13 and 14 read as a number followed by a keyword or
-  function (`1union`, `1.e0union`, `.5union`, `1e+5union`), and a dot
-  inside a number never makes the next word a column label. PostgreSQL
-  15 and later reject such trailing junk.
+  digits follow it; each run of digits may hold PostgreSQL 16's `_`
+  separators, via `digitsEnd`), as an `otherToken`. It sets `glued`
+  when an identifier character, `$` or quote follows (`gluesToNumber`),
+  and the predicate check fails closed on that (`1x''`, `1b''`,
+  `1.e0union`, and `0x1F`, since hexadecimal integers are not
+  modelled). The side-effect check instead reads a glued word as a
+  `numeric` name token whose every suffix is checked, which catches
+  what PostgreSQL 13 and 14 read as a number followed by a function
+  (`1pg_reload_conf`). `::` is a `typeCastToken`.
 
 ## Prefixing EXPLAIN
 
@@ -134,7 +153,8 @@ already knows the session's string reading; it fails closed.
 - `count_rows` (`validateWhereClause`): refuses, and also refuses any
   clause `CheckPredicateUnderAnyReading` rejects, or with `;` or a
   comment outside a literal. The handler also refuses system-schema
-  relations (`isRefusedRelation`) and withholds class-22 error text
+  and extension-member relations (`isRefusedRelation`) and returns
+  only the SQLSTATE and a fixed hint for every server error
   (`countRowsQueryError`); filtering a named application table
   revealing its own contents is by design. `query_datastore`
   takes no SQL since #566, so it needs no check.
@@ -147,7 +167,8 @@ side-effect check.
 
 A user-defined function, view, operator or cast that calls one of
 these functions internally is not detected; only the database knows
-what it does. For `count_rows` this is an accepted limitation.
+what it does. For `count_rows` this is an accepted limitation, as is a
+user-defined overload of an allowed function name, type or domain.
 Set-returning functions are inert in a `WHERE` clause only because
 PostgreSQL rejects them there, which holds only while `ORDER BY` and
 `GROUP BY` cannot be smuggled in, so keep those rejected.

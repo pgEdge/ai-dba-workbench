@@ -12,9 +12,12 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -91,6 +94,53 @@ func TestCountRows_Database(t *testing.T) {
 		})
 	}
 
+	// Filters a caller needs, which must reach the database and count.
+	for _, where := range []string{
+		"CAST(port AS numeric(10,2)) > 1",
+		"name::varchar(20) = 'resolver-test'",
+		"id IN (1,2) OR id > 0",
+		"id = ANY (ARRAY[1,2]) OR id > 0",
+		"NOT (is_monitored AND is_shared)",
+		"lower(name) LIKE 'resolver%'",
+		"date_trunc('day', updated_at) > '2000-01-01'",
+		"coalesce(hostaddr, '') = ''",
+		"EXTRACT(year FROM updated_at) > 2000",
+		`('{"k":"' || name || '"}')::jsonb ->> 'k' = 'resolver-test'`,
+		"updated_at > now() - interval '1 day'",
+		"connections.id > 0 AND " + resolverTestSchemaName + ".connections.id > 0",
+	} {
+		t.Run("allowed filter: "+where, func(t *testing.T) {
+			args := base()
+			args["where"] = where
+			resp := callTool(t, tool, ctx, args)
+			if resp.IsError || !strings.Contains(responseText(resp), "Count: 1") {
+				t.Fatalf("got %+v, want a count of 1", resp)
+			}
+		})
+	}
+
+	// Catalog readers, which PostgreSQL would run for any role, so
+	// count_rows must refuse them before they reach the database.
+	for _, where := range []string{
+		"pg_get_functiondef('pg_catalog.lower(text)'::regprocedure) LIKE '%'",
+		"pg_get_functiondef(1) IS NULL",
+		"obj_description(1) IS NULL",
+		"regclass 'pg_authid' IS NOT NULL",
+		"'pg_authid'::regclass IS NOT NULL",
+		"(name).pg_read_file IS NOT NULL",
+	} {
+		t.Run("reads the catalogs: "+where, func(t *testing.T) {
+			args := base()
+			args["where"] = where
+			resp := callTool(t, tool, ctx, args)
+			text := responseText(resp)
+			if !resp.IsError || !strings.Contains(text, "Invalid WHERE clause") ||
+				strings.Contains(text, "Count:") {
+				t.Fatalf("got %+v, want the WHERE clause refused", resp)
+			}
+		})
+	}
+
 	// Unicode-escaped spellings of listed functions, which PostgreSQL
 	// resolves to the real function, so a substring match missed them.
 	for _, where := range []string{
@@ -131,7 +181,7 @@ func TestCountRows_Database(t *testing.T) {
 			resp := callTool(t, tool, ctx, args)
 			text := responseText(resp)
 			if !resp.IsError ||
-				!strings.Contains(text, "does not exist or is a system catalog") ||
+				!strings.Contains(text, "does not exist or is a system or extension relation") ||
 				strings.Contains(text, "Count:") {
 				t.Fatalf("got %+v, want the relation refused", resp)
 			}
@@ -151,13 +201,34 @@ func TestCountRows_Database(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid WHERE clause", func(t *testing.T) {
+	// A value converted to tsquery raises a syntax error (SQLSTATE
+	// 42601) whose message quotes it, so no server message may reach
+	// the caller whatever its class.
+	t.Run("syntax error withholds the value", func(t *testing.T) {
+		args := base()
+		args["where"] = "(name || '&')::tsquery IS NULL"
+		resp := callTool(t, tool, ctx, args)
+		text := queryErrorText(responseText(resp))
+		if !resp.IsError || !strings.Contains(text, "SQLSTATE 42601") ||
+			strings.Contains(text, "resolver") || strings.Contains(text, "tsquery") {
+			t.Fatalf("got %+v, want SQLSTATE 42601 without the row value", resp)
+		}
+	})
+
+	t.Run("unknown column", func(t *testing.T) {
 		args := base()
 		args["where"] = "no_such_column = 1"
 		resp := callTool(t, tool, ctx, args)
-		if !resp.IsError || !strings.Contains(responseText(resp), "no_such_column") {
-			t.Fatalf("got %+v, want the database error", resp)
+		text := queryErrorText(responseText(resp))
+		if !resp.IsError || !strings.Contains(text, "SQLSTATE 42703") ||
+			!strings.Contains(text, "a column named in the where clause does not exist") ||
+			strings.Contains(text, "no_such_column") {
+			t.Fatalf("got %+v, want SQLSTATE 42703 and the fixed hint", resp)
 		}
+	})
+
+	t.Run("extension relations", func(t *testing.T) {
+		testCountRowsExtensionRelations(t, env, tool, ctx)
 	})
 
 	t.Run("unknown connection", func(t *testing.T) {
@@ -352,4 +423,84 @@ func TestQueryDatabase_SelectedConnectionPath(t *testing.T) {
 			t.Fatalf("got %+v, want the database error", resp)
 		}
 	})
+}
+
+// queryErrorText returns the part of a count_rows error response after
+// the query it echoes, which quotes the caller's own WHERE clause.
+func queryErrorText(text string) string {
+	if _, after, ok := strings.Cut(text, "\n\nError: "); ok {
+		return after
+	}
+	return text
+}
+
+// testCountRowsExtensionRelations checks that count_rows refuses a view
+// pg_buffercache owns and a table in a schema the extension owns, whilst
+// still counting the fixture table. It creates the extension in the
+// fixture schema when no other copy exists, and skips when the server
+// does not ship it.
+func testCountRowsExtensionRelations(t *testing.T, env *resolverTestEnv,
+	tool Tool, ctx context.Context) {
+	t.Helper()
+	bg := context.Background()
+
+	var extSchema string
+	err := env.pool.QueryRow(bg, `SELECT n.nspname FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+        WHERE e.extname = 'pg_buffercache'`).Scan(&extSchema)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		if _, err := env.pool.Exec(bg,
+			"CREATE EXTENSION pg_buffercache SCHEMA "+resolverTestSchemaName); err != nil {
+			t.Skipf("pg_buffercache is not available: %v", err)
+		}
+		extSchema = resolverTestSchemaName
+		// Dropping the fixture schema drops the extension with it.
+		t.Cleanup(func() {
+			_, _ = env.pool.Exec(context.Background(),
+				"DROP EXTENSION IF EXISTS pg_buffercache CASCADE")
+		})
+	case err != nil:
+		t.Fatalf("failed to look up pg_buffercache: %v", err)
+	}
+
+	count := func(schema, table string) string {
+		return responseText(callTool(t, tool, ctx, map[string]any{
+			"connection_id": float64(env.connID),
+			"schema":        schema,
+			"table":         table,
+		}))
+	}
+	const refused = "does not exist or is a system or extension relation"
+
+	if text := count(extSchema, "pg_buffercache"); !strings.Contains(text, refused) ||
+		strings.Contains(text, "Count:") {
+		t.Errorf("pg_buffercache view: got %q, want it refused", text)
+	}
+	if text := count(resolverTestSchemaName, "connections"); !strings.Contains(text, "Count: 1") {
+		t.Errorf("fixture table beside the extension: got %q, want a count of 1", text)
+	}
+
+	// A schema that is a member of the extension makes every relation
+	// in it refused, including one the extension did not create. Only
+	// an extension this test created may be altered.
+	if extSchema != resolverTestSchemaName {
+		return
+	}
+	const ownedSchema = resolverTestSchemaName + "_ext"
+	if _, err := env.pool.Exec(bg, "CREATE SCHEMA "+ownedSchema+
+		"; CREATE TABLE "+ownedSchema+".plain (id int)"+
+		"; ALTER EXTENSION pg_buffercache ADD SCHEMA "+ownedSchema); err != nil {
+		t.Fatalf("failed to create an extension-owned schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = env.pool.Exec(context.Background(),
+			"ALTER EXTENSION pg_buffercache DROP SCHEMA "+ownedSchema)
+		_, _ = env.pool.Exec(context.Background(),
+			"DROP SCHEMA IF EXISTS "+ownedSchema+" CASCADE")
+	})
+	if text := count(ownedSchema, "plain"); !strings.Contains(text, refused) ||
+		strings.Contains(text, "Count:") {
+		t.Errorf("table in an extension-owned schema: got %q, want it refused", text)
+	}
 }

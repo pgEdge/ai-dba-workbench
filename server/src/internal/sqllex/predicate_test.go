@@ -17,6 +17,18 @@ import (
 	"testing"
 )
 
+// testRelation is the table the predicates in these tests filter.
+var testRelation = PredicateRelation{Schema: "public", Table: "t"}
+
+// Fragments of the errors CheckPredicate returns.
+const (
+	notAllowed     = "count_rows does not allow"
+	gluedNumber    = "number with a letter"
+	fieldSelection = "field selection"
+	otherQualifier = "something other than the named table"
+	otherSchema    = "schema other than pg_catalog"
+)
+
 func TestCheckPredicate(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -44,15 +56,49 @@ func TestCheckPredicate(t *testing.T) {
 		{"nested parentheses", "((a = 1) OR (b = 2)) AND c", ""},
 		{"listed name as a column", "lo_get_count > 0", ""},
 
+		// Filters a caller needs, which the allow-list must accept.
+		{"CAST with a type modifier", "CAST(x AS numeric(10,2)) > 1", ""},
+		{"cast with a type modifier", "x::varchar(20) = 'a'", ""},
+		{"cast to a type of several words", "x::character varying(20) = 'a'", ""},
+		{"cast to a national type", "x::national character varying(2) = 'a'", ""},
+		{"CAST to a type of several words", "CAST(x AS bit varying(5)) IS NULL", ""},
+		{"cast to a qualified type", "x::pg_catalog.numeric(10,2) > 1", ""},
+		{"cast to an array type", "x::int[] = '{1}'", ""},
+		{"IN with parentheses", "x IN (1,2)", ""},
+		{"ANY of an array", "x = ANY (ARRAY[1,2])", ""},
+		{"ALL and SOME", "x > ALL ('{1}') AND x < SOME ('{9}')", ""},
+		{"NOT of a conjunction", "NOT (a AND b)", ""},
+		{"OR of parentheses", "a OR (b)", ""},
+		{"lower and LIKE", "lower(name) LIKE 'x%'", ""},
+		{"date_trunc", "date_trunc('day', ts) = '2024-01-01'", ""},
+		{"coalesce", "coalesce(x,0) > 1", ""},
+		{"EXTRACT", "EXTRACT(year FROM ts) = 2024", ""},
+		{"JSON operator", "jsonb_col ->> 'k' = 'v'", ""},
+		{"interval arithmetic", "ts > now() - interval '1 day'", ""},
+		{"interval with a precision", "x > interval(0) '1 day'", ""},
+		{"AT TIME ZONE", "ts AT TIME ZONE ('UTC') > '2024-01-01'", ""},
+		{"row constructors", "ROW(a, b) = ROW(1, 2)", ""},
+		{"BETWEEN parentheses", "x BETWEEN SYMMETRIC (1) AND (2)", ""},
+		{"IS DISTINCT FROM", "x IS DISTINCT FROM (1)", ""},
+		{"CASE", "CASE WHEN (a) THEN (b) ELSE (c) END", ""},
+		{"qualified allowed function", "pg_catalog.lower(name) = 'x'", ""},
+		{"quoted allowed function", `"lower"(name) = 'x'`, ""},
+		{"Unicode allowed function", `U&"\006Cower"(name) = 'x'`, ""},
+		{"digit separators", "x = 1_000 AND y = 1_0.5_0e1_0", ""},
+		{"CURRENT_TIMESTAMP with a precision", "x > current_timestamp(3)", ""},
+		{"TRIM", "trim(both 'x' from name) = 'y'", ""},
+		{"POSITION", "position('a' in name) > 0", ""},
+		{"OVERLAPS", "(a, b) OVERLAPS (c, d)", ""},
+		{"qualified columns", "t.a = 1 AND public.t.b = 2", ""},
+		{"quoted qualified column", `"t"."a" = 1`, ""},
+
 		// Subqueries.
 		{"subquery", "id = (SELECT max(id) FROM other)", "subquery (SELECT)"},
-		{"EXISTS subquery", "EXISTS (SELECT 1 FROM pg_authid)", "subquery (SELECT)"},
+		{"EXISTS subquery", "EXISTS (SELECT 1 FROM pg_authid)", "subquery (EXISTS)"},
 		{"IN TABLE", "id IN (TABLE t)", "subquery (TABLE)"},
 		{"mixed case", "id = (sElEcT 1)", "subquery (SELECT)"},
 		{"newline and tab", "id = 1\nAND\tx IN (\nselect\n1)", "subquery (SELECT)"},
-		{"after a number before 15", "id = 1select", "subquery (SELECT)"},
-		{"after a decimal point", "id = 1.union", "set operation (UNION)"},
-		{"after a parenthesised field", "(t).select = 1", "subquery (SELECT)"},
+		{"after a parenthesised field", "(t).select = 1", fieldSelection},
 
 		// Set operations and trailing clauses.
 		{
@@ -72,47 +118,73 @@ func TestCheckPredicate(t *testing.T) {
 		{"WINDOW", "true WINDOW w AS ()", "WINDOW"},
 		{"INTO", "true INTO t", "INTO"},
 
-		// Functions that read other tables or run a query.
+		// Calls to functions not on the list, however written.
 		{
 			"query_to_xml oracle",
 			"query_to_xml('select rolpassword from pg_authid',true,false,'')::text like '%SCRAM%'",
-			"calls query_to_xml",
+			notAllowed,
 		},
-		{"qualified", "pg_catalog.query_to_xml('x', true, false, '') IS NULL", "calls query_to_xml"},
-		{"quoted", `"query_to_xml"('x', true, false, '') IS NULL`, "calls query_to_xml"},
-		{"quoted and qualified", `"pg_catalog"."TABLE_TO_XML"('t', true, false, '') IS NULL`, "calls table_to_xml"},
-		{"upper case", "TABLE_TO_XML('pg_authid', true, false, '') IS NULL", "calls table_to_xml"},
-		{"space before parenthesis", "schema_to_xml ('public', true, false, '') IS NULL", "calls schema_to_xml"},
-		{"database dump", "database_to_xml(true, false, '') IS NULL", "calls database_to_xml"},
-		{"text search", "ts_rewrite('a'::tsquery, 'x') IS NULL", "calls ts_rewrite"},
-		{"large object", "lo_get(16385) IS NULL", "calls lo_get"},
-		{"field-selected large object", "(16385::oid).lo_get IS NULL", "calls lo_get"},
-		{"logical decoding", "pg_logical_slot_peek_changes('s', NULL, NULL) IS NULL", "calls pg_logical_slot_peek_changes"},
-		{"logical decoding prefix", "pg_logical_slot_peek_future('s') IS NULL", "calls pg_logical_slot_*"},
-		{"dblink prefix", "dblink_exec('x') IS NULL", "calls dblink*"},
-		{"after a number before 15", "1table_to_xml('t', true, false, '') IS NULL", "calls table_to_xml"},
+		{"qualified", "pg_catalog.query_to_xml('x', true, false, '') IS NULL", notAllowed},
+		{"quoted", `"query_to_xml"('x', true, false, '') IS NULL`, notAllowed},
+		{"quoted and qualified", `"pg_catalog"."TABLE_TO_XML"('t', true, false, '') IS NULL`, notAllowed},
+		{"upper case", "TABLE_TO_XML('pg_authid', true, false, '') IS NULL", notAllowed},
+		{"space before parenthesis", "schema_to_xml ('public', true, false, '') IS NULL", notAllowed},
+		{"Unicode escaped file reader", `U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`, notAllowed},
+		{"quoted allowed name in another case", `"LOWER"(name) = 'x'`, notAllowed},
+		{"quoted grammar function", `"coalesce"(x, 0) > 1`, notAllowed},
+		{"qualified grammar function", "pg_catalog.coalesce(x, 0) > 1", notAllowed},
+		{"non-ASCII letter that folds to ASCII", "maKe_date(2024, 1, 1) IS NULL", notAllowed},
+		{"another schema", "public.lower(name) = 'x'", otherSchema},
+		{"catalog and schema", "db.pg_catalog.lower(name) = 'x'", otherSchema},
+		{"ZONE without TIME", "zone(x) = 1", notAllowed},
+		{"LIKE as a function", "like(a, b)", notAllowed},
+		{"OPERATOR syntax", "a OPERATOR(pg_catalog.=) 1", notAllowed},
+		{"format", "format('%I', name) = 'x'", notAllowed},
+		{"EXISTS with parentheses", "exists(1)", "subquery (EXISTS)"},
+		{"pg_get_functiondef", "pg_get_functiondef(1) IS NULL", notAllowed},
+		{"pg_get_viewdef", "pg_get_viewdef(1) IS NULL", notAllowed},
+		{"pg_get_triggerdef", "pg_get_triggerdef(1) IS NULL", notAllowed},
+		{"pg_get_ruledef", "pg_get_ruledef(1) IS NULL", notAllowed},
+		{"pg_get_indexdef", "pg_get_indexdef(1) IS NULL", notAllowed},
+		{"pg_get_constraintdef", "pg_get_constraintdef(1) IS NULL", notAllowed},
+		{"obj_description", "obj_description(1) IS NULL", notAllowed},
+		{"col_description", "col_description(1, 1) IS NULL", notAllowed},
+		{"shobj_description", "shobj_description(1, 'pg_authid') IS NULL", notAllowed},
+		{"pg_identify_object", "pg_identify_object(1, 1, 0) IS NULL", notAllowed},
+		{"pg_identify_object_as_address", "pg_identify_object_as_address(1, 1, 0) IS NULL", notAllowed},
+		{"pg_describe_object", "pg_describe_object(1, 1, 0) IS NULL", notAllowed},
+		{"pg_stat_get_live_tuples", "pg_stat_get_live_tuples(1) > 0", notAllowed},
+		{"version", "version() LIKE '%'", notAllowed},
+		{"inet_server_addr", "inet_server_addr() IS NULL", notAllowed},
+		{"to_regclass", "to_regclass(name) IS NULL", notAllowed},
 
-		// Functions that read files, pages or configuration, or that
-		// delay, disrupt or obfuscate, matched by token however written.
-		{"file reader", "pg_read_file('PG_VERSION') IS NOT NULL", "calls pg_read_file"},
-		{"Unicode escaped file reader", `U&"pg_r\0065ad_file"('PG_VERSION') IS NOT NULL`, "calls pg_read_file"},
-		{"Unicode binary file reader", `U&"pg_read_binary_file"('PG_VERSION') IS NOT NULL`, "calls pg_read_binary_file"},
-		{"Unicode file stat", `U&"pg_stat_fil\0065"('PG_VERSION') IS NOT NULL`, "calls pg_stat_file"},
-		{"Unicode sleep", `U&"pg_sl\0065ep"(1) IS NOT NULL`, "calls pg_sleep*"},
-		{"Unicode setting", `U&"current_s\0065tting"('data_directory') IS NOT NULL`, "calls current_setting"},
-		{"qualified sleep_for", "pg_catalog.pg_sleep_for('1s') IS NOT NULL", "calls pg_sleep*"},
-		{"log file", "pg_current_logfile() IS NOT NULL", "calls pg_current_logfile"},
-		{"directory listing", `"pg_ls_waldir"() IS NOT NULL`, "calls pg_ls_*"},
-		{"advisory lock", "pg_try_advisory_lock(1)", "calls pg_try_advisory_*"},
-		{"large object import", "lo_import('/etc/hostname') > 0", "calls lo_import"},
-		{"terminate", "pg_terminate_backend(1)", "calls pg_terminate_backend"},
-		{"series", "id = ANY(array(generate_series(1, 3)))", "calls generate_series"},
-		{"chr", "name = chr(65)", "calls chr"},
-		{"convert_from", "name = convert_from('\\x41', 'UTF8')", "calls convert_from"},
-		{"raw page", "get_raw_page('pg_authid', 0) IS NOT NULL", "calls get_raw_page"},
-		{"heap page items", "heap_page_items('\\x00') IS NOT NULL", "calls heap_page_items"},
-		{"field-selected setting", "('data_directory'::text).current_setting IS NOT NULL", "calls current_setting"},
-		{"LSN function is not a listing", "pg_lsn_cmp('0/0', '0/0') = 0", ""},
+		// OID alias types, anywhere.
+		{"cast to regclass", "name::regclass IS NULL", "regclass type"},
+		{"CAST to regclass", "CAST(name AS regclass) IS NULL", "regclass type"},
+		{"regclass literal", "regclass 'pg_authid' IS NULL", "regclass type"},
+		{"quoted regclass", `name::"regclass" IS NULL`, "regclass type"},
+		{"Unicode regclass", `name::U&"reg\0063lass" IS NULL`, "regclass type"},
+		{"qualified regclass", "name::pg_catalog.regclass IS NULL", "regclass type"},
+		{"upper case regrole", "oid::REGROLE IS NULL", "regrole type"},
+		{"regprocedure", "x::regprocedure IS NULL", "regprocedure type"},
+		{"aclitem", "'x=r/y'::aclitem IS NULL", "aclitem type"},
+		{"regtype called", "regtype(x) IS NULL", "regtype type"},
+
+		// Types qualified with another schema.
+		{"cast to another schema's type", "x::public.mytype IS NULL", otherSchema},
+		{"CAST to another schema's type", "CAST(x AS public.mytype) IS NULL", otherSchema},
+
+		// Qualified names and field selection.
+		{"field-selected function of a column", "name.pg_read_file IS NOT NULL", otherQualifier},
+		{"field-selected large object", "(16385::oid).lo_get IS NULL", fieldSelection},
+		{"field-selected setting", "('data_directory'::text).current_setting IS NOT NULL", fieldSelection},
+		{"another table", "other.a = 1", otherQualifier},
+		{"another schema's table", "other.t.a = 1", otherQualifier},
+		{"four-part name", "db.public.t.a = 1", otherQualifier},
+		{"table in another case", `"T".a = 1`, otherQualifier},
+		{"whole-row star", "t.* IS NOT NULL", fieldSelection},
+		{"leading dot", ".a = 1", fieldSelection},
+		{"field after a subscript", "arr[1].f = 1", fieldSelection},
 
 		// Filters that a substring match would have refused.
 		{"semicolon in a literal", "note LIKE '%;%'", ""},
@@ -121,18 +193,25 @@ func TestCheckPredicate(t *testing.T) {
 		{"copy in a literal", "body ILIKE '%copy %'", ""},
 		{"listed name as a column prefix", "generate_series_id = 1 AND chr_count > 0", ""},
 
-		// Numbers glued to a keyword, as PostgreSQL before 15 lexes them.
-		{"after an exponent", "x = 1.e0union all values (1)", "set operation (UNION)"},
-		{"after a leading-dot decimal", "x BETWEEN 0 AND.5union all values (1)", "set operation (UNION)"},
-		{"after a leading-dot decimal and FROM", "x IS DISTINCT FROM.5union all values (1)", "set operation (UNION)"},
-		{"ORDER BY after an exponent", "x = 1.e0order by 1", "ORDER BY"},
-		{"GROUP BY after an exponent", "x = 1.e0group by 1.e0having true", "GROUP BY"},
-		{"after a signed exponent", "x = 1e+5union all values (1)", "set operation (UNION)"},
-		{"after a negative exponent", "x = 2.5E-3union all values (1)", "set operation (UNION)"},
-		{"after an exponent with no digits", "x = 1eunion", "set operation (UNION)"},
-		{"after a dot after a number", "x = 1 .union", "set operation (UNION)"},
-		{"after a dot after a glued word", "x = 1abc.union", "set operation (UNION)"},
-		{"call after an exponent", "x = 1.e0table_to_xml('t', true, false, '') IS NULL", "calls table_to_xml"},
+		// Numbers glued to what follows them fail closed.
+		{"after a number before 15", "id = 1select", gluedNumber},
+		{"after a decimal point", "id = 1.union", gluedNumber},
+		{"after an exponent", "x = 1.e0union all values (1)", gluedNumber},
+		{"after a leading-dot decimal", "x BETWEEN 0 AND.5union all values (1)", gluedNumber},
+		{"after a signed exponent", "x = 1e+5union all values (1)", gluedNumber},
+		{"after a negative exponent", "x = 2.5E-3union all values (1)", gluedNumber},
+		{"after an exponent with no digits", "x = 1eunion", gluedNumber},
+		{"after a dot after a number", "x = 1 .union", fieldSelection},
+		{"call after an exponent", "x = 1.e0table_to_xml('t', true, false, '') IS NULL", gluedNumber},
+		{"hex string after a number", "x = 1x''", gluedNumber},
+		{"bit string after a number", "x = 1b''", gluedNumber},
+		{"literal after a number", "x = 1''", gluedNumber},
+		{"quoted identifier after a number", `x = 1"a"`, gluedNumber},
+		{"dollar after a number", "x = 1$a$ $a$", gluedNumber},
+		{"hexadecimal integer", "x = 0x1F", gluedNumber},
+		{"underscore that no digit follows", "x = 1_x", gluedNumber},
+		{"trailing underscore", "x = 1_", gluedNumber},
+		{"double underscore", "x = 1__0", gluedNumber},
 		{"decimal comparisons", "x > 1.5e3 AND y < .25 AND z BETWEEN 1. AND 2", ""},
 		{"range of numbers", "x::text = '1..2'", ""},
 
@@ -146,7 +225,7 @@ func TestCheckPredicate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := CheckPredicateUnderAnyReading(tt.sql)
+			err := CheckPredicateUnderAnyReading(tt.sql, testRelation)
 			switch {
 			case tt.want == "" && err != nil:
 				t.Errorf("CheckPredicateUnderAnyReading(%q) = %v, want nil", tt.sql, err)
@@ -159,6 +238,72 @@ func TestCheckPredicate(t *testing.T) {
 	}
 }
 
+// formerlyRejectedFunctions are the functions an earlier deny-list
+// refused by name, kept so that a test shows the allow-list still
+// refuses every one of them, called directly or qualified.
+var formerlyRejectedFunctions = []string{
+	// Functions that run a query given as text.
+	"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
+	"ts_stat", "ts_rewrite",
+	// Cursor readers.
+	"cursor_to_xml", "cursor_to_xmlschema",
+	// Table, schema and database dumpers.
+	"table_to_xml", "table_to_xmlschema", "table_to_xml_and_xmlschema",
+	"schema_to_xml", "schema_to_xmlschema", "schema_to_xml_and_xmlschema",
+	"database_to_xml", "database_to_xmlschema", "database_to_xml_and_xmlschema",
+	// Large objects.
+	"lo_get", "loread", "lo_open", "lo_import", "lo_export",
+	// Logical decoding.
+	"pg_logical_slot_peek_changes", "pg_logical_slot_peek_binary_changes",
+	"pg_logical_slot_get_changes", "pg_logical_slot_get_binary_changes",
+	// Sequences and other sessions' query text.
+	"pg_sequence_last_value", "pg_get_sequence_data",
+	"pg_stat_get_backend_activity",
+	// Files.
+	"pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_current_logfile",
+	// pageinspect.
+	"get_raw_page", "page_header", "page_checksum", "fsm_page_contents",
+	"heap_page_items", "heap_page_item_attrs", "tuple_data_split",
+	"heap_tuple_infomask_flags",
+	"bt_metap", "bt_page_stats", "bt_multi_page_stats", "bt_page_items",
+	"brin_page_type", "brin_metapage_info", "brin_revmap_data", "brin_page_items",
+	"gin_metapage_info", "gin_page_opaque_info", "gin_leafpage_items",
+	"gist_page_opaque_info", "gist_page_items", "gist_page_items_bytea",
+	"hash_page_type", "hash_page_stats", "hash_page_items",
+	"hash_bitmap_info", "hash_metapage_info",
+	// Configuration, backend control, large results and obfuscation.
+	"current_setting", "pg_cancel_backend", "pg_terminate_backend",
+	"generate_series", "chr", "convert_from",
+	// Members of the families refused by prefix.
+	"dblink", "dblink_exec", "pg_logical_slot_peek_future",
+	"pg_ls_dir", "pg_ls_waldir", "pg_ls_tmpdir",
+	"pg_sleep", "pg_sleep_for", "pg_sleep_until",
+	"pg_advisory_lock", "pg_advisory_xact_lock",
+	"pg_try_advisory_lock", "pg_try_advisory_xact_lock",
+	// And a function the prefix list deliberately left alone.
+	"pg_lsn_cmp",
+}
+
+func TestCheckPredicate_FormerlyRejectedFunctions(t *testing.T) {
+	t.Parallel()
+	for _, name := range formerlyRejectedFunctions {
+		if _, ok := allowedPredicateFunctions[name]; ok {
+			t.Errorf("%s is on the allow-list", name)
+		}
+		for _, sql := range []string{
+			name + "(1) IS NULL",
+			"pg_catalog." + name + "(1) IS NULL",
+			`"` + name + `"(1) IS NULL`,
+		} {
+			err := CheckPredicateUnderAnyReading(sql, testRelation)
+			if err == nil || !strings.Contains(err.Error(), notAllowed) {
+				t.Errorf("CheckPredicateUnderAnyReading(%q) = %v, want an error containing %q",
+					sql, err, notAllowed)
+			}
+		}
+	}
+}
+
 // TestCheckPredicate_Readings covers a keyword that one reading of a
 // plain literal hides and the other exposes: with
 // standard_conforming_strings off, \' escapes the quote, so the literal
@@ -167,51 +312,62 @@ func TestCheckPredicate(t *testing.T) {
 func TestCheckPredicate_Readings(t *testing.T) {
 	t.Parallel()
 	sql := `a = '\' UNION SELECT 1 --'`
-	if err := CheckPredicate(sql, StandardStrings); err == nil {
+	if err := CheckPredicate(sql, StandardStrings, testRelation); err == nil {
 		t.Error("standard strings: want the UNION found")
 	}
-	if err := CheckPredicate(`a = 'x\' OR b = '`, EscapeStrings); err != nil {
+	if err := CheckPredicate(`a = 'x\' OR b = '`, EscapeStrings, testRelation); err != nil {
 		t.Errorf("escape strings: want a predicate, got %v", err)
 	}
-	if err := CheckPredicateUnderAnyReading(sql); err == nil {
+	if err := CheckPredicateUnderAnyReading(sql, testRelation); err == nil {
 		t.Error("any reading: want the UNION found")
 	}
 	// Under escape strings the UNION here is code, whilst under
 	// standard strings it is inside the second literal.
 	sql = `a = 'x\' UNION SELECT 1 '`
-	if err := CheckPredicate(sql, EscapeStrings); err != nil {
+	if err := CheckPredicate(sql, EscapeStrings, testRelation); err != nil {
 		t.Errorf("escape strings: want the text hidden, got %v", err)
 	}
-	if err := CheckPredicate(sql, StandardStrings); err == nil {
+	if err := CheckPredicate(sql, StandardStrings, testRelation); err == nil {
 		t.Error("standard strings: want the UNION found")
 	}
 }
 
 func TestCheckPredicate_ErrorDoesNotEchoInput(t *testing.T) {
 	t.Parallel()
-	err := CheckPredicateUnderAnyReading("dblink_secret_name('x') IS NULL")
-	if err == nil {
-		t.Fatal("want an error")
+	for _, sql := range []string{
+		"dblink_secret_name('x') IS NULL",
+		"secret_schema.lower(x) IS NULL",
+		"secret_table.a = 1",
+		"x::secret_schema.t IS NULL",
+	} {
+		err := CheckPredicateUnderAnyReading(sql, testRelation)
+		if err == nil {
+			t.Fatalf("CheckPredicateUnderAnyReading(%q): want an error", sql)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("error %q echoes the caller's text", err)
+		}
 	}
-	if strings.Contains(err.Error(), "secret") {
-		t.Errorf("error %q echoes the caller's function name", err)
-	}
-	if !errors.Is(CheckPredicate("(", StandardStrings), ErrPredicateUnreadable) {
+	if !errors.Is(CheckPredicate("(", StandardStrings, testRelation), ErrPredicateUnreadable) {
 		t.Error("want ErrPredicateUnreadable for an unbalanced parenthesis")
 	}
 }
 
-// rejectedFunctionMinVersion holds the server_version_num of the
-// first release to ship each listed core function added after
-// PostgreSQL 14, the oldest release CI tests against.
-var rejectedFunctionMinVersion = map[string]int{
-	"pg_get_sequence_data": 180000,
+// allowedFunctionMinVersion holds the server_version_num of the first
+// release to ship each allowed pg_catalog function added after
+// PostgreSQL 14.
+var allowedFunctionMinVersion = map[string]int{
+	"regexp_like":  150000,
+	"regexp_count": 150000,
 }
 
-// TestRejectedFunctions_CoreNamesExist checks every name in a core
-// family against pg_proc on the test server, so that a misspelled name,
-// which would never match a real call, fails here.
-func TestRejectedFunctions_CoreNamesExist(t *testing.T) {
+// TestAllowedFunctions_MatchCatalog checks the allow-list against
+// pg_proc on the test server: every catalogFunction name must be a
+// pg_catalog function, so that a misspelling fails here, and no
+// grammarFunction name may be one, since the quoted spelling of such a
+// name is refused on the grounds that it can only call a function
+// outside pg_catalog.
+func TestAllowedFunctions_MatchCatalog(t *testing.T) {
 	conn := connectSideEffectTestDB(t)
 	ctx := context.Background()
 
@@ -221,79 +377,29 @@ func TestRejectedFunctions_CoreNamesExist(t *testing.T) {
 		t.Fatalf("failed to read server_version_num: %v", err)
 	}
 
-	for name := range rejectedFunctionMinVersion {
-		if _, ok := rejectedFunctions[name]; !ok {
-			t.Errorf("rejectedFunctionMinVersion names %q, which no family lists", name)
+	for name := range allowedFunctionMinVersion {
+		if allowedPredicateFunctions[name] != catalogFunction {
+			t.Errorf("allowedFunctionMinVersion names %q, which is not an allowed pg_catalog function", name)
 		}
 	}
-	for _, family := range rejectedFunctionFamilies {
-		if !family.core {
+	for name, kind := range allowedPredicateFunctions {
+		if minVersion, ok := allowedFunctionMinVersion[name]; ok && serverVersion < minVersion {
+			t.Logf("skipping %q: needs server_version_num %d, server is %d",
+				name, minVersion, serverVersion)
 			continue
 		}
-		for _, name := range family.names {
-			if minVersion, ok := rejectedFunctionMinVersion[name]; ok && serverVersion < minVersion {
-				t.Logf("skipping %q: needs server_version_num %d, server is %d",
-					name, minVersion, serverVersion)
-				continue
-			}
-			var exists bool
-			if err := conn.QueryRow(ctx,
-				"SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1)",
-				name).Scan(&exists); err != nil {
-				t.Fatalf("failed to look up %q: %v", name, err)
-			}
-			if !exists {
-				t.Errorf("%s function %q is not in pg_proc", family.family, name)
-			}
+		var exists bool
+		if err := conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc "+
+				"WHERE proname = $1 AND pronamespace = 'pg_catalog'::regnamespace)",
+			name).Scan(&exists); err != nil {
+			t.Fatalf("failed to look up %q: %v", name, err)
+		}
+		switch {
+		case kind == catalogFunction && !exists:
+			t.Errorf("allowed function %q is not in pg_catalog", name)
+		case kind == grammarFunction && exists:
+			t.Errorf("grammar function %q is a pg_catalog function; mark it catalogFunction", name)
 		}
 	}
-}
-
-// TestRejectedFunctions_PageinspectNamesExist checks the pageinspect
-// family against that extension's functions, created inside a
-// transaction that is rolled back so the test database is left as it
-// was. It skips when the server does not ship pageinspect.
-func TestRejectedFunctions_PageinspectNamesExist(t *testing.T) {
-	conn := connectSideEffectTestDB(t)
-	ctx := context.Background()
-
-	var available bool
-	if err := conn.QueryRow(ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pageinspect')").
-		Scan(&available); err != nil {
-		t.Fatalf("failed to read pg_available_extensions: %v", err)
-	}
-	if !available {
-		t.Skip("pageinspect is not available on the test server")
-	}
-
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatalf("failed to begin: %v", err)
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	if _, err := tx.Exec(ctx,
-		"CREATE SCHEMA ai_wb_pageinspect_check; "+
-			"CREATE EXTENSION pageinspect SCHEMA ai_wb_pageinspect_check"); err != nil {
-		t.Skipf("could not create pageinspect (it may already exist): %v", err)
-	}
-
-	for _, family := range rejectedFunctionFamilies {
-		if family.family != "raw page readers in pageinspect" {
-			continue
-		}
-		for _, name := range family.names {
-			var exists bool
-			if err := tx.QueryRow(ctx,
-				"SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1)",
-				name).Scan(&exists); err != nil {
-				t.Fatalf("failed to look up %q: %v", name, err)
-			}
-			if !exists {
-				t.Errorf("pageinspect function %q is not in pg_proc", name)
-			}
-		}
-		return
-	}
-	t.Fatal("no pageinspect family found")
 }

@@ -60,35 +60,50 @@ moved.
   never read a table other than the one it names. `validateWhereClause`
   (`internal/tools/count_rows.go`) calls
   `sqllex.CheckPredicateUnderAnyReading` (`internal/sqllex/predicate.go`),
-  which rejects `SELECT` and `TABLE` (every subquery), set operations,
-  trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`, `FOR` at depth 0
-  and so on) and calls, matched by token in any spelling (qualified,
-  quoted, `U&"..."`, `arg.func`), to `rejectedFunctionFamilies` and
-  `rejectedFunctionPrefixes`: functions that run a query given as text
-  or dump a relation (`query_to_xml`, `table_to_xml`, `lo_get`,
-  `dblink*`), read files or raw pages (`pg_read_file`, `pg_ls_*`,
-  pageinspect's `get_raw_page` and friends), or delay, signal or
-  obfuscate (`pg_sleep*`, `pg_terminate_backend`, `chr`). Only `;` and
-  comments are checked as characters, and only outside literals. A new
+  which rejects `SELECT`, `TABLE` and `EXISTS` (every subquery), set
+  operations and trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`,
+  `FOR` at depth 0 and so on). Every name followed by `(` must be on
+  `allowedPredicateFunctions` (string, numeric, date/time, array and
+  JSON functions that read only their arguments, plus grammar forms
+  such as `coalesce` and `trim`), or be a keyword that is not a call
+  (`and (`, `in (`, `any (`) or a type name after `::` or `AS` inside
+  `CAST`. A deny-list cannot work here, because field selection calls
+  any one-argument function (`(x).pg_read_file`) and the catalogue
+  readers (`pg_get_functiondef`, `obj_description`, `pg_stat_get_*`,
+  `version()`) are executable by every role. So a dot is allowed only
+  in a name chain that qualifies a column with the named table or
+  schema and table, or a type or allowed function with `pg_catalog`;
+  a quoted name matches only as written (`"LOWER"` is refused). The
+  OID alias types (`regclass`, `regrole` and the other `reg*` types)
+  and `aclitem` are refused anywhere, since their input functions
+  read the catalogs. A number with a letter, `_`, `$` or quote glued
+  to it fails closed (`1x''`, `1.e0union`), beyond PostgreSQL 16's
+  digit separators (`1_000`). Errors never echo the caller's names.
+  Only `;` and comments are checked as characters, and only outside
+  literals. The side-effect check runs too, as a second guard. A new
   SQL-taking tool that is not `query_database` needs the same
   treatment. Further rules for `count_rows`:
   - It refuses any relation in `pg_catalog`, `information_schema` or a
-    `pg_*` schema (`pg_toast`, `pg_temp_N`), with or without `where`,
-    via `to_regclass` in the same read-only transaction
-    (`isRefusedRelation`), with the same message as a missing table.
+    `pg_*` schema (`pg_toast`, `pg_temp_N`), and any relation that is,
+    or whose schema is, a member of an extension (`pg_depend` with
+    `deptype` `'e'`; `pg_stat_statements` and `pg_buffercache` show
+    server state), with or without `where`, via `to_regclass` in the
+    same read-only transaction (`isRefusedRelation`, every operator
+    written `OPERATOR(pg_catalog.=)`), with the same message as a
+    missing table.
   - Filtering the named application table reveals that table's
     contents one predicate at a time; that is by design, and bounded by
     the connection role's grants on the table.
-  - A data exception (SQLSTATE class 22, such as a failed cast) can
-    quote a row value, so `countRowsQueryError` returns only its
-    SQLSTATE; other server errors give message and SQLSTATE, never
-    `Detail`.
+  - Any server error can quote a row value: a failed cast (class 22)
+    and a value cast to `tsquery` or `jsonpath` (42601) both do. So
+    `countRowsQueryError` returns only the SQLSTATE and a fixed hint
+    from `countRowsErrorHints`, never `Message`, `Detail`, `Hint` or
+    `Where`.
   - Set-returning functions are inert in `WHERE` (PostgreSQL rejects
     them there) only while `ORDER BY` and `GROUP BY` cannot be
-    smuggled in. Numbers are lexed as PostgreSQL does (`numberEnd` in
-    `sqllex/side_effects.go`) so that `1.e0union` or `.5union`, which
-    PostgreSQL 13 and 14 read as a number then `UNION`, are caught.
-  - A user-defined function or view that reads elsewhere is not
+    smuggled in.
+  - A user-defined overload of an allowed name, or a user-defined
+    type, domain, operator or view that reads elsewhere, is not
     detected; that is an accepted limitation.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.

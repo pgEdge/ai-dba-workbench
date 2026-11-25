@@ -59,15 +59,22 @@ Use count_rows to efficiently determine data volume:
 - Use this before query_database to plan appropriate LIMIT values
 - WHERE clause is optional - omit for total count
 - The WHERE clause must be a simple predicate over the named table's
-  columns. Subqueries (SELECT, TABLE, EXISTS (...)), set operations
-  (UNION, INTERSECT, EXCEPT), clauses such as ORDER BY, GROUP BY or
-  LIMIT, and functions that read other tables or run a query given as
-  text are rejected. Use query_database for anything more.
+  columns: comparisons, AND/OR/NOT, IN, BETWEEN, LIKE, IS NULL, CASE,
+  casts, literals, JSON and array operators, and a fixed set of
+  string, numeric, date/time, array and JSON functions (lower, upper,
+  length, substring, trim, replace, regexp_like, abs, round, now,
+  date_trunc, extract, age, to_char, coalesce, nullif, array_length,
+  jsonb_typeof, jsonb_path_exists and similar). A column may be
+  qualified only with the named table. Use query_database for
+  anything more, such as subqueries or other functions.
 - System catalogs (tables in pg_catalog, information_schema, pg_toast
-  or any other pg_ schema) are refused, with or without a WHERE clause.
+  or any other pg_ schema) and tables or views that belong to an
+  extension are refused, with or without a WHERE clause.
+- If the query fails, only its SQLSTATE and a general hint are
+  returned, never the server's message.
 - Returns a single integer count - minimal token usage
 </important>`,
-			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns (no subqueries, set operations or table-reading functions; use query_database for those). System catalogs are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
+			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns using comparisons, casts and common string, numeric, date/time, array and JSON functions (use query_database for anything more). System catalogs and extension-owned tables are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -81,7 +88,7 @@ Use count_rows to efficiently determine data volume:
 					},
 					"table": map[string]any{
 						"type":        "string",
-						"description": "Name of the table to count rows from. Tables in system schemas (pg_catalog, information_schema, pg_toast and other pg_ schemas) are refused.",
+						"description": "Name of the table to count rows from. Tables in system schemas (pg_catalog, information_schema, pg_toast and other pg_ schemas) and tables or views that belong to an extension are refused.",
 					},
 					"schema": map[string]any{
 						"type":        "string",
@@ -90,7 +97,7 @@ Use count_rows to efficiently determine data volume:
 					},
 					"where": map[string]any{
 						"type":        "string",
-						"description": "Optional WHERE clause condition (without the WHERE keyword), written as a simple predicate over the named table's columns. Subqueries, set operations, trailing clauses such as ORDER BY or LIMIT, and functions that read other tables or run a query given as text are rejected; use query_database for anything more. Example: \"status = 'active' AND created_at > '2024-01-01'\"",
+						"description": "Optional WHERE clause condition (without the WHERE keyword), written as a simple predicate over the named table's columns: comparisons, AND/OR/NOT, IN, BETWEEN, LIKE, IS NULL, CASE, casts, and common string, numeric, date/time, array and JSON functions such as lower, length, substring, round, now, date_trunc, extract, coalesce and jsonb_typeof. Any other function, a subquery, or a column qualified with anything but the named table is rejected; use query_database for anything more. Example: \"status = 'active' AND created_at > '2024-01-01'\"",
 					},
 				},
 				Required: []string{"table"},
@@ -127,7 +134,7 @@ Use count_rows to efficiently determine data volume:
 			// other table.
 			whereClause := ""
 			if w, ok := args["where"].(string); ok && w != "" {
-				if err := validateWhereClause(w); err != nil {
+				if err := validateWhereClause(w, schema, table); err != nil {
 					logging.Warn("count_rows_where_rejected",
 						"schema", schema,
 						"table", table,
@@ -172,9 +179,10 @@ Use count_rows to efficiently determine data volume:
 			}
 			defer cleanup()
 
-			// The system catalogs hold other roles' data and the
-			// server's own state, which a role may read without being
-			// allowed query_database, so count_rows never filters them.
+			// The system catalogs and extensions' relations hold other
+			// roles' data and the server's own state, which a role may
+			// read without being allowed query_database, so count_rows
+			// never filters them.
 			refused, err := isRefusedRelation(ctx, rot.Tx, schema, table)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Error: %s", countRowsQueryError(err)))
@@ -185,7 +193,7 @@ Use count_rows to efficiently determine data volume:
 					"table", table,
 				)
 				return mcp.NewToolError(fmt.Sprintf(
-					"Table %s.%s does not exist or is a system catalog, which count_rows does not count",
+					"Table %s.%s does not exist or is a system or extension relation, which count_rows does not count",
 					quoteIdentifier(schema), quoteIdentifier(table)))
 			}
 
@@ -220,31 +228,45 @@ type rowQuerier interface {
 }
 
 // relationNamespaceQuery returns the schema of the relation its
-// parameter, a quoted schema.table, resolves to, and no row when it
-// resolves to none. to_regclass returns NULL rather than raising an
-// error for a missing schema or relation.
-const relationNamespaceQuery = `SELECT n.nspname
+// parameter, a quoted schema.table, resolves to, and whether the
+// relation or its schema is a member of an extension (a pg_depend entry
+// of type 'e'), and no row when it resolves to none. to_regclass returns
+// NULL rather than raising an error for a missing schema or relation.
+// Every operator is qualified with pg_catalog, so that no operator in a
+// schema on the search path can stand in for it.
+const relationNamespaceQuery = `SELECT n.nspname,
+    EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend d
+        WHERE d.deptype OPERATOR(pg_catalog.=) 'e'
+          AND ((d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND d.objid OPERATOR(pg_catalog.=) c.oid)
+            OR (d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_namespace'::pg_catalog.regclass
+                AND d.objid OPERATOR(pg_catalog.=) n.oid)))
 FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE c.oid = pg_catalog.to_regclass($1)`
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)`
 
 // isRefusedRelation reports whether count_rows must refuse schema.table:
-// when it does not exist, or lives in pg_catalog, information_schema or
+// when it does not exist; lives in pg_catalog, information_schema or
 // any schema whose name starts with pg_ (pg_toast, and the pg_temp_N and
-// pg_toast_temp_N schemas). Both cases give the caller the same answer,
-// so the refusal says no more about whether a relation exists than the
-// error for a missing table always has.
+// pg_toast_temp_N schemas); or belongs to an extension, directly or
+// through its schema, since an extension's views (pg_stat_statements,
+// pg_buffercache and the like) show server state as the catalogs do.
+// Every case gives the caller the same answer, so the refusal says no
+// more about whether a relation exists than the error for a missing
+// table always has.
 func isRefusedRelation(ctx context.Context, q rowQuerier, schema, table string) (bool, error) {
 	var namespace string
+	var extensionMember bool
 	err := q.QueryRow(ctx, relationNamespaceQuery,
-		quoteIdentifier(schema)+"."+quoteIdentifier(table)).Scan(&namespace)
+		quoteIdentifier(schema)+"."+quoteIdentifier(table)).Scan(&namespace, &extensionMember)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return isSystemNamespace(namespace), nil
+	return extensionMember || isSystemNamespace(namespace), nil
 }
 
 // isSystemNamespace reports whether namespace is a system schema, in
@@ -255,36 +277,55 @@ func isSystemNamespace(namespace string) bool {
 		strings.HasPrefix(namespace, "pg_")
 }
 
+// countRowsErrorHints holds a fixed hint for each SQLSTATE, or class of
+// SQLSTATE when the key has two characters, that a mistyped filter
+// commonly raises. None quotes anything from the server.
+var countRowsErrorHints = map[string]string{
+	"42703": "a column named in the where clause does not exist",
+	"42883": "a function or operator in the where clause does not exist for the argument types given",
+	"42804": "a value in the where clause does not match the type it is compared with or assigned to",
+	"42601": "the where clause, or a value it converts to another type, has a syntax error",
+	"42501": "the connection's role lacks permission to read the table",
+	"22":    "a literal or cast in the where clause does not suit the values it is applied to",
+	"57":    "the query was canceled or timed out",
+}
+
 // countRowsQueryError describes a count_rows query error for the
-// caller. A data exception (SQLSTATE class 22), such as a failed cast,
-// can quote the value that failed, which may come from a row the
-// predicate never matched, so only its SQLSTATE is returned. Other
-// server errors give their message and SQLSTATE but never the detail
-// field, which can quote row values too. Anything else goes through
-// safeToolQueryError, which hides internal errors.
+// caller. A server error gives its SQLSTATE and a fixed hint, never the
+// server's message, detail, hint or context, because each of those can
+// quote a value from a row the predicate never matched: a failed cast
+// names the value (SQLSTATE 22P02), and so does a syntax error in a
+// value converted to tsquery or jsonpath (SQLSTATE 42601), which is the
+// class a parse error in the clause itself shares. Anything else goes
+// through safeToolQueryError, which hides internal errors.
 func countRowsQueryError(err error) string {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		if strings.HasPrefix(pgErr.Code, "22") {
-			return fmt.Sprintf("the query failed with a data exception (SQLSTATE %s); "+
-				"the server's message is withheld because it can quote table values. "+
-				"Check that each literal and cast matches its column's type", pgErr.Code)
+		msg := fmt.Sprintf("the query failed (SQLSTATE %s); the server's message is "+
+			"withheld because it can quote table values", pgErr.Code)
+		hint, ok := countRowsErrorHints[pgErr.Code]
+		if !ok && len(pgErr.Code) >= 2 {
+			hint, ok = countRowsErrorHints[pgErr.Code[:2]]
 		}
-		return fmt.Sprintf("%s (SQLSTATE %s)", pgErr.Message, pgErr.Code)
+		if ok {
+			msg += ". Hint: " + hint
+		}
+		return msg
 	}
 	return safeToolQueryError("", err)
 }
 
 // validateWhereClause checks that a WHERE clause is a simple predicate
-// over the table count_rows names. It refuses a statement terminator or
-// comment outside a literal, calls to side-effecting functions, and
-// anything that reads beyond the named table or delays, disrupts or
-// obfuscates: subqueries, set operations, clauses that change the
-// query's shape, and the functions sqllex.CheckPredicate lists. Every
-// check reads code only, so a literal such as '%;%' or '%copy %' and a
-// column such as generate_series_id are allowed. The query already runs
-// in a read-only transaction, which stops none of these.
-func validateWhereClause(clause string) error {
+// over schema.table, the table count_rows names. It refuses a statement
+// terminator or comment outside a literal, calls to side-effecting
+// functions, and anything sqllex.CheckPredicate refuses: subqueries, set
+// operations, clauses that change the query's shape, calls to functions
+// off its allow-list, the OID alias types, and names qualified with
+// anything but the named table. Every check reads code only, so a
+// literal such as '%;%' or '%copy %' and a column such as
+// generate_series_id are allowed. The query already runs in a read-only
+// transaction, which stops none of these.
+func validateWhereClause(clause, schema, table string) error {
 	if err := checkWhereClauseCode(clause); err != nil {
 		return err
 	}
@@ -297,8 +338,11 @@ func validateWhereClause(clause string) error {
 
 	// count_rows and query_database are separate privileges, so the
 	// clause must not read any table but the named one (see
-	// sqllex.CheckPredicate).
-	if err := sqllex.CheckPredicateUnderAnyReading(clause); err != nil {
+	// sqllex.CheckPredicate). The side-effect check above stays as a
+	// second guard, should a function ever reach the allow-list in
+	// error.
+	rel := sqllex.PredicateRelation{Schema: schema, Table: table}
+	if err := sqllex.CheckPredicateUnderAnyReading(clause, rel); err != nil {
 		return fmt.Errorf("WHERE clause must be a simple predicate over the named table (use query_database for anything more): %w", err)
 	}
 

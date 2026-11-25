@@ -646,14 +646,18 @@ project adheres to
   for example `table_to_xml()` and `query_to_xml()`, so a user granted
   `count_rows` but not `query_database` could read any other table that
   the connection's role can read. The argument now accepts only a simple
-  predicate over the named table, rejecting `SELECT`, `TABLE`, set
-  operations, trailing clauses such as `ORDER BY` and `LIMIT`, and
-  table-reading functions; anything more needs `query_database`. The
-  tool also refuses relations in `pg_catalog`, `information_schema` and
-  other `pg_` schemas, matches restricted function names however they
-  are spelt (including `U&"..."` escapes), and no longer returns the
-  text of data errors, which could carry a row's value. An unquoted
-  column named `fetch` must now be written as `"fetch"`.
+  predicate over the named table, rejecting `SELECT`, `TABLE`,
+  `EXISTS`, set operations and trailing clauses such as `ORDER BY` and
+  `LIMIT`, and it may call only an allow-list of plain string, numeric,
+  date and time, array and JSON functions, with casts to the `reg*`
+  object identifier types refused; anything more needs
+  `query_database`. The tool also refuses relations in `pg_catalog`,
+  `information_schema`, other `pg_` schemas and those that belong to
+  an extension, and returns only the SQLSTATE of a database error,
+  since the message can quote a row's value. An unquoted column named
+  `fetch` must now be written as `"fetch"`, and a filter that uses
+  field selection such as `(x).field`, a function outside the
+  allow-list or a hexadecimal, octal or binary integer is refused.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

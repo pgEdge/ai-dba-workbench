@@ -15,7 +15,7 @@ moved.
 | `server/src/internal/oidc/` | OIDC discovery, the authorisation request, ID-token verification, claim extraction and the sealed login-state cookie |
 | `server/src/internal/api/` | HTTP handlers; every mutating handler carries an authorisation gate (see `../golang-expert/rbac-patterns.md`) |
 | `server/src/internal/tools/` | MCP tools, including ones that execute SQL against monitored databases |
-| `server/src/internal/sqllex/` | Shared SQL lexer and side-effecting-function classifier used by the query endpoint and the MCP query tools. `ClassifyReadStatement` is the single statement guard both MCP query tools apply: one statement, an allowed first keyword, and no modifying keyword in a WITH statement, under either `standard_conforming_strings` reading. The read-only transaction is the defence against data writes; this classifier is the only defence against side-effecting functions such as `pg_terminate_backend`, which run inside a read-only transaction. `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
+| `server/src/internal/sqllex/` | Shared SQL lexer, side-effecting-function classifier and simple-predicate check (`predicate.go`, which keeps `count_rows`' `where` from reading other tables) used by the query endpoint and the MCP query tools. `ClassifyReadStatement` is the single statement guard both MCP query tools apply: one statement, an allowed first keyword, and no modifying keyword in a WITH statement, under either `standard_conforming_strings` reading. The read-only transaction is the defence against data writes; this classifier is the only defence against side-effecting functions such as `pg_terminate_backend`, which run inside a read-only transaction. `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
 | `server/src/internal/database/` | Datastore queries; identifier interpolation is allow-listed and quoted |
 | `server/src/internal/llmproxy/` | Outbound proxy to LLM providers with its own `authorize` step and provider API keys |
 | `pkg/crypto/` | Encryption of stored monitored-database passwords (AES-GCM) |
@@ -55,6 +55,18 @@ moved.
   `count_rows`, `test_query`, `query_datastore`) run SQL through
   `tools.BeginReadOnlyTx`, which always rolls back and never commits,
   so nothing a statement creates in the transaction outlives the call.
+- `count_rows` is a separate MCP privilege from `query_database`
+  (`cmd/mcp-server/privileges.go`), so its interpolated `where` must
+  never read a table other than the one it names. `validateWhereClause`
+  (`internal/tools/count_rows.go`) calls
+  `sqllex.CheckPredicateUnderAnyReading` (`internal/sqllex/predicate.go`),
+  which rejects `SELECT` and `TABLE` (every subquery), set operations,
+  trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`, `FOR` at depth 0
+  and so on) and calls to functions that run a query given as text or
+  dump a relation (`query_to_xml`, `table_to_xml`, `lo_get`, `dblink*`
+  and others). A new SQL-taking tool that is not `query_database` needs
+  the same treatment; set-returning functions are inert in `WHERE`
+  because PostgreSQL rejects them there.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.
   `ValidateDatabaseName` must still run on every override path: it is

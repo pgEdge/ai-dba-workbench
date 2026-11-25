@@ -218,6 +218,101 @@ func TestValidateWhereClause(t *testing.T) {
 			clause:    "age BETWEEN 18 AND 65",
 			wantError: false,
 		},
+		{
+			name:      "keyword inside a literal",
+			clause:    "status = 'select'",
+			wantError: false,
+		},
+		{
+			name:      "keyword inside an ILIKE pattern",
+			clause:    "name ILIKE '%union%'",
+			wantError: false,
+		},
+		{
+			name:      "date comparison",
+			clause:    "created_at > '2024-01-01'",
+			wantError: false,
+		},
+		{
+			name:      "IN list without spaces",
+			clause:    "id IN (1,2,3)",
+			wantError: false,
+		},
+		{
+			name:      "IS NOT NULL and BETWEEN",
+			clause:    "col IS NOT NULL AND x BETWEEN 1 AND 5",
+			wantError: false,
+		},
+		{
+			name:      "column containing select",
+			clause:    "selected_at = true",
+			wantError: false,
+		},
+
+		// Reads beyond the named table
+		{
+			name:      "UNION read of another table",
+			clause:    "false UNION ALL SELECT length(rolname)::bigint FROM pg_authid ORDER BY 1 DESC LIMIT 1",
+			wantError: true,
+			errorText: "set operation (UNION)",
+		},
+		{
+			name:      "query_to_xml oracle",
+			clause:    "query_to_xml('select rolpassword from pg_authid',true,false,'')::text like '%SCRAM%'",
+			wantError: true,
+		},
+		{
+			name:      "scalar subquery",
+			clause:    "id = (SELECT max(id) FROM other)",
+			wantError: true,
+			errorText: "subquery (SELECT)",
+		},
+		{
+			name:      "EXISTS subquery",
+			clause:    "EXISTS (SELECT 1 FROM pg_authid)",
+			wantError: true,
+			errorText: "subquery (SELECT)",
+		},
+		{
+			name:      "IN TABLE",
+			clause:    "id IN (TABLE t)",
+			wantError: true,
+			errorText: "subquery (TABLE)",
+		},
+		{
+			name:      "UNION mixed case",
+			clause:    "true uNiOn VALUES (1)",
+			wantError: true,
+			errorText: "set operation (UNION)",
+		},
+		{
+			name:      "subquery across newlines and tabs",
+			clause:    "id = 1\nAND\tx IN (\n\tselect\n1)",
+			wantError: true,
+			errorText: "subquery (SELECT)",
+		},
+		{
+			name:      "qualified table_to_xml",
+			clause:    "pg_catalog.table_to_xml('pg_authid', true, false, '') IS NULL",
+			wantError: true,
+			errorText: "calls table_to_xml",
+		},
+		{
+			name:      "quoted table_to_xml",
+			clause:    `"table_to_xml"('pg_authid', true, false, '') IS NULL`,
+			wantError: true,
+			errorText: "calls table_to_xml",
+		},
+		{
+			name:      "qualified query_to_xml",
+			clause:    "pg_catalog.query_to_xml('x', true, false, '') IS NULL",
+			wantError: true,
+		},
+		{
+			name:      "quoted query_to_xml",
+			clause:    `"query_to_xml"('x', true, false, '') IS NULL`,
+			wantError: true,
+		},
 
 		// Dangerous patterns - denial of service
 		{
@@ -391,6 +486,8 @@ func TestCountRowsInvalidWhereClause(t *testing.T) {
 		{"semicolon injection", "id = 1; DROP TABLE users"},
 		{"pg_sleep attack", "1=1 AND pg_sleep(10)=''"},
 		{"comment injection", "id = 1 -- ignore rest"},
+		{"subquery", "EXISTS (SELECT 1 FROM pg_authid)"},
+		{"table-reading function", "table_to_xml('pg_authid', true, false, '') IS NULL"},
 	}
 
 	for _, tt := range tests {

@@ -72,6 +72,25 @@ func TestCountRows_Database(t *testing.T) {
 		}
 	})
 
+	// Clauses that PostgreSQL would run as a read of another table,
+	// which count_rows must refuse before they reach the database.
+	for _, where := range []string{
+		"false UNION ALL SELECT length(rolname)::bigint FROM pg_authid ORDER BY 1 DESC LIMIT 1",
+		"query_to_xml('select rolpassword from pg_authid',true,false,'')::text like '%SCRAM%'",
+		"table_to_xml('pg_authid',true,false,'')::text like '%SCRAM%'",
+	} {
+		t.Run("reads another table: "+where, func(t *testing.T) {
+			args := base()
+			args["where"] = where
+			resp := callTool(t, tool, ctx, args)
+			text := responseText(resp)
+			if !resp.IsError || !strings.Contains(text, "Invalid WHERE clause") ||
+				strings.Contains(text, "Count:") {
+				t.Fatalf("got %+v, want the WHERE clause refused", resp)
+			}
+		})
+	}
+
 	t.Run("invalid WHERE clause", func(t *testing.T) {
 		args := base()
 		args["where"] = "no_such_column = 1"

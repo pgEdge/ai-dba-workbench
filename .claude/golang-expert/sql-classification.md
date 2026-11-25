@@ -69,6 +69,19 @@ do not copy either into another package.
   `pg_proc`, skipping names in `coreFunctionMinVersion` that are newer
   than the server under test; add an entry there for any core name
   added after PostgreSQL 14.
+- `predicate.go`: `CheckPredicate(sql, reading)` and
+  `CheckPredicateUnderAnyReading(sql)` check that a `WHERE` condition
+  is a simple predicate over the one table a query names. They reuse
+  `tokenizeForCalls`, reject unquoted `SELECT`, `TABLE`, set operations
+  and trailing-clause keywords (`FOR` only outside parentheses, so
+  `substring(x FOR 3)` passes; a keyword after `name.` is a column
+  label and passes), check every suffix of a word starting with a digit
+  (`1union`), and reject calls, including field selection, to
+  `tableReadingFunctionFamilies` and the `dblink`/`pg_logical_slot_`
+  prefixes. They fail closed with `ErrPredicateUnreadable` on a
+  tokeniser failure or unbalanced parentheses, and errors name the list
+  entry, never the caller's text. Version-gate a new core name in
+  `tableReadingFunctionMinVersion`.
 
 ## Prefixing EXPLAIN
 
@@ -105,7 +118,8 @@ already knows the session's string reading; it fails closed.
 - `test_query`: refuses when the statement, or any statement in it,
   does not start with a keyword EXPLAIN only plans (`explainOnlyPlans`),
   as a second guard behind `PlainExplainPrefix`.
-- `count_rows` (`validateWhereClause`): refuses. `query_datastore`
+- `count_rows` (`validateWhereClause`): refuses, and also refuses any
+  clause `CheckPredicateUnderAnyReading` rejects. `query_datastore`
   takes no SQL since #566, so it needs no check.
 
 Any new path that classifies user SQL by its first keyword must use

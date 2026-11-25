@@ -55,9 +55,14 @@ Use count_rows to efficiently determine data volume:
 - Much more efficient than SELECT * with LIMIT for checking data volume
 - Use this before query_database to plan appropriate LIMIT values
 - WHERE clause is optional - omit for total count
+- The WHERE clause must be a simple predicate over the named table's
+  columns. Subqueries (SELECT, TABLE, EXISTS (...)), set operations
+  (UNION, INTERSECT, EXCEPT), clauses such as ORDER BY, GROUP BY or
+  LIMIT, and functions that read other tables or run a query given as
+  text are rejected. Use query_database for anything more.
 - Returns a single integer count - minimal token usage
 </important>`,
-			CompactDescription: `Get the row count of a table with optional WHERE filtering. Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
+			CompactDescription: `Get the row count of a table with an optional WHERE filter, which must be a simple predicate over that table's columns (no subqueries, set operations or table-reading functions; use query_database for those). Specify connection_id to target a database; use list_connections to discover IDs. Returns a single integer.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -80,7 +85,7 @@ Use count_rows to efficiently determine data volume:
 					},
 					"where": map[string]any{
 						"type":        "string",
-						"description": "Optional WHERE clause condition (without the WHERE keyword). Example: \"status = 'active' AND created_at > '2024-01-01'\"",
+						"description": "Optional WHERE clause condition (without the WHERE keyword), written as a simple predicate over the named table's columns. Subqueries, set operations, trailing clauses such as ORDER BY or LIMIT, and functions that read other tables or run a query given as text are rejected; use query_database for anything more. Example: \"status = 'active' AND created_at > '2024-01-01'\"",
 					},
 				},
 				Required: []string{"table"},
@@ -109,14 +114,20 @@ Use count_rows to efficiently determine data volume:
 			}
 
 			// Get optional WHERE clause
-			// Note: WHERE clause is user-provided SQL and cannot be fully
-			// parameterized. This is intentional for MCP tools that allow
-			// arbitrary SQL queries. The table and schema names are validated
-			// and quoted to prevent injection in those parts.
-			// Additional safeguards block dangerous SQL patterns.
+			// Note: the WHERE clause is caller-supplied SQL and cannot be
+			// parameterized. The table and schema names are validated and
+			// quoted, and validateWhereClause restricts the clause to a
+			// simple predicate over that table: count_rows is a separate
+			// privilege from query_database, so it must not read any
+			// other table.
 			whereClause := ""
 			if w, ok := args["where"].(string); ok && w != "" {
 				if err := validateWhereClause(w); err != nil {
+					logging.Warn("count_rows_where_rejected",
+						"schema", schema,
+						"table", table,
+						"reason", err.Error(),
+					)
 					return mcp.NewToolError(fmt.Sprintf("Invalid WHERE clause: %v", err))
 				}
 				whereClause = w
@@ -181,11 +192,13 @@ Use count_rows to efficiently determine data volume:
 	}
 }
 
-// validateWhereClause checks a WHERE clause for dangerous SQL patterns.
-// While this tool intentionally allows arbitrary SQL for DBA use cases,
-// we block patterns that could be used for denial of service or file access.
-// The query already runs in a read-only transaction, but these additional
-// safeguards prevent time-based attacks and access to PostgreSQL internals.
+// validateWhereClause checks that a WHERE clause is a simple predicate
+// over the table count_rows names. It blocks patterns that could be used
+// for denial of service or file access, calls to side-effecting
+// functions, and anything that reads beyond the named table: subqueries,
+// set operations, clauses that change the query's shape and functions
+// that run a query given as text or dump a relation. The query already
+// runs in a read-only transaction, which stops none of these.
 func validateWhereClause(clause string) error {
 	lower := strings.ToLower(clause)
 
@@ -242,6 +255,13 @@ func validateWhereClause(clause string) error {
 	// endpoint does (issue #646).
 	if sqllex.CallsSideEffectingFunctionUnderAnyReading(clause) {
 		return fmt.Errorf("WHERE clause calls a function with side effects, which is not allowed")
+	}
+
+	// count_rows and query_database are separate privileges, so the
+	// clause must not read any table but the named one (see
+	// sqllex.CheckPredicate).
+	if err := sqllex.CheckPredicateUnderAnyReading(clause); err != nil {
+		return fmt.Errorf("WHERE clause must be a simple predicate over the named table (use query_database for anything more): %w", err)
 	}
 
 	return nil

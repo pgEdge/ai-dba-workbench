@@ -639,6 +639,17 @@ project adheres to
 
 ### Security
 
+- [GHSA-c876-6f62-6xxp](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-c876-6f62-6xxp)
+  (Medium): stop the `count_rows` MCP tool's `where` argument reading
+  other tables. The argument accepted subqueries, set operations such as
+  `UNION`, and functions that read a table or run a query given as text,
+  for example `table_to_xml()` and `query_to_xml()`, so a user granted
+  `count_rows` but not `query_database` could read any other table that
+  the connection's role can read. The argument now accepts only a simple
+  predicate over the named table, rejecting `SELECT`, `TABLE`, set
+  operations, trailing clauses such as `ORDER BY` and `LIMIT`, and
+  table-reading functions; anything more needs `query_database`. An
+  unquoted column named `fetch` must now be written as `"fetch"`.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,
@@ -646,7 +657,6 @@ project adheres to
   elsewhere no longer receives the credentials in the clear, whilst a
   local relay reached on any loopback address still works without
   TLS. (#843)
-
 - Check the supplied password against the stored hash on a failed
   login for a disabled account, including one locked out after too
   many failed attempts, rather than returning before any comparison;

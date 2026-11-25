@@ -27,6 +27,14 @@ project adheres to
   narrows the counts to the listed connections the caller can see and
   leaves out system alerts. (#901)
 
+- Add an optional `time_end` parameter (RFC 3339) to the
+  `get_alert_history` MCP tool, so an assistant checking whether an
+  alert fired at a given moment can bound the window at both ends
+  rather than paging back from now. The output header shows the
+  window, and the matching-alert count covers only that window.
+  Without `time_start`, the window now starts seven days before
+  `time_end`.
+
 ### Changed
 
 - Reorganise the documentation by task. Configuration reference pages

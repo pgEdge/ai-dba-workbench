@@ -41,7 +41,7 @@ func TestGetAlertHistoryToolDefinition(t *testing.T) {
 	}
 
 	// Verify all expected properties exist
-	for _, prop := range []string{"connection_id", "status", "rule_id", "metric_name", "time_start", "limit", "offset"} {
+	for _, prop := range []string{"connection_id", "status", "rule_id", "metric_name", "time_start", "time_end", "limit", "offset"} {
 		if _, ok := tool.Definition.InputSchema.Properties[prop]; !ok {
 			t.Errorf("expected property %q in input schema", prop)
 		}

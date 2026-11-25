@@ -134,6 +134,12 @@ project adheres to
   `mean_asc` or `stddev_desc`); the line after the title states how
   many baselines match and which offset holds the next page.
 
+- Register the `get_blackouts` MCP tool as a grantable privilege. The
+  server never registered the tool, so it was refused to every user
+  except a superuser, including members of a group granted the tool by
+  name or through `All MCP Privileges`, and Ellie did not offer it to
+  them. Groups can now be granted the tool like the other alert tools.
+
 - Stop one failing dashboard request from showing the "Disconnected"
   dialog in the web client and logging the user out. Three consecutive
   server or network errors from any requests previously declared the

@@ -685,6 +685,17 @@ filter, which already admits sessions, unscoped tokens and wildcard
 scopes (a nil auth store denies, as above), and `rbacExemptTools` and
 `rbacCompanionTools` (through `canAccessTool`) are still applied.
 
+A new MCP tool needs an entry in `registerMCPPrivileges`
+(`cmd/mcp-server/privileges.go`) as well as in the provider: an
+unregistered identifier is denied to every non-superuser, even a
+holder of the `*` grant, and can be neither granted nor put in a token
+scope. `TestRegisteredToolsHaveMCPPrivileges` fails for any tool the
+provider registers without one (`get_blackouts` was missed until
+then); a deliberately ungated tool goes in `rbacExemptTools` and the
+test's `rbacExemptToolNames`. The MCP JSON-RPC `tools/list` uses the
+unfiltered `List()`, so only the REST bridge (`/api/v1/mcp/tools`,
+the chat's source) hides a tool the caller cannot run.
+
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing
 beyond its own access is refused. `refuseSelfScopeMutation` was

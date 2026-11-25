@@ -315,9 +315,7 @@ func TestGetAlertRulesTool_RBAC_DeniesUnsharedConnection(t *testing.T) {
 }
 
 // TestGetBlackoutsTool_RBAC_NoAccessDeniesEmptyResult mirrors the above
-// tests for get_blackouts. The tool is not currently registered in
-// cmd/mcp-server/privileges.go, but the code path must still honor RBAC
-// so enabling the tool in a later change does not reintroduce the leak.
+// tests for get_blackouts.
 func TestGetBlackoutsTool_RBAC_NoAccessDeniesEmptyResult(t *testing.T) {
 	store, cleanup := newRBACRegressionTestStore(t)
 	defer cleanup()

@@ -1183,6 +1183,41 @@ describe('runAgenticLoop truncated tool calls', () => {
             expect(mockApiFetch).toHaveBeenCalledTimes(4);
         });
 
+    it('returns a headed report written before a truncated call',
+        async () => {
+            mockApiFetch.mockResolvedValueOnce(llm([
+                { type: 'text', text: report },
+                call('t1', {}),
+            ], 'max_tokens'));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(report);
+            expect(mockApiFetch).toHaveBeenCalledTimes(1);
+            expect(executedCalls()).toEqual([]);
+        });
+
+    it('keeps a headed report beside complete and truncated calls',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(llm([
+                    { type: 'text', text: report },
+                    call('t1', { metric: 'a' }),
+                    call('t2', {}),
+                ], 'max_tokens'))
+                .mockResolvedValueOnce(toolResult())
+                .mockResolvedValueOnce(llm([
+                    { type: 'text', text: '```sql\nSELECT 1;\n```' },
+                ], 'end_turn'));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(report);
+            expect(executedCalls().map(c => c.arguments)).toEqual([
+                { metric: 'a' },
+            ]);
+        });
+
     it('rejects when the retry is truncated too', async () => {
         mockApiFetch
             .mockResolvedValueOnce(llm([call('t1', {})], 'max_tokens'))

@@ -205,13 +205,14 @@ function dropTruncatedToolUse(data: LLMResponse): Turn {
 
 /**
  * The turn ran out of output tokens before producing anything usable: no
- * complete tool call, and either no text or only text that led into a
- * truncated tool call.
+ * complete tool call, and either no text or, before a truncated tool
+ * call, only lead-in text without a report heading.
  */
 function isThinkingOnlyCutoff({ data, truncatedCall }: Turn): boolean {
+    const text = joinText(data);
     return data.stop_reason === 'max_tokens'
         && !data.content?.some(c => c.type === 'tool_use')
-        && (truncatedCall || !joinText(data).trim());
+        && (truncatedCall ? !REPORT_HEADING.test(text) : !text.trim());
 }
 
 async function requestTurn(options: AgenticLoopOptions): Promise<Turn> {

@@ -340,5 +340,5 @@ scheduler:
 #   datastore_max_wait_seconds: 90
 #   max_connections_per_server: 15
 #   monitored_max_idle_seconds: 600
-#   monitored_max_wait_seconds: 90
+#   monitored_max_wait_seconds: 180
 # secret_file: /etc/ai-workbench/collector.secret

@@ -65,6 +65,14 @@ project adheres to
 
 ### Fixed
 
+- Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
+  configuration that the RPM and Debian packages install as
+  `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120
+  seconds in 2.0.0-beta1 (#308), but the sample still set 60, so packaged
+  installations kept timing out slow probes after 60 seconds. The
+  package manager keeps an existing configuration file that has been
+  edited, so set the value by hand on such an installation. (#904)
+
 - Answer MCP notifications and client responses over HTTP with
   `202 Accepted` and no body, as the Streamable HTTP transport
   requires. The server previously answered them with `200` and a JSON

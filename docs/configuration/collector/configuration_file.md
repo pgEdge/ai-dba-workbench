@@ -305,6 +305,4 @@ To choose values for the pool and timeout settings:
   create.
 - keep the default wait timeouts of 60 seconds in `datastore_max_wait_seconds`
   and 120 seconds in `monitored_max_wait_seconds` for most environments, and
-  use a longer value for workloads that arrive in bursts. The example
-  configuration file sets `monitored_max_wait_seconds` to 60 explicitly, which
-  is shorter than the built-in default.
+  use a longer value for workloads that arrive in bursts.

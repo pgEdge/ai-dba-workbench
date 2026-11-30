@@ -306,11 +306,11 @@ Returns TSV data with:
 // count alike, so the total matches the rows the query pages through.
 const alertHistorySingleWhere = `
         WHERE a.connection_id = $1
-          AND ($2::timestamp IS NULL OR a.triggered_at >= $2)
+          AND ($2::timestamptz IS NULL OR a.triggered_at >= $2)
           AND ($3::text IS NULL OR $3 = 'all' OR a.status = $3)
           AND ($4::bigint IS NULL OR a.rule_id = $4)
           AND ($5::text IS NULL OR a.metric_name = $5)
-          AND ($6::timestamp IS NULL OR a.triggered_at <= $6)`
+          AND ($6::timestamptz IS NULL OR a.triggered_at <= $6)`
 
 // alertHistorySingleConnection queries alerts for a single connection (original behavior)
 func alertHistorySingleConnection(
@@ -436,11 +436,11 @@ func alertHistoryAllConnections(
 	where := fmt.Sprintf(`
         WHERE ((c.id IS NOT NULL AND %s)
                OR ($%d::boolean AND a.alert_type = 'system' AND a.connection_id IS NULL))
-          AND ($%d::timestamp IS NULL OR a.triggered_at >= $%d)
+          AND ($%d::timestamptz IS NULL OR a.triggered_at >= $%d)
           AND ($%d::text IS NULL OR $%d = 'all' OR a.status = $%d)
           AND ($%d::bigint IS NULL OR a.rule_id = $%d)
           AND ($%d::text IS NULL OR a.metric_name = $%d)
-          AND ($%d::timestamp IS NULL OR a.triggered_at <= $%d)`,
+          AND ($%d::timestamptz IS NULL OR a.triggered_at <= $%d)`,
 		connFilter, systemIdx,
 		paramIdx, paramIdx,
 		paramIdx+1, paramIdx+1, paramIdx+1,

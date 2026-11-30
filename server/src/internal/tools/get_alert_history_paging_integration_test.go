@@ -23,12 +23,13 @@ import (
 func (f *alertHistoryFixture) seedPagedAlerts(t *testing.T, connID, n int) {
 	t.Helper()
 	for i := 1; i <= n; i++ {
+		title := fmt.Sprintf("Paged alert %d", i)
 		if _, err := f.pool.Exec(context.Background(), `
 			INSERT INTO alerts (alert_type, connection_id, severity, title,
 			                    description, status, triggered_at)
 			VALUES ('threshold', $1, 'warning', $2, 'test alert', 'active',
 			        now() - make_interval(mins => $3))`,
-			connID, fmt.Sprintf("Paged alert %d", i), i); err != nil {
+			connID, title, i); err != nil {
 			t.Fatalf("insert paged alert %d: %v", i, err)
 		}
 	}

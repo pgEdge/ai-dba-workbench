@@ -33,7 +33,8 @@ project adheres to
   rather than paging back from now. The output header shows the
   window, and the matching-alert count covers only that window.
   A relative or omitted `time_start` (default seven days) now
-  counts back from `time_end`.
+  counts back from `time_end`, and both bounds hold whatever the
+  database session's time zone.
 
 ### Changed
 

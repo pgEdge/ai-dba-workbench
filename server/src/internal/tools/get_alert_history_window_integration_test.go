@@ -13,9 +13,15 @@ package tools
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/pgedge/ai-workbench/server/internal/auth"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 )
 
 // seedWindowAlerts adds one alert to connID per hour offset, triggered
@@ -23,11 +29,12 @@ import (
 func (f *alertHistoryFixture) seedWindowAlerts(t *testing.T, connID int, base time.Time, hours ...int) {
 	t.Helper()
 	for _, h := range hours {
+		title := fmt.Sprintf("Window alert -%dh", h)
 		if _, err := f.pool.Exec(context.Background(), `
 			INSERT INTO alerts (alert_type, connection_id, severity, title,
 			                    description, status, triggered_at)
 			VALUES ('threshold', $1, 'warning', $2, 'test alert', 'cleared', $3)`,
-			connID, fmt.Sprintf("Window alert -%dh", h), base.Add(-time.Duration(h)*time.Hour)); err != nil {
+			connID, title, base.Add(-time.Duration(h)*time.Hour)); err != nil {
 			t.Fatalf("insert window alert -%dh: %v", h, err)
 		}
 	}
@@ -161,6 +168,51 @@ func TestGetAlertHistoryTimeEndIntegration(t *testing.T) {
 			text := responseText(resp)
 			if !resp.IsError || !strings.Contains(text, tt.want) {
 				t.Errorf("want error %q, got (IsError=%v):\n%s", tt.want, resp.IsError, text)
+			}
+		})
+	}
+}
+
+// TestGetAlertHistoryWindowSessionTimeZoneIntegration proves the window
+// bounds compare as instants: under a session TimeZone of UTC+05:30, a
+// timestamp-typed bound would shift the window five and a half hours
+// earlier and drop every alert in it.
+func TestGetAlertHistoryWindowSessionTimeZoneIntegration(t *testing.T) {
+	f := newAlertHistoryFixture(t)
+	base := time.Now().UTC().Truncate(time.Hour).Add(-24 * time.Hour)
+	f.seedWindowAlerts(t, f.sharedConn, base, 0, 1, 2, 3, 5)
+
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_AI_WORKBENCH_SERVER"))
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["timezone"] = "Asia/Kolkata"
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("connect with Asia/Kolkata session: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	store, authCleanup := newRBACTestStore(t)
+	t.Cleanup(authCleanup)
+	tool := asSuperuser(GetAlertHistoryTool(pool,
+		auth.NewRBACCheckerForDatastore(store, f.ds), database.NewVisibilityLister(f.ds), nil))
+
+	start := base.Add(-3 * time.Hour).Format(time.RFC3339)
+	end := base.Add(-1 * time.Hour).Format(time.RFC3339)
+	for name, args := range map[string]map[string]any{
+		"single connection": {"connection_id": f.sharedConn, "time_start": start, "time_end": end},
+		"all connections":   {"time_start": start, "time_end": end},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := mustSuccess(t, tool, args)
+			if !strings.Contains(alertHistoryHead(body), "Showing all 3 matching alerts") {
+				t.Errorf("want the three alerts in the window:\n%s", body)
+			}
+			for _, deny := range []string{"Window alert -0h", "Window alert -5h"} {
+				if strings.Contains(body, deny) {
+					t.Errorf("rows have %q:\n%s", deny, body)
+				}
 			}
 		})
 	}

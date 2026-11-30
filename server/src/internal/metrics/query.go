@@ -90,9 +90,10 @@ type MetricFilters struct {
 	// filter; zero is a legitimate identifier and must stay expressible.
 	QueryID *int64
 	// StatementDatabase restricts pg_stat_statements rows to the
-	// statements of one database, as opposed to DatabaseName, which
-	// filters on the database the probe collected them through. A nil
-	// pointer means no filter.
+	// statements of one database, resolved from their dbid, as opposed to
+	// DatabaseName, which filters on the stored database_name: collectors
+	// before GitHub issue #903 stored there the database the probe
+	// collected the rows through. A nil pointer means no filter.
 	StatementDatabase *StatementDatabaseFilter
 	// ExcludeSystemSchemas drops the rows of PostgreSQL's system schemas
 	// (see SystemSchemaPredicate), so a probe such as pg_stat_all_tables
@@ -156,7 +157,7 @@ func systemSchemaFilterError(
 // before the query runs, from the same name lookup the Top Queries list
 // and query-stats use, so a chart opened from a Top Queries row sums the
 // same counters as that row. A dbid the lookup cannot resolve falls back
-// to the probing database_name there, so such a row also matches when
+// to the stored database_name there, so such a row also matches when
 // its database_name is Name.
 type StatementDatabaseFilter struct {
 	// Name is the database name the caller asked for.
@@ -187,7 +188,8 @@ func statementDatabaseClause(f *StatementDatabaseFilter, argNum int) (string, []
 // the reading's dbid is one of f's, or no name resolves it. dbid is the
 // same in every copy, so this narrows the rows before the copies are
 // reduced without dropping a copy the full clause would choose. The
-// full clause also tests the probing database_name, which differs
+// full clause also tests the stored database_name, which on rows from
+// collectors before GitHub issue #903 is the probing database and differs
 // between copies and between consecutive readings, so the
 // pg_stat_statements builders apply it only after reducing the copies
 // and, for a rate or delta, after the LAG (see metricQueryParts).
@@ -201,11 +203,14 @@ func statementDatabasePrefilter(argNum int) string {
 // of one reading. pg_stat_statements is server-wide, and collectors
 // before GitHub issue #762 read it in every database that has the
 // extension, storing each counter once per such database at the same
-// collected_at, differing only in the probing database_name. A current
-// collector reads it in one database per collection, but which one can
+// collected_at, differing only in the probing database_name. Later
+// collectors read it in one database per collection, but which one can
 // change between collections (a database dropped, the extension removed,
-// a connection refused), so neither the old rows nor the new ones may be
-// filtered or partitioned on database_name to obtain one series.
+// a connection refused), and until GitHub issue #903 they stored that
+// database as database_name. Current collectors store the statement's own
+// database there instead, but the older rows stay in retention, so the
+// rows may not be filtered or partitioned on database_name to obtain one
+// series.
 const statementCopiesProbe = "pg_stat_statements"
 
 // sampleSource returns the FROM item, with its WHERE clause, that the
@@ -216,7 +221,7 @@ const statementCopiesProbe = "pg_stat_statements"
 // the choice is stable, exactly as the Top Queries readings CTE does;
 // idx_pg_stat_statements_identity_time serves that order. where is
 // applied before the copies are reduced, so its filters, which never test
-// the probing database_name unless the caller asked for it, see every
+// database_name unless the caller asked for it, see every
 // copy. after, when not empty, is applied to the copy kept: it is how the
 // statement-database filter's database_name fallback chooses among
 // readings without choosing among their copies. The SELECT * is narrowed
@@ -250,8 +255,9 @@ var statementIdentityColumns = []string{"queryid", "userid", "dbid", "toplevel"}
 
 // latestStatementSource returns the FROM item buildLatestRowsQuery reads
 // statementCopiesProbe from: each statement identity's newest reading,
-// once per connection. Its probing database_name can change between
-// collections and older rows hold one copy per probing database (see
+// once per connection. Rows from collectors before GitHub issue #903
+// carry the probing database as database_name, which can change between
+// collections, and older rows still hold one copy per probing database (see
 // statementCopiesProbe), so keying the newest row on database_name, as
 // the text entity key would, returns a stale reading for every database
 // the statement was ever read through. where is applied to every row
@@ -1450,7 +1456,7 @@ func BuildDerivedMetricsQuery(
 		var bucketCols []string
 		// The statement-database filter runs after the LAG, on each
 		// interval's ending reading (see metricQueryParts), and tests its
-		// dbid, an entity key, and its probing database_name, which is
+		// dbid, an entity key, and its stored database_name, which is
 		// not one, so the latter is carried up; each group holds one
 		// copy of one reading, so MAX is that copy's name.
 		sampleWhere := "collected_at >= $3"
@@ -2496,7 +2502,7 @@ func buildLatestRowsQuery(
 	args = append(args, IntListArg(connectionIDs))
 	argNum++
 
-	// For statementCopiesProbe, a filter on the probing database_name is
+	// For statementCopiesProbe, a filter on database_name is
 	// applied to the reading latestStatementSource keeps, not to the rows
 	// it chooses from (see latestStatementSource).
 	var afterClauses []string
@@ -2565,8 +2571,9 @@ func buildLatestRowsQuery(
 	// group. Any text/name dimension columns the probe exposes extend the key,
 	// except for statementCopiesProbe, whose rows latestStatementSource has
 	// already reduced to one per statement identity: its text columns include
-	// the probing database_name, which would keep a stale reading for every
-	// database the statement was ever read through.
+	// database_name, which on rows from older collectors is the probing
+	// database and would keep a stale reading for every database the
+	// statement was ever read through.
 	distinctParts := []string{"connection_id"}
 	source := "metrics." + QuoteIdentifier(probeName) + "\n            WHERE " + whereClause
 	if statementCopies {

@@ -51,10 +51,49 @@ func TestPgStatStatementsProbe_Surface(t *testing.T) {
 	}
 	q := p.GetQuery()
 	for _, s := range []string{"queryid", "calls", "total_exec_time",
-		"pg_stat_statements", "NULL::timestamptz AS stats_reset"} {
+		"pg_stat_statements", "NULL::timestamptz AS stats_reset",
+		"pg_catalog.pg_database", "AS statement_database_name"} {
 		if !strings.Contains(q, s) {
 			t.Errorf("GetQuery missing %q", s)
 		}
+	}
+}
+
+// TestStatementDatabaseName checks that a row is stored under the
+// database its dbid names, falling back to the database the view was read
+// through only when the query could not name it (GitHub issue #903).
+func TestStatementDatabaseName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		metric map[string]any
+		want   any
+		wantOK bool
+	}{
+		{"own database wins", map[string]any{
+			"statement_database_name": "repldb",
+			"_database_name":          "postgres"}, "repldb", true},
+		{"dropped database falls back", map[string]any{
+			"statement_database_name": nil,
+			"_database_name":          "postgres"}, "postgres", true},
+		{"empty name falls back", map[string]any{
+			"statement_database_name": "",
+			"_database_name":          "postgres"}, "postgres", true},
+		{"no resolved column falls back", map[string]any{
+			"_database_name": "postgres"}, "postgres", true},
+		{"own database without probing database", map[string]any{
+			"statement_database_name": "repldb"}, "repldb", true},
+		{"neither present", map[string]any{}, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := statementDatabaseName(tt.metric)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("statementDatabaseName() = (%v, %v), want (%v, %v)",
+					got, ok, tt.want, tt.wantOK)
+			}
+		})
 	}
 }
 
@@ -133,14 +172,40 @@ func TestPgStatStatementsProbe_ExecuteWithExtension(t *testing.T) {
 	}
 	requirePgStatStatementsReadable(t, conn)
 
+	// Run a statement in this database so the view holds at least one
+	// row whose dbid is this database's.
+	var ownDB string
+	var ownOID uint32
+	if err := conn.QueryRow(ctx, `
+		SELECT current_database(), oid FROM pg_database
+		WHERE datname = current_database()
+	`).Scan(&ownDB, &ownOID); err != nil {
+		t.Fatalf("read current database: %v", err)
+	}
+
 	metrics, err := p.Execute(ctx, "stmts-with-ext", conn, pgVersion)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	// We do not require non-empty results; we just need the path to
-	// run.
+	// Each row names the database its dbid belongs to, which for this
+	// database's own statements is the current database (#903).
+	ownRows := 0
 	for _, m := range metrics {
+		name, present := m["statement_database_name"]
+		if !present {
+			t.Fatal("statement_database_name missing from Execute result")
+		}
+		if fmt.Sprint(m["dbid"]) == fmt.Sprint(ownOID) {
+			ownRows++
+			if name != ownDB {
+				t.Errorf("statement_database_name = %v for dbid %d, want %q",
+					name, ownOID, ownDB)
+			}
+		}
 		m["_database_name"] = "testdb"
+	}
+	if ownRows == 0 {
+		t.Errorf("no pg_stat_statements row with this database's dbid %d", ownOID)
 	}
 	// Every row must carry stats_reset, and on a server whose extension
 	// exposes pg_stat_statements_info it must be a real timestamp.
@@ -334,6 +399,12 @@ func TestPgStatStatementsProbe_StoreSyntheticAndDedup(t *testing.T) {
 		mkRow(int64(99)),  // duplicate: skipped
 		mkRow(int64(100)), // stored
 	}
+	// A row whose dbid the probe query resolved is stored under that
+	// database, not the one the view was read through (#903).
+	const ownDatabase = testDatabase + "_own"
+	resolved := mkRow(int64(101))
+	resolved["statement_database_name"] = ownDatabase
+	rows = append(rows, resolved)
 	if err := p.Store(ctx, conn, testConnID, time.Now().UTC(),
 		rows); err != nil {
 		t.Fatalf("Store synthetic: %v", err)
@@ -363,6 +434,17 @@ func TestPgStatStatementsProbe_StoreSyntheticAndDedup(t *testing.T) {
 	if q100 != 1 {
 		t.Errorf("expected exactly 1 row for queryid=100, got %d",
 			q100)
+	}
+
+	var ownCount int64
+	if err := conn.QueryRow(ctx, `
+		SELECT COUNT(*) FROM metrics.pg_stat_statements
+		WHERE connection_id = $1 AND database_name = $2 AND queryid = 101
+	`, testConnID, ownDatabase).Scan(&ownCount); err != nil {
+		t.Fatalf("count resolved-database rows: %v", err)
+	}
+	if ownCount != 1 {
+		t.Errorf("expected 1 row stored under %q, got %d", ownDatabase, ownCount)
 	}
 
 	// stats_reset must round-trip through Store unchanged.

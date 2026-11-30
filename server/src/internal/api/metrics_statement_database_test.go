@@ -84,7 +84,7 @@ func TestHandleMetricsQuery_StatementDatabaseResolved(t *testing.T) {
 		!slices.Equal(sd.ResolvedDBIDs, []int64{100, 300, 301}) {
 		t.Errorf("filter = %#v", sd)
 	}
-	// The probing database filter is independent and still applies.
+	// The database_name filter is independent and still applies.
 	if got.DatabaseName != "postgres" {
 		t.Errorf("DatabaseName = %q, want postgres", got.DatabaseName)
 	}
@@ -92,7 +92,7 @@ func TestHandleMetricsQuery_StatementDatabaseResolved(t *testing.T) {
 
 func TestHandleMetricsQuery_StatementDatabaseUnknownName(t *testing.T) {
 	// A name the lookup does not know matches no resolved dbid, so only
-	// unresolved dbids recorded under that probing name can match.
+	// unresolved dbids stored under that database_name can match.
 	h, _, got, _ := statementDatabaseTestHandler(t)
 	rec := serveMetricsQuery(h, "connection_id=7&probe_name=pg_stat_statements"+
 		"&statement_database_name=dropped")
@@ -274,8 +274,9 @@ func sumSeries(t *testing.T, rec *httptest.ResponseRecorder, metric string) floa
 }
 
 // TestMetricsQuery_StatementDatabaseMatchesTopQueries is the chart side of
-// issue #802: the query detail charts filter on the probing database
-// (database_name) and the queryid, and one probing database carries every
+// issue #802: the query detail charts filtered on database_name, which
+// older collectors stored as the probing database, and the queryid, and
+// one probing database carries every
 // database's counters for the queryid, so a chart opened from one Top
 // Queries row summed the calls of every row. With statement_database_name
 // the chart counts only that row's counters, including an unresolved dbid

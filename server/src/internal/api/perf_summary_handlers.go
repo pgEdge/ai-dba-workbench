@@ -209,13 +209,17 @@ type DatabaseSummary struct {
 type TopQueryRow struct {
 	QueryID      string `json:"queryid"`
 	DatabaseName string `json:"database_name"`
-	// SampleDatabaseName is the database the pg_stat_statements probe
-	// recorded the statement through, which is the database_name the
-	// metrics.pg_stat_statements rows for it carry. DatabaseName is the
-	// statement's own database, resolved from its dbid, and can name a
-	// database the probe never runs in, so a caller that reads those rows
-	// through /api/v1/metrics/query, as the drill-down charts do, filters
-	// on this instead.
+	// SampleDatabaseName is the database_name of the
+	// metrics.pg_stat_statements row latest_sample chooses for the
+	// statement: the newest in the window in which it ran, or the newest
+	// when it ran in none (see buildTopQueriesSQL). The
+	// collector stores the statement's own database there (GitHub issue
+	// #903), but rows from earlier collectors, and statements of a dropped
+	// database, carry the database the probe read the view through, so it
+	// can differ from DatabaseName, the statement's own database resolved
+	// from its dbid. A caller that reads those rows through
+	// /api/v1/metrics/query, as the drill-down charts do, filters on
+	// statement_database_name rather than either name.
 	SampleDatabaseName string `json:"sample_database_name"`
 	// Username is the database role that ran the query, resolved from
 	// pg_stat_statements.userid. It is an empty string when the role
@@ -1632,7 +1636,9 @@ func buildTopQueriesSQL(
 
 	// The database filter matches the name a statement is reported under:
 	// its dbid's name from db_names, or, for a dbid db_names cannot resolve,
-	// the probing database_name of the copy readings kept. It is applied
+	// the stored database_name of the copy readings kept (the statement's
+	// own database, or the probing database on rows from collectors before
+	// GitHub issue #903 and for a dropped database). It is applied
 	// in two parts, and neither may move.
 	//
 	// databaseClause, in samples, is the exact test. It runs after the LAG
@@ -1641,8 +1647,9 @@ func buildTopQueriesSQL(
 	// collections when the set of probing databases does, and filtering
 	// first would then drop the predecessor and lose a delta that the
 	// unfiltered request counts. Nor can the fallback half run
-	// inside readings, before the DISTINCT ON: the probing database_name
-	// differs between the copies of one counter, so filtering the copies
+	// inside readings, before the DISTINCT ON: on rows from older
+	// collectors database_name is the probing database, which differs
+	// between the copies of one counter, so filtering the copies
 	// would let each of them match its own probing database and report the
 	// one counter under every one of them (issue #508).
 	//
@@ -1687,7 +1694,7 @@ func buildTopQueriesSQL(
 	// would cost the index-only scan the performance guard depends on. The
 	// text tested is the one the page shows, chosen exactly as the page's
 	// lateral chooses it (the latest sample in the window under the
-	// statement's probing database), so a statement is never kept for text
+	// statement's stored database_name), so a statement is never kept for text
 	// it does not display. Each test is a single-row lookup on
 	// idx_pg_stat_statements_object, run once per statement in the window
 	// rather than once per page row, and only when a term is supplied; an
@@ -1862,7 +1869,7 @@ func buildTopQueriesSQL(
 	//
 	// min_exec_time and max_exec_time are lifetime extremes that cannot be
 	// differenced, so they are read from the latest sample in the window
-	// alongside the identifying OIDs and the probing database name, once
+	// alongside the identifying OIDs and the stored database_name, once
 	// per statement and database, matching the grouping of totals. That
 	// ORDER BY prefers a sample with calls in its interval, so a row is
 	// described by an identity that contributed calls rather than one
@@ -2434,9 +2441,9 @@ func respondTopQueriesError(w http.ResponseWriter, connID int, err error) {
 // the caller can distinguish "no usable data at all" from "data, but no calls
 // in this period".
 //
-// The probing database_name is not part of the identity, for the reason
-// given at statementDatabaseLookupSQL: one counter can be stored once per
-// database the probe ran in, and differencing each copy separately would
+// The stored database_name is not part of the identity, for the reason
+// given at statementDatabaseLookupSQL: collectors before GitHub issue #762
+// could store one counter once per database the probe ran in, and differencing each copy separately would
 // count every call once per such database. readings therefore keeps one
 // copy per identity and collection, as buildTopQueriesSQL does, and without
 // joining db_names, which would cost the index order; valid_deltas resolves

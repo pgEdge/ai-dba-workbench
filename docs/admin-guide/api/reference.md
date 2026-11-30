@@ -482,9 +482,12 @@ sample. The behaviour that follows from that is:
   database per collection: it tries the connection's
   own database first and then the other databases in
   name order, and a database without the extension, or
-  where the read fails, moves it on to the next.
+  where the read fails, moves it on to the next. It
+  stores each statement under the database the statement
+  ran in, which it resolves from the statement's `dbid`.
   Collectors from earlier releases stored each counter
-  once per such database. The
+  once per such database, under the name of the database
+  they read it through. The
   endpoint counts each counter once, and a
   `database_name` filter sums only the counters of the
   statements that ran in that database.
@@ -510,12 +513,17 @@ returns the matching rows.
 
 For `pg_stat_statements`, the latest-rows mode returns the
 newest reading of each statement once, whichever database the
-collector read it through. When an earlier collector stored
-that reading once for each database with the extension, the
-copy from the database whose name sorts first is kept. A
-`database_name` filter tests the copy kept, so it returns a
-statement only when that copy was collected through the named
-database, rather than returning an older reading that was.
+collector read it through. The collector stores each reading
+under the database the statement ran in, resolved from its
+`dbid`; collectors from earlier releases stored it under the
+database they read it through instead, once for each database
+with the extension, and of those copies the one from the
+database whose name sorts first is kept. A `database_name`
+filter tests the reading kept, so it returns a statement only
+when its newest reading carries the named database, rather than
+returning an older reading that does. To select statements by
+the database they ran in whichever collector stored them, use
+`statement_database_name`.
 
 In the following example, the server answers a six-hour
 preset with a five-minute bucket width:

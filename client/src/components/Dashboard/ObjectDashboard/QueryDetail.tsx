@@ -343,13 +343,15 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
         };
     }, [user, fetchQueryData, refreshTrigger]);
 
-    // The charts read the statement's pg_stat_statements metric rows,
-    // whose database_name is the database the statistics were collected
-    // through. That database can change between collections (GitHub
-    // issue #762), so the charts never filter on it: they name the
-    // statement's own database, the one the summary above them is
-    // scoped to, and the server counts each reading once whichever
-    // database it was collected through.
+    // The charts read the statement's pg_stat_statements metric rows.
+    // Current collectors store the statement's own database as their
+    // database_name (GitHub issue #903), but rows from older collectors
+    // carry the database the statistics were collected through, which
+    // can change between collections (GitHub issue #762), so the charts
+    // never filter on database_name: they name the statement's own
+    // database, the one the summary above them is scoped to, which the
+    // server resolves from each row's dbid, and the server counts each
+    // reading once whichever database it was collected through.
     // Chart query - execution time over time
     const execTimeChartParams = useMemo(
         (): MetricQueryParams | null => {

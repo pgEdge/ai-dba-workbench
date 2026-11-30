@@ -658,8 +658,9 @@ decomposed into small, separately testable helpers:
   `(connection_id, queryid, userid, dbid, toplevel)` identity's newest
   reading (lowest `database_name` among its copies), and keys the
   DISTINCT ON on that identity rather than the text columns, since
-  `database_name` is the probing database and would return a stale row
-  per database the statement was read through (#762). The
+  rows from collectors before #903 carry the probing database as
+  `database_name` and would return a stale row per database the
+  statement was read through (#762). The
   `database_name` filter and the statement-database clause apply to
   the kept reading; only `statementDatabasePrefilter` runs before the
   reduction. `scanLatestRows` reads rows
@@ -1708,7 +1709,7 @@ that follow from that, most learned the hard way in #406 and #407:
   0 rather than vanishing. Since #640 it is server-wide (`scanBasic`,
   historical rows with a NULL database): a `samples` CTE first keeps one
   copy of each counter per `collected_at` with `DISTINCT ON` (lowest
-  probing `database_name` wins, as in `buildTopQueriesSQL`), because
+  stored `database_name` wins, as in `buildTopQueriesSQL`), because
   collectors before #762 stored the cluster-wide view once per database
   they probed (those rows stay in retention), and
   grouping by that probing name reported the whole server's count in
@@ -2420,11 +2421,14 @@ string, because JavaScript cannot represent it exactly.
 `/metrics/query` also takes `statement_database_name` (PR #825, the
 follow-up to #802), so the query detail charts count only the statement's
 runs in the row's own database, as the summary tiles do. `database_name`
-cannot do this on pg_stat_statements, since its value is only the probing
-database: every probing database carried every database's counters before
-#762, and since #762 the one probing database can change between
-collections, so the charts send `statement_database_name` alone, never
-`database_name`. `applyStatementDatabaseFilter` in
+cannot do this reliably on pg_stat_statements. Since #903 the collector
+stores the statement's own database there (resolved from `dbid` through
+`pg_database`, falling back to the probing database only for a dropped
+database), but rows from older collectors, which stay in retention, carry
+the probing database: every probing database carried every database's
+counters before #762, and from #762 to #903 the one probing database could
+change between collections. The charts therefore send
+`statement_database_name` alone, never `database_name`. `applyStatementDatabaseFilter` in
 `metrics_statement_database.go` validates the name with
 `database.ValidateDatabaseName`, refuses any other probe and more than one
 connection with `400`, and resolves the name through
@@ -2448,10 +2452,10 @@ Every pg_stat_statements read in `BuildMetricsQuery` and the rate path of
 `BuildDerivedMetricsQuery` goes through `sampleSource`, which wraps the
 filtered rows in `SELECT DISTINCT ON (queryid, userid, dbid, toplevel,
 collected_at) * ... ORDER BY ..., database_name`, keeping one copy of
-each reading (lowest probing name wins, as in the Top Queries `readings`
+each reading (lowest stored name wins, as in the Top Queries `readings`
 CTE, and served by `idx_pg_stat_statements_identity_time`), and the rate
 partition omits `database_name` so a series survives a change of probing
-database. `TestMetricsQuery_StatementDatabaseAcrossProbingDatabases`
+database on rows from collectors before #903. `TestMetricsQuery_StatementDatabaseAcrossProbingDatabases`
 pins both. The derived ratio path still reads the table directly.
 For pg_stat_statements, `metricQueryClauses` puts only
 `statementDatabasePrefilter` (the dbid half) in `filterClauses` and keeps
@@ -2503,7 +2507,7 @@ measuring, and do not drop any of these:
   min_exec_time, max_exec_time)` is migration #15, added for issue #387.
   Its key order is exactly the `ORDER BY` of the `readings` CTE in
   `buildTopQueriesSQL` (identity columns, then `collected_at`, then the
-  probing `database_name` as the tiebreaker), and, after the leading
+  stored `database_name` as the tiebreaker), and, after the leading
   `queryid` equality, of the one in `queryStatsSQLTemplate`; it serves
   both the `DISTINCT ON` and the identity window, so the aggregation
   reads the rows already sorted, with a Merge Append combining the
@@ -2539,19 +2543,20 @@ forced. `database_name` is **not** part of the identity there: the view
 is cluster-wide, collectors before #762 read it in every database with
 the extension, so one counter can land once per such database at the
 same `collected_at`, differing only in the probing `database_name`, and
-the current collector's probing database can change between
-collections. Its
+collectors from #762 to #903 stored a probing database that could change
+between collections (since #903 the collector stores the statement's own
+database, but those rows stay in retention). Its
 `readings` CTE therefore keeps one copy per
 `(queryid, userid, dbid, toplevel, collected_at)` with `DISTINCT ON`
 (lowest `database_name` wins, for a stable choice) and carries that
-probing name as `sample_database_name`; `deltas` `LAG`s over
+stored name as `sample_database_name`; `deltas` `LAG`s over
 `(queryid, userid, dbid, toplevel)`, `samples` applies the optional
 database filter, `totals` drops the pairs whose
 call or time delta is negative, floors the row and block deltas at
 zero, sums per `(queryid, database_name)`, the name being `dbid`
-resolved through `db_names` with the probing name as the fallback, and
+resolved through `db_names` with the stored name as the fallback, and
 keeps only rows with calls in the window; `latest_sample` supplies, per
-the same pair, the OIDs, the probing name and the two lifetime columns
+the same pair, the OIDs, the stored name and the two lifetime columns
 `min_exec_time` and `max_exec_time`, which cannot be differenced,
 preferring a sample with calls in its interval so an idle identity never
 describes the row (`TestTopQueries_LabelSkipsIdleIdentity`).
@@ -2599,8 +2604,9 @@ cluster. `pg_stat_activity` is sampled server-wide, which is why it stays
 as a second source: it can name a database the monitoring role has no
 `CONNECT` on.
 
-An OID neither source names falls back to the probing `database_name`,
-and because that differs between the copies of one counter, the database
+An OID neither source names falls back to the stored `database_name`,
+which on rows from collectors before #903 is the probing database, and
+because that differs between the copies of one counter, the database
 filter must run after the `DISTINCT ON` in `readings`, never inside it.
 Filtering the copies lets each one match its own probing database, so a
 filtered view reports the counter under every probing database; that was
@@ -2627,10 +2633,11 @@ pulled down into the scan), and keep the
 incremental sort. `/metrics/query-stats` resolves and filters the same
 way as the list, so it finds a statement by the name the list reported.
 The drill-down charts send the statement's database to `/metrics/query`
-as `statement_database_name`, without `database_name`: the probing
-database can change between collections (#762), so filtering on the
-list's `sample_database_name` would drop the readings taken through
-another database. Tests: `perf_summary_dbid_resolution_test.go`.
+as `statement_database_name`, without `database_name`: on rows from
+collectors before #903 the stored name is the probing database, which can
+change between collections (#762), so filtering on the list's
+`sample_database_name` would drop the readings taken through another
+database. Tests: `perf_summary_dbid_resolution_test.go`.
 
 `totals` and `latest_sample` must stay `MATERIALIZED`. The planner
 cannot see through the `samples` CTE, estimates both at one row, and
@@ -2967,15 +2974,20 @@ not stop the walk. The one exception, shared with every database-scoped
 probe, is a failed `SELECT current_database()` on the default
 connection: `executeProbeOnDefaultDatabase` returns `ok=false` and no
 other database is tried in that collection, so the statements are read
-again on the next one. The rows keep that database as `database_name`.
-`TestExecuteProbeForAllDatabases_ServerWideViewReadOnce` pins this.
+again on the next one.
+`TestExecuteProbeForAllDatabases_ServerWideViewReadOnce` pins this. Since #903 each row's `database_name` is the statement's own
+database: the probe query resolves `dbid` through `pg_database`
+(`statementDatabaseSelect`), and `statementDatabaseName` falls back to the
+probing database (the scheduler's `_database_name`) only when the database
+has since been dropped; `pg_stat_statements_probe_test.go` covers both.
 Readers must still not treat `database_name` as part of a statement's
 identity or use it to attribute a statement to a database: rows from
-older collectors hold one copy per probing database, and the first
-database with the extension can change between collections. Resolve
+collectors before #762 hold one copy per probing database, rows from #762
+to #903 carry the probing database, which can change between collections,
+and all of them stay in retention. Resolve
 the statement's database from `dbid`, and keep the `DISTINCT ON` that
 picks one copy per collection. A `database_name` filter that a caller
-asks for explicitly is a probing-database filter, not attribution, so
+asks for explicitly is a filter on the stored name, not attribution, so
 keep it, applied to the copy kept (see `sampleSource` and
 `latestStatementSource`).
 

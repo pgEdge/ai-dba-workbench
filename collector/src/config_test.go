@@ -1162,3 +1162,30 @@ func TestConfigLoadFromFile_SchedulerDefaultsSurvive(t *testing.T) {
 		t.Errorf("GetStartupJitterSeconds() = %d, want 60", config.GetStartupJitterSeconds())
 	}
 }
+
+// TestExampleConfigMatchesDefaults guards the packaged sample
+// configuration against drifting from NewConfig. The RPM and Debian
+// packages install examples/ai-dba-collector.yaml as
+// /etc/pgedge/ai-dba-collector.yaml, and every pool and scheduler key in
+// it is set and annotated as the default, so a stale value there
+// silently overrides a changed default on every packaged install
+// (issue #904). The file is loaded into a zero Config rather than
+// NewConfig, so a key removed from the sample fails the check too.
+func TestExampleConfigMatchesDefaults(t *testing.T) {
+	t.Parallel()
+
+	var loaded Config
+	if err := loaded.LoadFromFile("../../examples/ai-dba-collector.yaml"); err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+
+	defaults := NewConfig()
+	if loaded.Pool != defaults.Pool {
+		t.Errorf("sample pool settings %+v differ from defaults %+v",
+			loaded.Pool, defaults.Pool)
+	}
+	if loaded.Scheduler != defaults.Scheduler {
+		t.Errorf("sample scheduler settings %+v differ from defaults %+v",
+			loaded.Scheduler, defaults.Scheduler)
+	}
+}

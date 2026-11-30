@@ -90,24 +90,24 @@ describe('runAgenticLoop', () => {
             expect(result).toBe('First part.\nSecond part.');
         });
 
-        it('returns empty string when no text content', async () => {
+        it('rejects when there is no text content', async () => {
             mockApiFetch.mockResolvedValueOnce(
                 createMockResponse({ content: [] }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
-
-            expect(result).toBe('');
+            await expect(runAgenticLoop(baseOptions)).rejects.toThrow(
+                'returned no report',
+            );
         });
 
-        it('handles undefined content gracefully', async () => {
+        it('rejects undefined content without crashing', async () => {
             mockApiFetch.mockResolvedValueOnce(
                 createMockResponse({}),
             );
 
-            const result = await runAgenticLoop(baseOptions);
-
-            expect(result).toBe('');
+            await expect(runAgenticLoop(baseOptions)).rejects.toThrow(
+                'returned no report',
+            );
         });
 
         it('strips preamble from final response', async () => {
@@ -856,5 +856,186 @@ describe('runAgenticLoop SQL self-repair', () => {
         expect(await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
         )).toBe(report);
+    });
+});
+
+describe('runAgenticLoop report selection', () => {
+    type Block = Record<string, unknown>;
+
+    const llm = (content: Block[], stopReason = 'end_turn') => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+            content,
+            stop_reason: stopReason,
+        }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+
+    const toolResult = () => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ content: [{ text: 'rows' }] }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+
+    const text = (value: string): Block => ({ type: 'text', text: value });
+    const thinking: Block = { type: 'thinking', thinking: 'Reasoning...' };
+    const toolUse: Block = {
+        type: 'tool_use',
+        tool_use: {
+            id: 'tool-1',
+            name: 'test_query',
+            input: { query: 'SELECT 1' },
+        },
+    };
+
+    const thinkingOnlyCutoff = () => llm([thinking], 'max_tokens');
+    const report = '## Summary\n\nThe full, correct report.';
+    const laterReport = '## Summary\n\nA revised report.';
+    const boilerplate = '```sql\nSELECT 1;\n```';
+
+    const options = (): AgenticLoopOptions => ({
+        messages: [{ role: 'user', content: 'Analyse' }],
+        tools: [],
+        systemPrompt: 'prompt',
+        maxIterations: 5,
+    });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockApiFetch.mockReset();
+        mockStripPreamble.mockImplementation((value: string) => value);
+    });
+
+    it.each([
+        {
+            name: 'retries a thinking-only max_tokens response once',
+            responses: [thinkingOnlyCutoff(), llm([text(report)])],
+            expected: report,
+        },
+        {
+            name: 'keeps an earlier report when the final turn is boilerplate',
+            responses: [
+                llm([text(report), toolUse], 'tool_use'),
+                toolResult(),
+                llm([text(boilerplate)]),
+            ],
+            expected: report,
+        },
+        {
+            name: 'keeps an earlier report when the final turn is empty at max_tokens',
+            responses: [
+                llm([text(report), toolUse], 'tool_use'),
+                toolResult(),
+                thinkingOnlyCutoff(),
+                thinkingOnlyCutoff(),
+            ],
+            expected: report,
+        },
+        {
+            name: 'prefers the final report over an earlier one',
+            responses: [
+                llm([text(report), toolUse], 'tool_use'),
+                toolResult(),
+                llm([text(laterReport)]),
+            ],
+            expected: laterReport,
+        },
+        {
+            name: 'uses the latest of several earlier reports',
+            responses: [
+                llm([text(report), toolUse], 'tool_use'),
+                toolResult(),
+                llm([text(laterReport), toolUse], 'tool_use'),
+                toolResult(),
+                llm([text(boilerplate)]),
+            ],
+            expected: laterReport,
+        },
+        {
+            name: 'ignores earlier narration that is not a report',
+            responses: [
+                llm([text('Let me check the plan.'), toolUse], 'tool_use'),
+                toolResult(),
+                llm([text('No headings here.')]),
+            ],
+            expected: 'No headings here.',
+        },
+    ])('$name', async ({ responses, expected }) => {
+        responses.forEach(response => {
+            mockApiFetch.mockResolvedValueOnce(response);
+        });
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(expected);
+        expect(mockApiFetch).toHaveBeenCalledTimes(responses.length);
+    });
+
+    it.each([
+        {
+            name: 'a thinking-only max_tokens response that repeats',
+            responses: [thinkingOnlyCutoff(), thinkingOnlyCutoff()],
+            error: /output token budget/,
+        },
+        {
+            name: 'an empty end_turn response',
+            responses: [llm([])],
+            error: /returned no report/,
+        },
+    ])('rejects $name instead of returning a blank report', async ({
+        responses,
+        error,
+    }) => {
+        responses.forEach(response => {
+            mockApiFetch.mockResolvedValueOnce(response);
+        });
+
+        await expect(runAgenticLoop(options())).rejects.toThrow(error);
+        expect(mockApiFetch).toHaveBeenCalledTimes(responses.length);
+    });
+
+    it('does not replay the discarded thinking-only turn on retry', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(thinkingOnlyCutoff())
+            .mockResolvedValueOnce(llm([text(report)]));
+
+        const opts = options();
+        await runAgenticLoop(opts);
+
+        const first = mockApiFetch.mock.calls[0][1] as { body: string };
+        const second = mockApiFetch.mock.calls[1][1] as { body: string };
+        expect(second.body).toBe(first.body);
+        expect(opts.messages).toHaveLength(1);
+    });
+
+    it('strips the preamble from and repairs the earlier report', async () => {
+        const sqlReport = '## Summary\n\n```sql\nSELECT bad FROM t;\n```';
+        const corrected = '## Summary\n\n```sql\nSELECT 1;\n```';
+        const validator = vi.fn().mockResolvedValue({
+            valid: false,
+            total_statements: 1,
+            statements: [{
+                query: 'SELECT bad FROM t;',
+                status: 'invalid' as const,
+                error: 'column "bad" does not exist',
+            }],
+        });
+        mockApiFetch
+            .mockResolvedValueOnce(
+                llm([text(`Preamble\n${sqlReport}`), toolUse], 'tool_use'),
+            )
+            .mockResolvedValueOnce(toolResult())
+            .mockResolvedValueOnce(llm([text(boilerplate)]))
+            .mockResolvedValueOnce(llm([text(corrected)]));
+        mockStripPreamble.mockImplementation((value: string) =>
+            value.replace(/^Preamble\n/, ''));
+
+        const result = await runAgenticLoop({
+            ...options(),
+            validateSqlBlocks: validator,
+        });
+
+        expect(result).toBe(corrected);
+        expect(validator).toHaveBeenCalledWith('SELECT bad FROM t;');
     });
 });

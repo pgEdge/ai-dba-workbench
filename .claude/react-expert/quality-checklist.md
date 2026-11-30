@@ -1029,6 +1029,13 @@ sits outside the `maxIterations` budget deliberately, and every
 failure path (no validator, null result, non-OK response, a tool call
 instead of text, empty text) returns the original text unchanged.
 
+`runAgenticLoop` never returns an empty report. Text written beside
+tool calls is kept when it has a `## ` heading, and replaces a final
+turn whose text has none, so a later boilerplate turn cannot overwrite
+a finished report. A thinking-only `max_tokens` turn is retried once,
+outside the budget, without being replayed; with no report left it
+throws. `stripPreamble` and the repair round apply to the chosen text.
+
 ## Runnable SQL Blocks in Chat
 
 - Never add a second placeholder check: `hasSqlParameters` is the

@@ -10,6 +10,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { runAgenticLoop, type AgenticLoopOptions } from '../agenticLoop';
+import type { LLMContentBlock, ToolResult } from '../../types/llm';
 
 // Mock dependencies
 vi.mock('../apiClient', () => ({
@@ -1037,5 +1038,126 @@ describe('runAgenticLoop report selection', () => {
 
         expect(result).toBe(corrected);
         expect(validator).toHaveBeenCalledWith('SELECT bad FROM t;');
+    });
+});
+
+describe('runAgenticLoop truncated tool calls', () => {
+    type Block = Record<string, unknown>;
+
+    const llm = (content: Block[], stopReason: string) => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ content, stop_reason: stopReason }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+
+    const toolResult = () => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ content: [{ text: 'rows' }] }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+
+    const call = (id: string, input?: Record<string, unknown>): Block => ({
+        type: 'tool_use',
+        tool_use: { id, name: 'get_metric_baselines', input },
+    });
+
+    const report = '## Summary\n\nDone.';
+
+    const options = (): AgenticLoopOptions => ({
+        messages: [{ role: 'user', content: 'Analyse' }],
+        tools: [],
+        systemPrompt: 'prompt',
+        maxIterations: 5,
+    });
+
+    const executedCalls = () => mockApiFetch.mock.calls
+        .filter(([path]) => path === '/api/v1/mcp/tools/call')
+        .map(([, init]) => JSON.parse((init as { body: string }).body));
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockApiFetch.mockReset();
+        mockStripPreamble.mockImplementation((value: string) => value);
+    });
+
+    it.each([
+        { name: 'an empty input', truncated: call('t3', {}) },
+        { name: 'a missing input', truncated: call('t3') },
+    ])('drops a trailing call with $name at max_tokens', async ({
+        truncated,
+    }) => {
+        mockApiFetch
+            .mockResolvedValueOnce(llm([
+                call('t1', { metric: 'a' }),
+                call('t2', { metric: 'b' }),
+                truncated,
+            ], 'max_tokens'))
+            .mockResolvedValueOnce(toolResult())
+            .mockResolvedValueOnce(toolResult())
+            .mockResolvedValueOnce(llm([{ type: 'text', text: report }],
+                'end_turn'));
+
+        const opts = options();
+        const result = await runAgenticLoop(opts);
+
+        expect(result).toBe(report);
+        expect(executedCalls().map(c => c.arguments)).toEqual([
+            { metric: 'a' },
+            { metric: 'b' },
+        ]);
+        const assistant = opts.messages[1].content as LLMContentBlock[];
+        const results = opts.messages[2].content as ToolResult[];
+        expect(assistant.map(b => b.tool_use?.id)).toEqual(['t1', 't2']);
+        expect(results.map(b => b.tool_use_id)).toEqual(['t1', 't2']);
+    });
+
+    it('executes an empty-input call when the turn ended for tool use',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(llm([call('t1', {})], 'tool_use'))
+                .mockResolvedValueOnce(toolResult())
+                .mockResolvedValueOnce(llm([{ type: 'text', text: report }],
+                    'end_turn'));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(report);
+            expect(executedCalls()).toEqual([
+                { name: 'get_metric_baselines', arguments: {} },
+            ]);
+        });
+
+    it.each([
+        { name: 'alone', lead: [] as Block[] },
+        {
+            name: 'after narration',
+            lead: [{ type: 'text', text: 'Checking baselines.' }],
+        },
+    ])('retries once when the only call is truncated $name', async ({
+        lead,
+    }) => {
+        mockApiFetch
+            .mockResolvedValueOnce(llm([...lead, call('t1', {})],
+                'max_tokens'))
+            .mockResolvedValueOnce(llm([{ type: 'text', text: report }],
+                'end_turn'));
+
+        const opts = options();
+        const result = await runAgenticLoop(opts);
+
+        expect(result).toBe(report);
+        expect(mockApiFetch).toHaveBeenCalledTimes(2);
+        expect(executedCalls()).toEqual([]);
+        expect(opts.messages).toHaveLength(1);
+    });
+
+    it('rejects when the retry is truncated too', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(llm([call('t1', {})], 'max_tokens'))
+            .mockResolvedValueOnce(llm([call('t2')], 'max_tokens'));
+
+        await expect(runAgenticLoop(options()))
+            .rejects.toThrow(/output token budget/);
+        expect(executedCalls()).toEqual([]);
     });
 });

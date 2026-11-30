@@ -1035,6 +1035,10 @@ turn whose text has none, so a later boilerplate turn cannot overwrite
 a finished report. A thinking-only `max_tokens` turn is retried once,
 outside the budget, without being replayed; with no report left it
 throws. `stripPreamble` and the repair round apply to the chosen text.
+Under `max_tokens` only, a trailing tool call with empty input was cut
+off: it is removed from the replayed assistant content as well as left
+unexecuted, since every replayed tool_use needs a tool_result, and a
+turn left with no complete call counts as a thinking-only cutoff.
 
 ## Runnable SQL Blocks in Chat
 

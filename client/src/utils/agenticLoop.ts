@@ -173,13 +173,48 @@ function joinText(data: LLMResponse): string {
         .join('\n') || '';
 }
 
-function isThinkingOnlyCutoff(data: LLMResponse): boolean {
-    return data.stop_reason === 'max_tokens'
-        && !joinText(data).trim()
-        && !data.content?.some(c => c.type === 'tool_use');
+interface Turn {
+    data: LLMResponse;
+    /** A cut-off trailing tool call was removed from `data.content`. */
+    truncatedCall: boolean;
 }
 
-async function requestTurn(options: AgenticLoopOptions): Promise<LLMResponse> {
+/**
+ * Remove a trailing tool call that `max_tokens` cut off before its
+ * arguments were written. It is dropped from the content itself, not
+ * just skipped, because every tool_use replayed to the provider needs a
+ * matching tool_result. An empty input is only a truncation signal under
+ * `max_tokens`: some tools legitimately take no arguments.
+ */
+function dropTruncatedToolUse(data: LLMResponse): Turn {
+    const content = data.content;
+    if (data.stop_reason !== 'max_tokens' || !content) {
+        return { data, truncatedCall: false };
+    }
+    const toolUses = content.filter(c => c.type === 'tool_use');
+    const last = toolUses[toolUses.length - 1];
+    const input = last?.tool_use?.input;
+    if (!last || (input && Object.keys(input).length > 0)) {
+        return { data, truncatedCall: false };
+    }
+    return {
+        data: { ...data, content: content.filter(c => c !== last) },
+        truncatedCall: true,
+    };
+}
+
+/**
+ * The turn ran out of output tokens before producing anything usable: no
+ * complete tool call, and either no text or only text that led into a
+ * truncated tool call.
+ */
+function isThinkingOnlyCutoff({ data, truncatedCall }: Turn): boolean {
+    return data.stop_reason === 'max_tokens'
+        && !data.content?.some(c => c.type === 'tool_use')
+        && (truncatedCall || !joinText(data).trim());
+}
+
+async function requestTurn(options: AgenticLoopOptions): Promise<Turn> {
     const { messages, tools, systemPrompt } = options;
     const response = await apiFetch(
         LLM_CHAT_PATH,
@@ -191,7 +226,7 @@ async function requestTurn(options: AgenticLoopOptions): Promise<LLMResponse> {
         throw new Error(`Analysis request failed: ${errorText}`);
     }
 
-    return response.json();
+    return dropTruncatedToolUse(await response.json());
 }
 
 /**
@@ -215,11 +250,12 @@ export async function runAgenticLoop(
     while (iterations < maxIterations) {
         iterations++;
 
-        let data = await requestTurn(options);
+        let turn = await requestTurn(options);
         // Outside the iteration budget, like the SQL repair round.
-        if (isThinkingOnlyCutoff(data)) {
-            data = await requestTurn(options);
+        if (isThinkingOnlyCutoff(turn)) {
+            turn = await requestTurn(options);
         }
+        const { data } = turn;
 
         const toolUses = data.content?.filter(
             c => c.type === 'tool_use',

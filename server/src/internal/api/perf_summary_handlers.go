@@ -209,13 +209,15 @@ type DatabaseSummary struct {
 type TopQueryRow struct {
 	QueryID      string `json:"queryid"`
 	DatabaseName string `json:"database_name"`
-	// SampleDatabaseName is the database the pg_stat_statements probe
-	// recorded the statement through, which is the database_name the
-	// metrics.pg_stat_statements rows for it carry. DatabaseName is the
-	// statement's own database, resolved from its dbid, and can name a
-	// database the probe never runs in, so a caller that reads those rows
-	// through /api/v1/metrics/query, as the drill-down charts do, filters
-	// on this instead.
+	// SampleDatabaseName is the database_name the newest
+	// metrics.pg_stat_statements row for the statement carries. The
+	// collector stores the statement's own database there (GitHub issue
+	// #903), but rows from earlier collectors, and statements of a dropped
+	// database, carry the database the probe read the view through, so it
+	// can differ from DatabaseName, the statement's own database resolved
+	// from its dbid. A caller that reads those rows through
+	// /api/v1/metrics/query, as the drill-down charts do, filters on
+	// statement_database_name rather than either name.
 	SampleDatabaseName string `json:"sample_database_name"`
 	// Username is the database role that ran the query, resolved from
 	// pg_stat_statements.userid. It is an empty string when the role

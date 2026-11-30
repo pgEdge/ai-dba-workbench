@@ -1675,7 +1675,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 			Properties: map[string]*OpenAPISchema{
 				"queryid":              {Type: "string", Description: "Query ID as a decimal string, since the 64-bit value cannot be represented exactly in JavaScript"},
 				"database_name":        {Type: "string", Description: "Database name where the query was executed, resolved from pg_stat_statements.dbid; when the dbid cannot be resolved, one of the databases the statistics were collected through"},
-				"sample_database_name": {Type: "string", Description: "Database the statistics were collected through, which is the database_name of the query's pg_stat_statements metric rows. The collector reads the view in one database per collection and that database can change, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"},
+				"sample_database_name": {Type: "string", Description: "The database_name of the query's newest pg_stat_statements metric row. The collector stores the statement's own database there, resolved from dbid, but rows from earlier collectors, and statements whose database has been dropped, carry the database the statistics were collected through instead, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"},
 				"username":             {Type: "string", Description: "Database role that ran the query; empty when the role could not be resolved"},
 				"query":                {Type: "string", Description: "Query text, cut to 65,536 characters, with passwords in known forms masked as ******** on a best-effort basis; a password in another form is returned as stored"},
 				"calls":                {Type: "integer", Format: "int64", Description: "Total call count"},
@@ -3912,11 +3912,13 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("statement_database_name",
 						"pg_stat_statements only, with exactly one "+
 							"connection: keep the rows of statements that "+
-							"ran in this database. database_name on that "+
-							"probe names the database the statistics were "+
-							"collected through, which carries every "+
-							"database's statements, so this is the filter "+
-							"that matches a Top Queries row. A statement "+
+							"ran in this database. The collector stores "+
+							"the statement's own database in database_name, "+
+							"but rows from earlier collectors name the "+
+							"database the statistics were collected "+
+							"through, which carries every database's "+
+							"statements, so this is the filter that "+
+							"matches a Top Queries row. A statement "+
 							"whose database ID no longer resolves to a name "+
 							"is attributed to the database it was collected "+
 							"through, as Top Queries does. Omit "+

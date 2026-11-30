@@ -24,11 +24,13 @@ import (
 
 // statementDatabaseParam names the GET /api/v1/metrics/query parameter
 // that restricts pg_stat_statements rows to the statements of one
-// database. database_name cannot do this: on that probe it is the
-// database the statistics were collected through, and the statement list
-// is server-wide, so one probing database carries every database's
-// counters for a queryid (collectors before GitHub issue #762 stored that
-// list once per probing database).
+// database. database_name cannot do this reliably: collectors before
+// GitHub issue #903 stored there the database the statistics were
+// collected through, and the statement list is server-wide, so one
+// probing database carries every database's counters for a queryid
+// (collectors before GitHub issue #762 stored that list once per probing
+// database). Current collectors store the statement's own database, but
+// older rows stay in retention.
 const statementDatabaseParam = "statement_database_name"
 
 // statementDatabaseProbe is the only probe whose rows carry a dbid.

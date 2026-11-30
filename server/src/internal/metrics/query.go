@@ -90,9 +90,10 @@ type MetricFilters struct {
 	// filter; zero is a legitimate identifier and must stay expressible.
 	QueryID *int64
 	// StatementDatabase restricts pg_stat_statements rows to the
-	// statements of one database, as opposed to DatabaseName, which
-	// filters on the database the probe collected them through. A nil
-	// pointer means no filter.
+	// statements of one database, resolved from their dbid, as opposed to
+	// DatabaseName, which filters on the stored database_name: collectors
+	// before GitHub issue #903 stored there the database the probe
+	// collected the rows through. A nil pointer means no filter.
 	StatementDatabase *StatementDatabaseFilter
 	// ExcludeSystemSchemas drops the rows of PostgreSQL's system schemas
 	// (see SystemSchemaPredicate), so a probe such as pg_stat_all_tables

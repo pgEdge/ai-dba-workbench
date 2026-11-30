@@ -73,6 +73,15 @@ project adheres to
   package manager keeps an existing configuration file that has been
   edited, so set the value by hand on such an installation. (#904)
 
+- Store each `pg_stat_statements` row under the database the statement
+  ran in, resolved from its `dbid`, rather than under the database the
+  collector read the server-wide view through; on a connection that
+  monitors several databases, `database_name` on those rows from
+  `GET /api/v1/metrics/query` could name the wrong database. Rows
+  stored by earlier collectors keep the old name until retention
+  removes them, so use `statement_database_name` to select statements
+  by their own database across both. (#903)
+
 - Answer MCP notifications and client responses over HTTP with
   `202 Accepted` and no body, as the Streamable HTTP transport
   requires. The server previously answered them with `200` and a JSON

@@ -34,11 +34,14 @@ const NameLookupWindowSQL = "1 hour"
 // place it first in its own CTE list, and it expects the connection ID as
 // $1. It contains no caller-supplied content.
 //
-// The database_name column recorded on a pg_stat_statements row is the
-// database the probe connected through, not the statement's database: the
-// view is cluster-wide, and collectors before GitHub issue #762 read it in
-// every database with the extension, so a counter can be stored once per
-// probing database. The statement's own database is its dbid, which db_names maps
+// The database_name column recorded on a pg_stat_statements row by a
+// collector before GitHub issue #903 is the database the probe connected
+// through, not the statement's database: the view is cluster-wide, and
+// collectors before GitHub issue #762 read it in every database with the
+// extension, so a counter can be stored once per probing database. Later
+// collectors store the name the dbid resolves to on the monitored server,
+// falling back to the probing database only for a dropped database, but
+// older rows stay in retention. The statement's own database is its dbid, which db_names maps
 // to a name from two sources. metrics.pg_stat_database is the primary one:
 // the collector records it in every database it monitors at every
 // collection, so it knows the OID of every monitored database whether or

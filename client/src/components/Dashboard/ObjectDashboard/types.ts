@@ -93,11 +93,14 @@ export interface QueryDetailData {
      */
     client_observed_at: string | null;
     /**
-     * Database the statement's statistics were collected through,
-     * which is the database_name its latest pg_stat_statements metric
-     * row carries. It can differ from the statement's own database,
-     * and can change between collections, so nothing filters on it.
-     * Absent from servers that predate it.
+     * The database_name of the pg_stat_statements metric row the
+     * statement's lifetime figures come from. Current collectors store
+     * the statement's own database there, but rows from older
+     * collectors, and statements of a dropped database, carry the
+     * database the statistics were collected through, which can differ
+     * from the statement's own database and change between
+     * collections, so nothing filters on it. Absent from servers that
+     * predate it.
      */
     sample_database_name?: string;
 }

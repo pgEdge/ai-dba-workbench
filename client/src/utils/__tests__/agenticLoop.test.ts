@@ -1151,6 +1151,38 @@ describe('runAgenticLoop truncated tool calls', () => {
         expect(opts.messages).toHaveLength(1);
     });
 
+    const leadIn = { type: 'text', text: 'Now I will check the schema.' };
+
+    it('rejects a retry that is only lead-in and a truncated call',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(llm([], 'max_tokens'))
+                .mockResolvedValueOnce(llm([leadIn, call('t1', {})],
+                    'max_tokens'));
+
+            await expect(runAgenticLoop(options()))
+                .rejects.toThrow(/output token budget/);
+            expect(executedCalls()).toEqual([]);
+        });
+
+    it('keeps an earlier report when the retry is lead-in and a truncated call',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(llm([
+                    { type: 'text', text: report },
+                    call('t1', { metric: 'a' }),
+                ], 'tool_use'))
+                .mockResolvedValueOnce(toolResult())
+                .mockResolvedValueOnce(llm([], 'max_tokens'))
+                .mockResolvedValueOnce(llm([leadIn, call('t2')],
+                    'max_tokens'));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(report);
+            expect(mockApiFetch).toHaveBeenCalledTimes(4);
+        });
+
     it('rejects when the retry is truncated too', async () => {
         mockApiFetch
             .mockResolvedValueOnce(llm([call('t1', {})], 'max_tokens'))

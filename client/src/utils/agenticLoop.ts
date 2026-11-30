@@ -262,7 +262,8 @@ export async function runAgenticLoop(
         ) || [];
 
         if (toolUses.length === 0) {
-            const finalText = joinText(data);
+            // Lead-in text before a call cut off on the retry is not a report.
+            const finalText = isThinkingOnlyCutoff(turn) ? '' : joinText(data);
             let reportText = finalText;
             if (earlierReport && !REPORT_HEADING.test(finalText)) {
                 reportText = earlierReport;

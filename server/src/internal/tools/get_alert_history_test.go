@@ -358,3 +358,83 @@ func TestAlertPageSummary(t *testing.T) {
 		})
 	}
 }
+
+// TestParseAlertHistoryWindow proves a relative or default time_start
+// counts back from time_end when one is given and from now otherwise,
+// that an absolute time_start is taken as given, and that an inverted
+// window is refused.
+func TestParseAlertHistoryWindow(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 11, 21, 19, 0, 0, 0, time.UTC)
+	endStr := end.Format(time.RFC3339)
+
+	tests := []struct {
+		name      string
+		args      map[string]any
+		wantStart time.Time
+		wantEnd   *time.Time
+		wantErr   string
+	}{
+		{name: "no arguments", args: map[string]any{},
+			wantStart: now.Add(-7 * 24 * time.Hour)},
+		{name: "relative start without end counts from now",
+			args:      map[string]any{"time_start": "24h"},
+			wantStart: now.Add(-24 * time.Hour)},
+		{name: "relative start with older end counts from end",
+			args:      map[string]any{"time_start": "24h", "time_end": endStr},
+			wantStart: end.Add(-24 * time.Hour), wantEnd: &end},
+		{name: "relative days with end counts from end",
+			args:      map[string]any{"time_start": "7d", "time_end": endStr},
+			wantStart: end.Add(-7 * 24 * time.Hour), wantEnd: &end},
+		{name: "default start with end counts from end",
+			args:      map[string]any{"time_end": endStr},
+			wantStart: end.Add(-7 * 24 * time.Hour), wantEnd: &end},
+		{name: "absolute start with end",
+			args:      map[string]any{"time_start": "2026-11-21T17:00:00Z", "time_end": endStr},
+			wantStart: time.Date(2026, 11, 21, 17, 0, 0, 0, time.UTC), wantEnd: &end},
+		{name: "empty end is no end",
+			args:      map[string]any{"time_start": "1h", "time_end": ""},
+			wantStart: now.Add(-time.Hour)},
+		{name: "absolute end before absolute start",
+			args:    map[string]any{"time_start": "2026-11-21T20:00:00Z", "time_end": endStr},
+			wantErr: "time_end must not be before time_start (2026-11-21T20:00:00Z)"},
+		{name: "negative relative start lands after end",
+			args:    map[string]any{"time_start": "-1h", "time_end": endStr},
+			wantErr: "time_end must not be before time_start"},
+		{name: "malformed start",
+			args:    map[string]any{"time_start": "yesterday"},
+			wantErr: "Invalid 'time_start' parameter"},
+		{name: "malformed end",
+			args:    map[string]any{"time_end": "24h"},
+			wantErr: "Invalid 'time_end' parameter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start, gotEnd, resp, err := parseAlertHistoryWindow(tt.args, now)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantErr != "" {
+				if resp == nil || !resp.IsError {
+					t.Fatalf("want error %q, got start=%v end=%v", tt.wantErr, start, gotEnd)
+				}
+				if text := responseText(*resp); !strings.Contains(text, tt.wantErr) {
+					t.Errorf("error %q lacks %q", text, tt.wantErr)
+				}
+				return
+			}
+			if resp != nil {
+				t.Fatalf("unexpected tool error: %s", responseText(*resp))
+			}
+			if start == nil || !start.Equal(tt.wantStart) {
+				t.Errorf("start = %v, want %v", start, tt.wantStart)
+			}
+			switch {
+			case tt.wantEnd == nil && gotEnd != nil:
+				t.Errorf("end = %v, want none", gotEnd)
+			case tt.wantEnd != nil && (gotEnd == nil || !gotEnd.Equal(*tt.wantEnd)):
+				t.Errorf("end = %v, want %v", gotEnd, tt.wantEnd)
+			}
+		})
+	}
+}

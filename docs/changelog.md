@@ -32,8 +32,8 @@ project adheres to
   alert fired at a given moment can bound the window at both ends
   rather than paging back from now. The output header shows the
   window, and the matching-alert count covers only that window.
-  Without `time_start`, the window now starts seven days before
-  `time_end`.
+  A relative or omitted `time_start` (default seven days) now
+  counts back from `time_end`.
 
 ### Changed
 

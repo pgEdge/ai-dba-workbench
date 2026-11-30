@@ -92,6 +92,14 @@ func TestGetAlertHistoryTimeEndIntegration(t *testing.T) {
 			denyRows: []string{"Window alert -1h"},
 		},
 		{
+			name: "relative time_start counts back from an older time_end",
+			args: map[string]any{"connection_id": f.sharedConn, "time_start": "3h", "time_end": end},
+			wantHead: []string{"Time: " + rfc(base.Add(-4*time.Hour)) + " to " + end,
+				"Showing all 3 matching alerts"},
+			wantRows: []string{"Window alert -1h", "Window alert -2h", "Window alert -3h"},
+			denyRows: []string{"Window alert -0h", "Window alert -5h", "Shared connection alert"},
+		},
+		{
 			name:     "without time_end the window is open-ended",
 			args:     map[string]any{"connection_id": f.sharedConn, "time_start": start, "time_end": ""},
 			wantHead: []string{"Time: since " + start},
@@ -140,8 +148,8 @@ func TestGetAlertHistoryTimeEndIntegration(t *testing.T) {
 		{"single connection, time_end before time_start",
 			map[string]any{"connection_id": f.sharedConn, "time_start": end, "time_end": start},
 			"time_end must not be before time_start"},
-		{"all connections, time_end before relative time_start",
-			map[string]any{"time_start": "1h", "time_end": start},
+		{"all connections, time_end before time_start",
+			map[string]any{"time_start": end, "time_end": start},
 			"time_end must not be before time_start"},
 	}
 	for _, tt := range bad {

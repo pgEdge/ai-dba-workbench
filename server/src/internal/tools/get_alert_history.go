@@ -83,7 +83,7 @@ alerts should always be shown regardless of when they were triggered.
 - status: Filter by alert status. Values: "active", "cleared", "acknowledged", "all". Default: "all". IMPORTANT: Use "active" when checking for current/active alerts.
 - rule_id: (optional) Filter to alerts from a specific alert rule
 - metric_name: (optional) Filter to alerts for a specific metric
-- time_start: Start of time range (default: 7 days before time_end). IGNORED when status="active".
+- time_start: Start of time range: a relative duration (24h, 7d) counted back from time_end, or from now without one, or ISO 8601 (default: 7d). IGNORED when status="active".
 - time_end: (optional) End of time range, RFC 3339 (default: now). IGNORED when status="active".
 - limit: Maximum results to return (default: 50, max: 100)
 - offset: Number of matching alerts to skip, for paging (default: 0). Use the offset the summary line gives.
@@ -120,7 +120,7 @@ Returns TSV data with:
 - get_alert_history(rule_id=5, time_start="30d") - specific rule, last 30 days
 - get_alert_history(time_start="2026-11-21T17:00:00Z", time_end="2026-11-21T19:00:00Z") - alerts around a specific moment
 </examples>`,
-			CompactDescription: `Query alert history for monitored connections. Omit connection_id to see alerts across all accessible connections. Filter by status (active/cleared/acknowledged), time range (time_start/time_end), metric name, or rule ID. Defaults to last 7 days; bound both ends to check a specific moment.`,
+			CompactDescription: `Query alert history for monitored connections. Omit connection_id to see alerts across all accessible connections. Filter by status (active/cleared/acknowledged), time range (time_start/time_end), metric name, or rule ID. Defaults to last 7 days; a relative time_start counts back from time_end. Bound both ends to check a specific moment.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -144,7 +144,7 @@ Returns TSV data with:
 					},
 					"time_start": map[string]any{
 						"type":        "string",
-						"description": "Start of time range. Relative duration (24h, 7d, 30d) or ISO 8601 format. Default: 7d before time_end. IGNORED when status='active'.",
+						"description": "Start of time range. Relative duration (24h, 7d, 30d), counted back from time_end or from now without one, or ISO 8601 format. Default: 7d. IGNORED when status='active'.",
 						"default":     "7d",
 					},
 					"time_end": map[string]any{
@@ -550,9 +550,9 @@ func alertHistoryAllConnections(
 		&head, &sb, rowCount, limit, offset, noneMsg)
 }
 
-// parseAlertHistoryWindow reads time_start and time_end. time_start
-// defaults to seven days before time_end, so a window set by its end
-// alone still covers that moment.
+// parseAlertHistoryWindow reads time_start and time_end. A relative or
+// default time_start counts back from time_end when one is given, so a
+// window set by its end still covers that moment.
 func parseAlertHistoryWindow(args map[string]any, now time.Time) (start, end *time.Time, resp *mcp.ToolResponse, err error) {
 	fail := func(msg string) (*time.Time, *time.Time, *mcp.ToolResponse, error) {
 		r, rerr := mcp.NewToolError(msg)
@@ -572,7 +572,7 @@ func parseAlertHistoryWindow(args map[string]any, now time.Time) (start, end *ti
 	t := reference.Add(-7 * 24 * time.Hour)
 	if startStr, ok := args["time_start"].(string); ok && startStr != "" {
 		if dur, err := parseRelativeDuration(startStr); err == nil {
-			t = now.Add(-dur)
+			t = reference.Add(-dur)
 		} else if parsed, err := parseTimeArg(startStr); err == nil {
 			t = parsed
 		} else {

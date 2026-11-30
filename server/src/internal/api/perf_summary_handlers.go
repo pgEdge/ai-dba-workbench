@@ -209,8 +209,10 @@ type DatabaseSummary struct {
 type TopQueryRow struct {
 	QueryID      string `json:"queryid"`
 	DatabaseName string `json:"database_name"`
-	// SampleDatabaseName is the database_name the newest
-	// metrics.pg_stat_statements row for the statement carries. The
+	// SampleDatabaseName is the database_name of the
+	// metrics.pg_stat_statements row latest_sample chooses for the
+	// statement: the newest in the window in which it ran, or the newest
+	// when it ran in none (see buildTopQueriesSQL). The
 	// collector stores the statement's own database there (GitHub issue
 	// #903), but rows from earlier collectors, and statements of a dropped
 	// database, carry the database the probe read the view through, so it

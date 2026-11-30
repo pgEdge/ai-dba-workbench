@@ -15335,7 +15335,7 @@
           },
           "sample_database_name": {
             "type": "string",
-            "description": "The database_name of the query's newest pg_stat_statements metric row. The collector stores the statement's own database there, resolved from dbid, but rows from earlier collectors, and statements whose database has been dropped, carry the database the statistics were collected through instead, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"
+            "description": "The database_name of the pg_stat_statements metric row this entry's lifetime figures come from, which is the newest row in the window in which the query ran, or the newest row when it ran in none. The collector stores the statement's own database there, resolved from dbid, but rows from earlier collectors, and statements whose database has been dropped, carry the database the statistics were collected through instead, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"
           },
           "shared_blks_hit": {
             "type": "integer",

@@ -78,9 +78,8 @@ project adheres to
   collector read the server-wide view through; on a connection that
   monitors several databases, `database_name` on those rows from
   `GET /api/v1/metrics/query` could name the wrong database. Rows
-  stored by earlier collectors keep the old name until retention
-  removes them, so use `statement_database_name` to select statements
-  by their own database across both. (#903)
+  stored by earlier collectors keep the name of the database they were
+  read through until retention removes them. (#903)
 
 - Answer MCP notifications and client responses over HTTP with
   `202 Accepted` and no body, as the Streamable HTTP transport

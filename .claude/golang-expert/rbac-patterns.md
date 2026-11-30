@@ -690,9 +690,12 @@ A new MCP tool needs an entry in `registerMCPPrivileges`
 unregistered identifier is denied to every non-superuser, even a
 holder of the `*` grant, and can be neither granted nor put in a token
 scope. `TestRegisteredToolsHaveMCPPrivileges` fails for any tool the
-provider registers without one (`get_blackouts` was missed until
-then); a deliberately ungated tool goes in `rbacExemptTools` and the
-test's `rbacExemptToolNames`. The MCP JSON-RPC `tools/list` uses the
+provider can register without one (`get_blackouts` was missed until
+then); it builds the provider with and without a datastore, memory
+on and a knowledgebase file, so a tool behind a new path needs that
+path enabled there too. A deliberately ungated tool goes in
+`rbacExemptTools`, which the test reads through `tools.IsRBACExempt`.
+The MCP JSON-RPC `tools/list` uses the
 unfiltered `List()`, so only the REST bridge (`/api/v1/mcp/tools`,
 the chat's source) hides a tool the caller cannot run.
 

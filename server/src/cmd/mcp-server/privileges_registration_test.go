@@ -11,17 +11,16 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/config"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/tools"
 )
-
-// rbacExemptToolNames mirrors rbacExemptTools in internal/tools: tools
-// that are listed and run without an MCP privilege.
-var rbacExemptToolNames = map[string]bool{"test_query": true}
 
 // newRegistrationProvider returns a provider with every tool enabled,
 // sharing store with the privileges registerMCPPrivileges wrote.
@@ -29,20 +28,46 @@ func newRegistrationProvider(store *auth.AuthStore) *tools.ContextAwareProvider 
 	return tools.NewContextAwareProvider(nil, nil, nil, &config.Config{}, store, nil, nil)
 }
 
+// allProviderToolNames returns every tool name the provider can expose:
+// those registered without a datastore, plus those registered with one,
+// memory enabled (the default) and a knowledgebase file present.
+func allProviderToolNames(t *testing.T, store *auth.AuthStore) map[string]bool {
+	t.Helper()
+	kbPath := filepath.Join(t.TempDir(), "kb.db")
+	if err := os.WriteFile(kbPath, nil, 0o600); err != nil {
+		t.Fatalf("write knowledgebase file: %v", err)
+	}
+	cfg := &config.Config{Knowledgebase: config.KnowledgebaseConfig{Enabled: true, DatabasePath: kbPath}}
+	full := tools.NewContextAwareProvider(nil, nil, nil, cfg, store, nil, database.NewTestDatastore(nil))
+
+	names := map[string]bool{}
+	for _, p := range []*tools.ContextAwareProvider{newRegistrationProvider(store), full} {
+		for _, tool := range p.List() {
+			names[tool.Name] = true
+		}
+	}
+	for _, want := range []string{"get_blackouts", "store_memory", "recall_memories", "delete_memory", "search_knowledgebase"} {
+		if !names[want] {
+			t.Fatalf("provider did not register %q; the tool set is incomplete", want)
+		}
+	}
+	return names
+}
+
 // TestRegisteredToolsHaveMCPPrivileges fails for any tool the provider
-// advertises without a registered privilege: CanAccessMCPItem denies an
+// can expose without a registered privilege: CanAccessMCPItem denies an
 // unregistered tool to every non-superuser, whatever their grants.
 func TestRegisteredToolsHaveMCPPrivileges(t *testing.T) {
 	_, store := newCLITestStore(t)
 	defer store.Close()
 	registerMCPPrivileges(store)
 
-	for _, tool := range newRegistrationProvider(store).List() {
-		if rbacExemptToolNames[tool.Name] {
+	for name := range allProviderToolNames(t, store) {
+		if tools.IsRBACExempt(name) {
 			continue
 		}
-		if _, registered, err := store.IsPrivilegePublic(tool.Name); err != nil || !registered {
-			t.Errorf("tool %q has no registered MCP privilege (err=%v)", tool.Name, err)
+		if _, registered, err := store.IsPrivilegePublic(name); err != nil || !registered {
+			t.Errorf("tool %q has no registered MCP privilege (err=%v)", name, err)
 		}
 	}
 }

@@ -9,7 +9,14 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { runAgenticLoop, type AgenticLoopOptions } from '../agenticLoop';
+import {
+    CONTINUE_REPORT_INSTRUCTION,
+    MAX_REPORT_CONTINUATIONS,
+    REPORT_CUT_OFF_NOTICE,
+    joinContinuation,
+    runAgenticLoop,
+    type AgenticLoopOptions,
+} from '../agenticLoop';
 import type { LLMContentBlock, ToolResult } from '../../types/llm';
 
 // Mock dependencies
@@ -1226,5 +1233,232 @@ describe('runAgenticLoop truncated tool calls', () => {
         await expect(runAgenticLoop(options()))
             .rejects.toThrow(/output token budget/);
         expect(executedCalls()).toEqual([]);
+    });
+});
+
+describe('joinContinuation', () => {
+    it('appends a continuation that repeats nothing', () => {
+        expect(joinContinuation('## Summary\nRepli', 'cation lag.'))
+            .toBe('## Summary\nReplication lag.');
+    });
+
+    it('drops text the continuation repeats from the report end', () => {
+        const report = '## Summary\nReplication lag on node n2 is rising';
+        const more = 'Replication lag on node n2 is rising steadily.';
+        expect(joinContinuation(report, more))
+            .toBe('## Summary\nReplication lag on node n2 is rising steadily.');
+    });
+
+    it('keeps a short coincidental match', () => {
+        expect(joinContinuation('## Summary\nThe lag', 'lag grows.'))
+            .toBe('## Summary\nThe laglag grows.');
+    });
+});
+
+describe('runAgenticLoop cut-off reports', () => {
+    type Block = Record<string, unknown>;
+
+    const llm = (content: Block[], stopReason = 'end_turn') => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ content, stop_reason: stopReason }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+    const text = (value: string): Block => ({ type: 'text', text: value });
+    const thinking: Block = { type: 'thinking', thinking: 'Reasoning...' };
+    const call = (id: string, input?: Record<string, unknown>): Block => ({
+        type: 'tool_use',
+        tool_use: { id, name: 'test_query', input },
+    });
+    const toolResult = () => ({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ content: [{ text: 'rows' }] }),
+        text: vi.fn().mockResolvedValue(''),
+    });
+
+    const partial = '## Summary\nReplication';
+    const cutOff = () => llm([thinking, text(partial)], 'max_tokens');
+
+    const options = (
+        extra: Partial<AgenticLoopOptions> = {},
+    ): AgenticLoopOptions => ({
+        messages: [{ role: 'user', content: 'Analyse' }],
+        tools: [],
+        systemPrompt: 'prompt',
+        maxIterations: 5,
+        ...extra,
+    });
+
+    const chatBodies = () => mockApiFetch.mock.calls
+        .filter(([path]) => path === '/api/v1/llm/chat')
+        .map(([, init]) => JSON.parse((init as { body: string }).body));
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockApiFetch.mockReset();
+        mockStripPreamble.mockImplementation((value: string) => value);
+    });
+
+    it('continues a cut-off report and joins the pieces', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(cutOff())
+            .mockResolvedValueOnce(llm([thinking, text(' lag is normal.')]));
+        const onProgress = vi.fn();
+
+        const result = await runAgenticLoop(options({ onProgress }));
+
+        expect(result).toBe(`${partial} lag is normal.`);
+        expect(onProgress).toHaveBeenCalledWith('Continuing report...');
+        const [, continuation] = chatBodies();
+        expect(continuation.messages.slice(-2)).toEqual([
+            { role: 'assistant', content: [{ type: 'text', text: partial }] },
+            {
+                role: 'user',
+                content: [{ type: 'text', text: CONTINUE_REPORT_INSTRUCTION }],
+            },
+        ]);
+    });
+
+    it('replays the joined report on a second continuation', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(cutOff())
+            .mockResolvedValueOnce(llm([text(' lag')], 'max_tokens'))
+            .mockResolvedValueOnce(llm([text(' is normal.')]));
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(`${partial} lag is normal.`);
+        const bodies = chatBodies();
+        expect(bodies).toHaveLength(3);
+        expect(bodies[2].messages.at(-2).content[0].text)
+            .toBe(`${partial} lag`);
+    });
+
+    it('marks the report incomplete once the bound is spent', async () => {
+        mockApiFetch.mockResolvedValueOnce(cutOff());
+        for (let i = 0; i < MAX_REPORT_CONTINUATIONS; i++) {
+            mockApiFetch.mockResolvedValueOnce(
+                llm([text(` part ${i + 1}`)], 'max_tokens'));
+        }
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(
+            `${partial} part 1 part 2${REPORT_CUT_OFF_NOTICE}`);
+        expect(chatBodies()).toHaveLength(1 + MAX_REPORT_CONTINUATIONS);
+        expect(REPORT_CUT_OFF_NOTICE).toMatch(/llm\.max_tokens/);
+    });
+
+    it('continues outside the iteration budget', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(cutOff())
+            .mockResolvedValueOnce(llm([text(' lag is normal.')]));
+
+        const result = await runAgenticLoop(options({ maxIterations: 1 }));
+
+        expect(result).toBe(`${partial} lag is normal.`);
+    });
+
+    it.each([
+        {
+            name: 'fails',
+            reply: () => ({ ok: false, json: vi.fn(), text: vi.fn() }),
+        },
+        {
+            name: 'answers with a tool call',
+            reply: () => llm([text(' more'), call('t1', { q: 1 })], 'tool_use'),
+        },
+    ])('marks the report incomplete when continuing $name', async ({
+        reply,
+    }) => {
+        mockApiFetch
+            .mockResolvedValueOnce(cutOff())
+            .mockResolvedValueOnce(reply());
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(`${partial}${REPORT_CUT_OFF_NOTICE}`);
+        expect(chatBodies()).toHaveLength(2);
+    });
+
+    it('marks the report incomplete when continuing throws', async () => {
+        mockApiFetch
+            .mockResolvedValueOnce(cutOff())
+            .mockRejectedValueOnce(new Error('network down'));
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(`${partial}${REPORT_CUT_OFF_NOTICE}`);
+    });
+
+    it('does not continue a report that ended normally', async () => {
+        mockApiFetch.mockResolvedValueOnce(llm([text(partial)]));
+
+        expect(await runAgenticLoop(options())).toBe(partial);
+        expect(chatBodies()).toHaveLength(1);
+    });
+
+    it('does not continue a report written before a truncated call',
+        async () => {
+            mockApiFetch.mockResolvedValueOnce(
+                llm([text(partial), call('t1', {})], 'max_tokens'));
+
+            expect(await runAgenticLoop(options())).toBe(partial);
+            expect(chatBodies()).toHaveLength(1);
+        });
+
+    it('does not continue when an earlier report is kept', async () => {
+        const earlier = '## Summary\n\nThe earlier report.';
+        mockApiFetch
+            .mockResolvedValueOnce(llm([text(earlier), call('t1', { q: 1 })],
+                'tool_use'))
+            .mockResolvedValueOnce(toolResult())
+            .mockResolvedValueOnce(llm([text('```sql\nSELECT 1;')],
+                'max_tokens'));
+
+        expect(await runAgenticLoop(options())).toBe(earlier);
+        expect(chatBodies()).toHaveLength(2);
+    });
+
+    describe('with SQL repair', () => {
+        const sqlPartial = '## Fix\n\n```sql\nSELECT bad FROM t;\n```\n';
+        const invalid = {
+            valid: false,
+            total_statements: 1,
+            statements: [{
+                query: 'SELECT bad FROM t;',
+                status: 'invalid' as const,
+                error: 'column "bad" does not exist',
+            }],
+        };
+
+        it('repairs the joined report, then adds the notice', async () => {
+            const fixed = '## Fix\n\n```sql\nSELECT good FROM t;\n```\nMore';
+            mockApiFetch
+                .mockResolvedValueOnce(llm([text(sqlPartial)], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text(' still')], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text(fixed)]));
+            const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
+
+            const result = await runAgenticLoop(options({ validateSqlBlocks }));
+
+            expect(result).toBe(`${fixed}${REPORT_CUT_OFF_NOTICE}`);
+            const repair = chatBodies()[3];
+            expect(repair.messages.at(-2).content[0].text)
+                .toBe(`${sqlPartial}More still`);
+        });
+
+        it('keeps the report when the repair is itself cut off', async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(llm([text(sqlPartial)], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text('Done.')]))
+                .mockResolvedValueOnce(llm([text('## Fix\n')], 'max_tokens'));
+            const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
+
+            const result = await runAgenticLoop(options({ validateSqlBlocks }));
+
+            expect(result).toBe(`${sqlPartial}Done.`);
+            expect(chatBodies()).toHaveLength(3);
+        });
     });
 });

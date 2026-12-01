@@ -109,6 +109,13 @@ project adheres to
   wildcard, rather than that the group does not hold it.
 
 - Stop the alert, server and query analyses in the web client from
+  showing a report that the output token limit (`llm.max_tokens`) cut
+  off as if it were complete. The client now asks the model to
+  continue the report up to twice and joins the parts; a report that
+  is still unfinished ends with a notice that it is incomplete and
+  suggests raising `llm.max_tokens`.
+
+- Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the
   client now retries that request once and otherwise shows an error;

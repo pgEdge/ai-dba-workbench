@@ -137,7 +137,8 @@ async function repairInvalidSql(
 
         const data: LLMResponse = await response.json();
         const usedTools = data.content?.some(c => c.type === 'tool_use');
-        if (usedTools) {
+        // A cut-off correction would replace a whole report with part of one.
+        if (usedTools || data.stop_reason === 'max_tokens') {
             return text;
         }
 
@@ -158,6 +159,22 @@ export const NO_REPORT_TOKEN_BUDGET_ERROR =
     'The model used its entire output token budget on reasoning and '
     + 'returned no report. Try the analysis again; if it keeps failing, '
     + 'raise llm.max_tokens or choose a model that reasons less.';
+
+/** Appended to a report the output budget still cut off. */
+export const REPORT_CUT_OFF_NOTICE =
+    '\n\n---\n\n**This report is incomplete.** The model reached its '
+    + 'output token budget before finishing it. Try the analysis again; '
+    + 'if it keeps happening, raise llm.max_tokens.';
+
+/** Asks the model to carry on a report the output budget cut off. */
+export const CONTINUE_REPORT_INSTRUCTION =
+    'Your previous reply was cut off by the output token limit. Continue '
+    + 'the report from exactly where it stopped, starting with the next '
+    + 'character. Do not repeat any text you already wrote, do not add a '
+    + 'preamble or comment, and do not call tools.';
+
+/** Continuation requests allowed for one cut-off report. */
+export const MAX_REPORT_CONTINUATIONS = 2;
 
 /** Error raised when the model returned no report text at all. */
 export const NO_REPORT_ERROR =
@@ -230,6 +247,73 @@ async function requestTurn(options: AgenticLoopOptions): Promise<Turn> {
     return dropTruncatedToolUse(await response.json());
 }
 
+/** Shortest repeated join that is taken to be an overlap, not chance. */
+const MIN_OVERLAP = 16;
+const MAX_OVERLAP = 2000;
+
+/**
+ * Append a continuation, dropping any text it repeats from the end of
+ * the report despite being told not to.
+ */
+export function joinContinuation(report: string, more: string): string {
+    const longest = Math.min(report.length, more.length, MAX_OVERLAP);
+    for (let k = longest; k >= MIN_OVERLAP; k--) {
+        if (report.endsWith(more.slice(0, k))) {
+            return report + more.slice(k);
+        }
+    }
+    return report + more;
+}
+
+/**
+ * Ask the model to finish a report the output budget cut off, at most
+ * {@link MAX_REPORT_CONTINUATIONS} times and outside `maxIterations`,
+ * like the SQL repair round. The partial report is replayed as a plain
+ * assistant turn followed by a user instruction, rather than as a
+ * trailing assistant prefill, because providers and models that reason
+ * before answering reject prefill.
+ */
+async function continueReport(
+    report: string,
+    options: AgenticLoopOptions,
+): Promise<{ text: string; complete: boolean }> {
+    const { messages, tools, systemPrompt, onProgress } = options;
+    let text = report;
+
+    for (let i = 0; i < MAX_REPORT_CONTINUATIONS; i++) {
+        onProgress?.('Continuing report...');
+        let data: LLMResponse;
+        try {
+            const response = await apiFetch(
+                LLM_CHAT_PATH,
+                buildChatRequestInit({
+                    messages: [
+                        ...messages,
+                        { role: 'assistant', content: text },
+                        { role: 'user', content: CONTINUE_REPORT_INSTRUCTION },
+                    ],
+                    tools,
+                    systemPrompt,
+                }),
+            );
+            if (!response.ok) {
+                break;
+            }
+            data = await response.json();
+        } catch {
+            break;
+        }
+        if (data.content?.some(c => c.type === 'tool_use')) {
+            break;
+        }
+        text = joinContinuation(text, joinText(data));
+        if (data.stop_reason !== 'max_tokens') {
+            return { text, complete: true };
+        }
+    }
+    return { text, complete: false };
+}
+
 /**
  * Run an agentic tool loop: repeatedly call the LLM, execute any
  * requested tools, feed results back, and repeat until the LLM
@@ -274,12 +358,17 @@ export async function runAgenticLoop(
                     ? NO_REPORT_TOKEN_BUDGET_ERROR
                     : NO_REPORT_ERROR);
             }
-            const repaired = await repairInvalidSql(
-                stripPreamble(reportText),
-                options,
-            );
+            // Only the final turn's own text can be continued; a report
+            // written before a tool call, cut off or not, was finished.
+            const cutOff = data.stop_reason === 'max_tokens'
+                && !turn.truncatedCall && reportText === finalText;
+            const { text: report, complete } = cutOff
+                ? await continueReport(stripPreamble(reportText), options)
+                : { text: stripPreamble(reportText), complete: true };
+            const repaired = await repairInvalidSql(report, options);
             onActiveTools?.([]);
-            return repaired;
+            // Never show a report the output budget cut off as finished.
+            return complete ? repaired : repaired + REPORT_CUT_OFF_NOTICE;
         }
 
         const turnText = joinText(data);

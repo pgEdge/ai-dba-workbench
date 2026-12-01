@@ -596,8 +596,10 @@ than as the same chart a one-hour request produces.
 ### Masked Credentials
 
 The `/api/v1/metrics/latest` endpoint and the latest-rows mode
-of `/api/v1/metrics/query` mask credentials, on a best-effort
-basis, in the same way as the `query_datastore` MCP tool:
+of `/api/v1/metrics/query` mask credentials on a best-effort
+basis, much as the `query_datastore` MCP tool does; the
+setting values below are the exception, since the tool masks
+them whole:
 
 - A connection string setting, such as `primary_conninfo`, is
   returned as stored when the masking finds no password in it,

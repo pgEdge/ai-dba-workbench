@@ -70,8 +70,12 @@ When the user asks about "alert history", "past alerts", or "recent alerts":
 - Use status="all" or omit status to see all alerts
 - Apply time_start filter as needed (default: 7 days)
 
-The time_start parameter is IGNORED when status="active" because active alerts
-should always be shown regardless of when they were triggered.
+When the user asks about a specific moment or period, bound it with both
+time_start and time_end (e.g. an hour either side) rather than paging back
+from now.
+
+time_start and time_end are IGNORED when status="active" because active
+alerts should always be shown regardless of when they were triggered.
 </critical_status_behavior>
 
 <parameters>
@@ -79,12 +83,19 @@ should always be shown regardless of when they were triggered.
 - status: Filter by alert status. Values: "active", "cleared", "acknowledged", "all". Default: "all". IMPORTANT: Use "active" when checking for current/active alerts.
 - rule_id: (optional) Filter to alerts from a specific alert rule
 - metric_name: (optional) Filter to alerts for a specific metric
-- time_start: Start of time range (default: "7d"). IGNORED when status="active".
+- time_start: Start of time range: a relative duration (24h, 7d) counted back from time_end, or from now without one, or ISO 8601 (default: 7d). IGNORED when status="active".
+- time_end: (optional) End of time range, RFC 3339 (default: now). IGNORED when status="active".
 - limit: Maximum results to return (default: 50, max: 100)
-- offset: Pagination offset (default: 0)
+- offset: Number of matching alerts to skip, for paging (default: 0). Use the offset the summary line gives.
 </parameters>
 
 <output>
+The second line summarizes the page: "Showing all N matching alerts" when
+every match is shown, otherwise "Showing alerts A-B of N matching" with
+"more available - use offset=B for next page" while more remain. Alerts
+are newest first, so if the alert you want is older than the last row
+shown, fetch the next page rather than concluding it did not fire.
+
 Returns TSV data with:
 - connection_id: Connection ID (included when querying across all connections; empty for a system alert)
 - connection_name: Connection name (included when querying across all connections; "AI DBA Workbench alerter" for a system alert)
@@ -107,8 +118,9 @@ Returns TSV data with:
 - get_alert_history(time_start="24h") - all alerts from last 24 hours across all connections
 - get_alert_history(status="active", connection_id=33) - active alerts for specific connection
 - get_alert_history(rule_id=5, time_start="30d") - specific rule, last 30 days
+- get_alert_history(time_start="2026-11-21T17:00:00Z", time_end="2026-11-21T19:00:00Z") - alerts around a specific moment
 </examples>`,
-			CompactDescription: `Query alert history for monitored connections. Omit connection_id to see alerts across all accessible connections. Filter by status (active/cleared/acknowledged), time range, metric name, or rule ID. Defaults to last 7 days.`,
+			CompactDescription: `Query alert history for monitored connections. Omit connection_id to see alerts across all accessible connections. Filter by status (active/cleared/acknowledged), time range (time_start/time_end), metric name, or rule ID. Defaults to last 7 days; a relative time_start counts back from time_end. Bound both ends to check a specific moment.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -132,8 +144,12 @@ Returns TSV data with:
 					},
 					"time_start": map[string]any{
 						"type":        "string",
-						"description": "Start of time range. Relative duration (24h, 7d, 30d) or ISO 8601 format. Default: 7d. IGNORED when status='active'.",
+						"description": "Start of time range. Relative duration (24h, 7d, 30d), counted back from time_end or from now without one, or ISO 8601 format. Default: 7d. IGNORED when status='active'.",
 						"default":     "7d",
+					},
+					"time_end": map[string]any{
+						"type":        "string",
+						"description": "End of time range, RFC 3339 (e.g. 2026-11-21T19:00:00Z). Default: now. Set with time_start to check a specific moment. IGNORED when status='active'.",
 					},
 					"limit": map[string]any{
 						"type":        "integer",
@@ -144,7 +160,7 @@ Returns TSV data with:
 					},
 					"offset": map[string]any{
 						"type":        "integer",
-						"description": "Pagination offset. Default: 0",
+						"description": "Number of matching alerts to skip, for paging. The summary line gives the offset of the next page. Default: 0",
 						"default":     0,
 						"minimum":     0,
 					},
@@ -237,21 +253,15 @@ Returns TSV data with:
 				statusFilter = s
 			}
 
-			// Parse time_start (default: 7 days) - IGNORED when status="active"
-			var timeStart *time.Time
+			// Parse time_start and time_end - both IGNORED when status="active"
+			var timeStart, timeEnd *time.Time
 			if statusFilter != "active" {
-				// Only apply time filter for non-active status queries
-				t := time.Now().UTC().Add(-7 * 24 * time.Hour)
-				if startStr, ok := args["time_start"].(string); ok && startStr != "" {
-					if dur, err := parseRelativeDuration(startStr); err == nil {
-						t = time.Now().UTC().Add(-dur)
-					} else if parsed, err := parseTimeArg(startStr); err == nil {
-						t = parsed
-					} else {
-						return mcp.NewToolError("Invalid 'time_start' parameter: use relative duration (e.g., '24h', '7d') or ISO 8601 format")
-					}
+				var resp *mcp.ToolResponse
+				var err error
+				timeStart, timeEnd, resp, err = parseAlertHistoryWindow(args, time.Now().UTC())
+				if resp != nil {
+					return *resp, err
 				}
-				timeStart = &t
 			}
 
 			// Parse limit (default: 50, max: 100)
@@ -284,19 +294,29 @@ Returns TSV data with:
 
 			if singleConnection {
 				return alertHistorySingleConnection(ctx, pool, connectionID, connName,
-					timeStart, statusParam, statusFilter, ruleID, metricName, limit, offset)
+					timeStart, timeEnd, statusParam, statusFilter, ruleID, metricName, limit, offset)
 			}
 			return alertHistoryAllConnections(ctx, pool, allConnections, accessibleIDs, includeSystem,
-				timeStart, statusParam, statusFilter, ruleID, metricName, limit, offset)
+				timeStart, timeEnd, statusParam, statusFilter, ruleID, metricName, limit, offset)
 		},
 	}
 }
+
+// alertHistorySingleWhere filters the single-connection query and its
+// count alike, so the total matches the rows the query pages through.
+const alertHistorySingleWhere = `
+        WHERE a.connection_id = $1
+          AND ($2::timestamptz IS NULL OR a.triggered_at >= $2)
+          AND ($3::text IS NULL OR $3 = 'all' OR a.status = $3)
+          AND ($4::bigint IS NULL OR a.rule_id = $4)
+          AND ($5::text IS NULL OR a.metric_name = $5)
+          AND ($6::timestamptz IS NULL OR a.triggered_at <= $6)`
 
 // alertHistorySingleConnection queries alerts for a single connection (original behavior)
 func alertHistorySingleConnection(
 	ctx context.Context, pool *pgxpool.Pool,
 	connectionID int, connName string,
-	timeStart *time.Time, statusParam *string, statusFilter string,
+	timeStart, timeEnd *time.Time, statusParam *string, statusFilter string,
 	ruleID *int, metricName *string, limit, offset int,
 ) (mcp.ToolResponse, error) {
 	query := `
@@ -311,28 +331,21 @@ func alertHistorySingleConnection(
             ORDER BY acknowledged_at DESC
             LIMIT 1
         ) ack ON true
-        WHERE a.connection_id = $1
-          AND ($2::timestamp IS NULL OR a.triggered_at >= $2)
-          AND ($3::text IS NULL OR $3 = 'all' OR a.status = $3)
-          AND ($4::bigint IS NULL OR a.rule_id = $4)
-          AND ($5::text IS NULL OR a.metric_name = $5)
-        ORDER BY a.triggered_at DESC
-        LIMIT $6 OFFSET $7
+` + alertHistorySingleWhere + `
+        ORDER BY a.triggered_at DESC, a.id DESC
+        LIMIT $7 OFFSET $8
     `
+	countQuery := `SELECT count(*) FROM alerts a` + alertHistorySingleWhere
 
-	rows, err := pool.Query(ctx, query, connectionID, timeStart, statusParam, ruleID, metricName, limit, offset)
+	rows, err := pool.Query(ctx, query, connectionID, timeStart, statusParam, ruleID, metricName, timeEnd, limit, offset)
 	if err != nil {
 		return mcp.NewToolError(fmt.Sprintf("Failed to query alerts: %v", err))
 	}
 	defer rows.Close()
 
-	// Build TSV output
-	var sb strings.Builder
-	timeInfo := "all time"
-	if timeStart != nil {
-		timeInfo = "since " + timeStart.Format(time.RFC3339)
-	}
-	fmt.Fprintf(&sb, "Alerts | Connection: %d (%s) | Status: %s | Time: %s | Limit: %d\n\n",
+	var head, sb strings.Builder
+	timeInfo := alertHistoryTimeInfo(timeStart, timeEnd)
+	fmt.Fprintf(&head, "Alerts | Connection: %d (%s) | Status: %s | Time: %s | Limit: %d\n",
 		connectionID, connName, statusFilter, timeInfo, limit)
 
 	// Header
@@ -384,16 +397,15 @@ func alertHistorySingleConnection(
 		return mcp.NewToolError(fmt.Sprintf("Error iterating results: %v", err))
 	}
 
-	if rowCount == 0 {
-		if statusFilter == "active" {
-			return mcp.NewToolSuccess(fmt.Sprintf("No active alerts for connection %d (%s).", connectionID, connName))
-		}
-		return mcp.NewToolSuccess(fmt.Sprintf("No alerts found for connection %d (%s) with status='%s' in the specified time range.", connectionID, connName, statusFilter))
+	rows.Close()
+
+	noneMsg := fmt.Sprintf("No alerts found for connection %d (%s) with status='%s' in the specified time range.", connectionID, connName, statusFilter)
+	if statusFilter == "active" {
+		noneMsg = fmt.Sprintf("No active alerts for connection %d (%s).", connectionID, connName)
 	}
-
-	fmt.Fprintf(&sb, "\n(%d rows)\n", rowCount)
-
-	return mcp.NewToolSuccess(sb.String())
+	return finishAlertHistory(ctx, pool, countQuery,
+		[]any{connectionID, timeStart, statusParam, ruleID, metricName, timeEnd},
+		&head, &sb, rowCount, limit, offset, noneMsg)
 }
 
 // systemAlertConnectionName labels a system alert, which belongs to no
@@ -406,7 +418,7 @@ const systemAlertConnectionName = "AI DBA Workbench alerter"
 func alertHistoryAllConnections(
 	ctx context.Context, pool *pgxpool.Pool,
 	allConnections bool, accessibleIDs []int, includeSystem bool,
-	timeStart *time.Time, statusParam *string, statusFilter string,
+	timeStart, timeEnd *time.Time, statusParam *string, statusFilter string,
 	ruleID *int, metricName *string, limit, offset int,
 ) (mcp.ToolResponse, error) {
 	// Build connection filter clause
@@ -418,41 +430,47 @@ func alertHistoryAllConnections(
 	// query used before system alerts existed.
 	systemIdx := len(connArgs) + 1
 	paramIdx := systemIdx + 1
-	query := fmt.Sprintf(`
+	const fromConnections = `
+        FROM alerts a
+        LEFT JOIN connections c ON c.id = a.connection_id AND c.deleted_at IS NULL`
+	where := fmt.Sprintf(`
+        WHERE ((c.id IS NOT NULL AND %s)
+               OR ($%d::boolean AND a.alert_type = 'system' AND a.connection_id IS NULL))
+          AND ($%d::timestamptz IS NULL OR a.triggered_at >= $%d)
+          AND ($%d::text IS NULL OR $%d = 'all' OR a.status = $%d)
+          AND ($%d::bigint IS NULL OR a.rule_id = $%d)
+          AND ($%d::text IS NULL OR a.metric_name = $%d)
+          AND ($%d::timestamptz IS NULL OR a.triggered_at <= $%d)`,
+		connFilter, systemIdx,
+		paramIdx, paramIdx,
+		paramIdx+1, paramIdx+1, paramIdx+1,
+		paramIdx+2, paramIdx+2,
+		paramIdx+3, paramIdx+3,
+		paramIdx+4, paramIdx+4,
+	)
+	// The count needs no acknowledgement, so it skips the lateral join.
+	countQuery := "SELECT count(*)" + fromConnections + where
+	query := `
         SELECT a.id, a.connection_id, c.name AS connection_name,
                a.triggered_at, a.severity, a.title, a.description, a.metric_name,
                a.metric_value, a.threshold_value, a.operator, a.status, a.cleared_at,
-               ack.false_positive, ack.acknowledged_by, ack.message
-        FROM alerts a
-        LEFT JOIN connections c ON c.id = a.connection_id AND c.deleted_at IS NULL
+               ack.false_positive, ack.acknowledged_by, ack.message` +
+		fromConnections + `
         LEFT JOIN LATERAL (
             SELECT acknowledged_at, acknowledged_by, message, false_positive
             FROM alert_acknowledgments
             WHERE alert_id = a.id
             ORDER BY acknowledged_at DESC
             LIMIT 1
-        ) ack ON true
-        WHERE ((c.id IS NOT NULL AND %s)
-               OR ($%d::boolean AND a.alert_type = 'system' AND a.connection_id IS NULL))
-          AND ($%d::timestamp IS NULL OR a.triggered_at >= $%d)
-          AND ($%d::text IS NULL OR $%d = 'all' OR a.status = $%d)
-          AND ($%d::bigint IS NULL OR a.rule_id = $%d)
-          AND ($%d::text IS NULL OR a.metric_name = $%d)
-        ORDER BY a.triggered_at DESC
+        ) ack ON true` + where + fmt.Sprintf(`
+        ORDER BY a.triggered_at DESC, a.id DESC
         LIMIT $%d OFFSET $%d
-    `,
-		connFilter, systemIdx,
-		paramIdx, paramIdx,
-		paramIdx+1, paramIdx+1, paramIdx+1,
-		paramIdx+2, paramIdx+2,
-		paramIdx+3, paramIdx+3,
-		paramIdx+4, paramIdx+5,
-	)
+    `, paramIdx+5, paramIdx+6)
 
-	queryArgs := make([]any, 0, len(connArgs)+7)
+	queryArgs := make([]any, 0, len(connArgs)+8)
 	queryArgs = append(queryArgs, connArgs...)
 	queryArgs = append(queryArgs, includeSystem)
-	queryArgs = append(queryArgs, timeStart, statusParam, ruleID, metricName, limit, offset)
+	queryArgs = append(queryArgs, timeStart, statusParam, ruleID, metricName, timeEnd, limit, offset)
 
 	rows, err := pool.Query(ctx, query, queryArgs...)
 	if err != nil {
@@ -460,13 +478,9 @@ func alertHistoryAllConnections(
 	}
 	defer rows.Close()
 
-	// Build TSV output
-	var sb strings.Builder
-	timeInfo := "all time"
-	if timeStart != nil {
-		timeInfo = "since " + timeStart.Format(time.RFC3339)
-	}
-	fmt.Fprintf(&sb, "Alerts | All accessible connections | Status: %s | Time: %s | Limit: %d\n\n",
+	var head, sb strings.Builder
+	timeInfo := alertHistoryTimeInfo(timeStart, timeEnd)
+	fmt.Fprintf(&head, "Alerts | All accessible connections | Status: %s | Time: %s | Limit: %d\n",
 		statusFilter, timeInfo, limit)
 
 	// Header - includes connection_id and connection_name columns
@@ -526,16 +540,110 @@ func alertHistoryAllConnections(
 		return mcp.NewToolError(fmt.Sprintf("Error iterating results: %v", err))
 	}
 
-	if rowCount == 0 {
-		if statusFilter == "active" {
-			return mcp.NewToolSuccess("No active alerts across accessible connections.")
+	rows.Close()
+
+	noneMsg := fmt.Sprintf("No alerts found across accessible connections with status='%s' in the specified time range.", statusFilter)
+	if statusFilter == "active" {
+		noneMsg = "No active alerts across accessible connections."
+	}
+	return finishAlertHistory(ctx, pool, countQuery, queryArgs[:len(queryArgs)-2],
+		&head, &sb, rowCount, limit, offset, noneMsg)
+}
+
+// parseAlertHistoryWindow reads time_start and time_end. A relative or
+// default time_start counts back from time_end when one is given, so a
+// window set by its end still covers that moment.
+func parseAlertHistoryWindow(args map[string]any, now time.Time) (start, end *time.Time, resp *mcp.ToolResponse, err error) {
+	fail := func(msg string) (*time.Time, *time.Time, *mcp.ToolResponse, error) {
+		r, rerr := mcp.NewToolError(msg)
+		return nil, nil, &r, rerr
+	}
+	reference := now
+	if raw, ok := args["time_end"]; ok && raw != nil && raw != "" {
+		endStr, isString := raw.(string)
+		parsed, err := time.Parse(time.RFC3339, endStr)
+		if !isString || err != nil {
+			return fail("Invalid 'time_end' parameter: use RFC 3339, e.g. '2026-11-21T19:00:00Z'")
 		}
-		return mcp.NewToolSuccess(fmt.Sprintf("No alerts found across accessible connections with status='%s' in the specified time range.", statusFilter))
+		parsed = parsed.UTC()
+		end, reference = &parsed, parsed
 	}
 
-	fmt.Fprintf(&sb, "\n(%d rows)\n", rowCount)
+	t := reference.Add(-7 * 24 * time.Hour)
+	if startStr, ok := args["time_start"].(string); ok && startStr != "" {
+		if dur, err := parseRelativeDuration(startStr); err == nil {
+			t = reference.Add(-dur)
+		} else if parsed, err := parseTimeArg(startStr); err == nil {
+			t = parsed
+		} else {
+			return fail("Invalid 'time_start' parameter: use relative duration (e.g., '24h', '7d') or ISO 8601 format")
+		}
+	}
+	if end != nil && end.Before(t) {
+		return fail(fmt.Sprintf("Invalid time range: time_end must not be before time_start (%s); "+
+			"give both, e.g. time_start='2026-11-21T17:00:00Z', time_end='2026-11-21T19:00:00Z'",
+			t.Format(time.RFC3339)))
+	}
+	return &t, end, nil, nil
+}
 
-	return mcp.NewToolSuccess(sb.String())
+// alertHistoryTimeInfo describes the time window for the output head.
+func alertHistoryTimeInfo(start, end *time.Time) string {
+	switch {
+	case start == nil:
+		return "all time"
+	case end == nil:
+		return "since " + start.Format(time.RFC3339)
+	default:
+		return start.Format(time.RFC3339) + " to " + end.Format(time.RFC3339)
+	}
+}
+
+// finishAlertHistory assembles the tool output. The page summary goes in
+// the head because a model may read no further, and the count query runs
+// only when the page alone cannot give the total: when it is full, or
+// empty past offset zero.
+func finishAlertHistory(
+	ctx context.Context, pool *pgxpool.Pool,
+	countQuery string, countArgs []any,
+	head, body *strings.Builder, shown, limit, offset int, noneMsg string,
+) (mcp.ToolResponse, error) {
+	total := offset + shown
+	if shown == limit || (shown == 0 && offset > 0) {
+		var n int64
+		if err := pool.QueryRow(ctx, countQuery, countArgs...).Scan(&n); err != nil {
+			return mcp.NewToolError(fmt.Sprintf("Failed to count alerts: %v", err))
+		}
+		total = int(n)
+	}
+
+	if shown == 0 {
+		if total > 0 {
+			return mcp.NewToolSuccess(fmt.Sprintf("No alerts at offset %d: %d alerts matched; use an offset below %d.", offset, total, total))
+		}
+		return mcp.NewToolSuccess(noneMsg)
+	}
+
+	head.WriteString(alertPageSummary(shown, offset, total))
+	head.WriteString("\n\n")
+	head.WriteString(body.String())
+	fmt.Fprintf(head, "\n(%d rows)\n", shown)
+	return mcp.NewToolSuccess(head.String())
+}
+
+// alertPageSummary states which of the matching alerts a page shows and,
+// in the wording of formatPaginatedResults, the offset of the next page.
+func alertPageSummary(shown, offset, total int) string {
+	if offset == 0 && shown >= total {
+		return fmt.Sprintf("Showing all %d matching alerts (newest first).", shown)
+	}
+	first, last := offset+1, offset+shown
+	if last < total {
+		return fmt.Sprintf("Showing alerts %d-%d of %d matching (newest first); more available - use offset=%d for next page.",
+			first, last, total, last)
+	}
+	return fmt.Sprintf("Showing alerts %d-%d of %d matching (newest first); no more matching alerts.",
+		first, last, max(total, last))
 }
 
 // formatOptionalFloat formats an optional float64 pointer for TSV output

@@ -27,6 +27,15 @@ project adheres to
   narrows the counts to the listed connections the caller can see and
   leaves out system alerts. (#901)
 
+- Add an optional `time_end` parameter (RFC 3339) to the
+  `get_alert_history` MCP tool, so an assistant checking whether an
+  alert fired at a given moment can bound the window at both ends
+  rather than paging back from now. The output header shows the
+  window, and the matching-alert count covers only that window.
+  A relative or omitted `time_start` (default seven days) now
+  counts back from `time_end`, and both bounds hold whatever the
+  database session's time zone.
+
 ### Changed
 
 - Reorganise the documentation by task. Configuration reference pages
@@ -148,6 +157,13 @@ project adheres to
   except a superuser, including members of a group granted the tool by
   name or through `All MCP Privileges`, and Ellie did not offer it to
   them. Groups can now be granted the tool like the other alert tools.
+- Make the `get_alert_history` MCP tool say when more alerts matched
+  than it returned. A summary line under the header now gives the
+  number of matching alerts and the `offset` for the next page, or says
+  that every matching alert is shown; previously the output ended with
+  only a row count, so an assistant could read the newest page as the
+  whole history. Alerts that share a trigger time now page in a stable
+  order.
 
 - Stop one failing dashboard request from showing the "Disconnected"
   dialog in the web client and logging the user out. Three consecutive

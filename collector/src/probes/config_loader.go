@@ -235,11 +235,12 @@ func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int
 	interval, retention, description, isEnabled := resolveProbeConfigDefaults(probeName, &parentConfig, found)
 
 	// Insert a new server-level config for this connection
-	err = conn.QueryRow(ctx, sqlmarker.Tag(`
+	insertQuery := sqlmarker.Tag(`
         INSERT INTO probe_configs (name, description, collection_interval_seconds, retention_days, is_enabled, connection_id, scope)
         VALUES ($1, $2, $3, $4, $5, $6, 'server')
         RETURNING id, name, description, collection_interval_seconds, retention_days, is_enabled, connection_id
-    `), probeName, description, interval, retention, isEnabled, connectionID).Scan(
+    `)
+	err = conn.QueryRow(ctx, insertQuery, probeName, description, interval, retention, isEnabled, connectionID).Scan(
 		&config.ID, &config.Name, &config.Description,
 		&config.CollectionIntervalSeconds, &config.RetentionDays, &config.IsEnabled,
 		&config.ConnectionID)

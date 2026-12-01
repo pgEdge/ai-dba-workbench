@@ -1039,6 +1039,17 @@ Under `max_tokens` only, a trailing tool call with empty input was cut
 off: it is removed from the replayed assistant content as well as left
 unexecuted, since every replayed tool_use needs a tool_result, and a
 turn left with no complete call counts as a thinking-only cutoff.
+Both loops share that removal and `joinText` from `utils/llmTurn.ts`.
+
+The chat's `runAgenticLoop` (`hooks/chat/chatAgenticLoop.ts`) applies
+the same cut-off removal and single retry, but a cut-off call always
+makes the turn a cutoff (chat has no report heading to test). Its
+reply joins the text of every turn with blank lines, because the chat
+shows one bubble per question and text beside tool calls would
+otherwise never be shown. It never stores an empty assistant text in
+the history: the provider rejects one, which fails the next message.
+With no text at all the reply is an `isError` message; with earlier
+text but a cut-off last turn it ends with `REPLY_CUT_OFF_NOTE`.
 
 `runAgenticLoop` returns `{ text, complete }`. A report still cut off
 at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with

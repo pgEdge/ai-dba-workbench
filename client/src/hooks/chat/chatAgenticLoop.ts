@@ -21,11 +21,12 @@ import type { ToolActivity } from '../../components/ChatPanel/ToolStatus';
 import { extractToolTarget } from '../../components/ChatPanel/chatSqlTarget';
 import type {
     LLMContentBlock,
-    LLMResponse,
     ToolCallResponse,
     ToolResult,
 } from '../../types/llm';
 import { LLM_CHAT_PATH, buildChatRequestInit } from '../../utils/llmChat';
+import { dropTruncatedToolUse, joinText } from '../../utils/llmTurn';
+import type { LLMTurn } from '../../utils/llmTurn';
 import type { APIMessage, ToolDefinition } from './chatTypes';
 
 /**
@@ -99,6 +100,38 @@ export const UNKNOWN_TOOL_MESSAGE =
     'privileges. Please contact your administrator.';
 
 /**
+ * Error message returned when the model spent its whole output budget
+ * on reasoning and wrote no reply, even on a retry.
+ */
+export const NO_REPLY_TOKEN_BUDGET_MESSAGE =
+    'The model used its entire output token budget on reasoning and ' +
+    'returned no reply. Try asking again; if it keeps happening, ask ' +
+    'your administrator to raise llm.max_tokens or choose a model that ' +
+    'reasons less.';
+
+/** Error message returned when the model's reply held no text. */
+export const NO_REPLY_MESSAGE =
+    'The model returned an empty reply. Try asking again.';
+
+/**
+ * Note appended to a reply whose last turn the output token limit cut
+ * off, so text written earlier is not mistaken for a finished answer.
+ */
+export const REPLY_CUT_OFF_NOTE =
+    '*The model ran out of output tokens before finishing this reply.*';
+
+/**
+ * The turn ran out of output tokens before producing a usable step: no
+ * complete tool call, and either no text or only the lead-in to a tool
+ * call that was cut off.
+ */
+function isCutOff({ data, truncatedCall }: LLMTurn): boolean {
+    return data.stop_reason === 'max_tokens'
+        && !data.content?.some(c => c.type === 'tool_use')
+        && (truncatedCall || !joinText(data).trim());
+}
+
+/**
  * Threshold for the repeated-failure circuit breaker.
  *
  * When the same tool fails with the same error this many times across
@@ -145,7 +178,10 @@ export function buildRepeatedToolFailureMessage(
  * LLM requests tool calls, it executes them and feeds the results back
  * to the LLM. This continues until either:
  *
- * 1. The LLM returns a text response without tool calls (success).
+ * 1. The LLM returns a turn without tool calls (success). The reply
+ *    joins the text of every turn, so text written alongside tool calls
+ *    is not lost, and is never empty: a turn cut off by the output
+ *    token limit is retried once, and an empty reply becomes an error.
  * 2. The maximum iteration count is reached (returns error message).
  * 3. The abort signal is triggered (throws AbortError).
  * 4. An unrecoverable error occurs (throws Error).
@@ -178,15 +214,12 @@ export async function runAgenticLoop(
     // iterations. Only error results (is_error truthy) are counted.
     const failureCounts = new Map<string, number>();
 
-    while (iterations < maxIterations) {
-        if (abortSignal.aborted) {
-            const abortError = new Error('Aborted');
-            abortError.name = 'AbortError';
-            throw abortError;
-        }
-        iterations++;
+    // Text the model wrote alongside tool calls. The chat shows one
+    // reply per question, so it is carried into that reply rather than
+    // left visible only to the model.
+    const interimTexts: string[] = [];
 
-        // Call the LLM with current message history and tools
+    const requestTurn = async (): Promise<LLMTurn> => {
         const response = await fetchFn(
             LLM_CHAT_PATH,
             buildChatRequestInit({
@@ -202,12 +235,27 @@ export async function runAgenticLoop(
             throw new Error(`LLM request failed: ${errorText}`);
         }
 
-        const data: LLMResponse = await response.json();
+        return dropTruncatedToolUse(await response.json());
+    };
+
+    while (iterations < maxIterations) {
+        if (abortSignal.aborted) {
+            const abortError = new Error('Aborted');
+            abortError.name = 'AbortError';
+            throw abortError;
+        }
+        iterations++;
+
+        let turn = await requestTurn();
+        // Retried once, outside the iteration budget, as the analysis
+        // loop does.
+        if (isCutOff(turn)) {
+            turn = await requestTurn();
+        }
+        const { data } = turn;
 
         const toolUses =
             data.content?.filter(c => c.type === 'tool_use') || [];
-        const textBlocks =
-            data.content?.filter(c => c.type === 'text') || [];
 
         // Defensive check: if the LLM proposes only tool calls that are
         // not in the available tool list, bail out rather than feeding
@@ -245,27 +293,53 @@ export async function runAgenticLoop(
         }
 
         if (toolUses.length === 0) {
-            // No tool calls - extract final text response
-            const assistantText =
-                textBlocks.map(c => c.text).join('\n') || '';
+            const assistantText = joinText(data);
+            const cutOff = isCutOff(turn);
+            const parts = assistantText.trim()
+                ? [...interimTexts, assistantText]
+                : interimTexts;
+
+            let content: string;
+            let isError = false;
+            if (parts.length === 0) {
+                content = data.stop_reason === 'max_tokens'
+                    ? NO_REPLY_TOKEN_BUDGET_MESSAGE
+                    : NO_REPLY_MESSAGE;
+                isError = true;
+            } else if (cutOff) {
+                content = [...parts, REPLY_CUT_OFF_NOTE].join('\n\n');
+            } else {
+                content = parts.join('\n\n');
+            }
 
             const finalMessage: ChatMessageData = {
                 role: 'assistant',
-                content: assistantText,
+                content,
                 timestamp: new Date().toISOString(),
+                ...(isError ? { isError } : {}),
                 activity:
                     collectedActivity.length > 0
                         ? [...collectedActivity]
                         : undefined,
             };
 
-            // Append to API history
+            // The earlier turns are already in the history, so only
+            // this turn's text is added. Providers reject an empty text
+            // block, which would fail the user's next message.
             currentMessages = [
                 ...currentMessages,
-                { role: 'assistant', content: assistantText },
+                {
+                    role: 'assistant',
+                    content: assistantText.trim() ? assistantText : content,
+                },
             ];
 
             return { finalMessage, updatedApiMessages: currentMessages };
+        }
+
+        const turnText = joinText(data).trim();
+        if (turnText) {
+            interimTexts.push(turnText);
         }
 
         // --- Tool execution phase ---

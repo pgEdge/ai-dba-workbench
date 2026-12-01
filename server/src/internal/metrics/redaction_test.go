@@ -97,6 +97,12 @@ func TestRedactedTextIntegration(t *testing.T) {
 	}
 }
 
+// redactSettingQuery masks its second parameter, a setting value, as
+// RedactedSetting masks it for the setting its first parameter names.
+// It is built once from constants; the values under test are bound
+// parameters.
+var redactSettingQuery = "SELECT " + RedactedSetting("$2::text", "$1::text")
+
 // shellCommandCases are shell commands, as configured, for checking
 // redactedShellCommandPattern against pgsettings.RedactShellCommand.
 var shellCommandCases = []string{
@@ -154,7 +160,6 @@ func TestRedactedSettingIntegration(t *testing.T) {
 	}
 	pool, cleanup := newLatestRowsTestPool(t)
 	defer cleanup()
-	query := "SELECT " + RedactedSetting("$2::text", "$1::text")
 	// An empty want means pgsettings.RedactValue's result.
 	for _, tc := range []struct{ name, value, want string }{
 		{"primary_conninfo", "host=192.0.2.1 user=replicator password=example-secret", RedactedValue},
@@ -182,7 +187,7 @@ func TestRedactedSettingIntegration(t *testing.T) {
 		{"password_encryption", "scram-sha-256", ""},
 	} {
 		var got string
-		if err := pool.QueryRow(context.Background(), query, tc.name, tc.value).Scan(&got); err != nil {
+		if err := pool.QueryRow(context.Background(), redactSettingQuery, tc.name, tc.value).Scan(&got); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		want := tc.want
@@ -200,7 +205,7 @@ func TestRedactedSettingIntegration(t *testing.T) {
 	for _, in := range shellCommandCases {
 		for _, value := range []string{in, pgsettings.RedactShellCommand(in)} {
 			var got string
-			if err := pool.QueryRow(context.Background(), query, "archive_command", value).Scan(&got); err != nil {
+			if err := pool.QueryRow(context.Background(), redactSettingQuery, "archive_command", value).Scan(&got); err != nil {
 				t.Fatalf("archive_command %q: %v", value, err)
 			}
 			want := RedactedValue
@@ -215,12 +220,12 @@ func TestRedactedSettingIntegration(t *testing.T) {
 	// A custom setting whose name marks it as a secret is masked whole,
 	// which goes further than pgsettings.RedactValue's fixed list.
 	var custom string
-	if err := pool.QueryRow(context.Background(), query, "custom.api_key", "example-secret").Scan(&custom); err != nil ||
+	if err := pool.QueryRow(context.Background(), redactSettingQuery, "custom.api_key", "example-secret").Scan(&custom); err != nil ||
 		custom != RedactedValue {
 		t.Errorf("custom.api_key: got %q (%v), want %q", custom, err, RedactedValue)
 	}
 	var null *string
-	if err := pool.QueryRow(context.Background(), query, "primary_conninfo", nil).Scan(&null); err != nil || null != nil {
+	if err := pool.QueryRow(context.Background(), redactSettingQuery, "primary_conninfo", nil).Scan(&null); err != nil || null != nil {
 		t.Errorf("NULL should stay NULL: %v, %v", null, err)
 	}
 }

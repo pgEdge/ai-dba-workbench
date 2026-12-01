@@ -684,9 +684,12 @@ decomposed into small, separately testable helpers:
   `IsCredentialSetting` or `RedactValue` needs a new migration that
   reruns `redactStoredPgSettings` for databases already past 25, unless
   25 already replaced the values whole (why migration 28, issue #676,
-  only rewrites the column comment). The server's SQL masking returns
-  every non-connection-string credential setting whole, so the
-  shell-command settings keep their program name only in stored rows.
+  only rewrites the column comment). The latest routes' SQL masking
+  (`metrics.RedactedSetting`) keeps a shell-command setting
+  (`pgsettings.IsShellCommandSetting`) as stored only when it matches
+  `redactedShellCommandPattern`, the fixed-point form of
+  `RedactShellCommand` (#911), and masks it whole otherwise;
+  `query_datastore` (`MaskedSetting`) still masks it whole.
   `/api/v1/metrics/latest` (`queryLatestSnapshot`) calls
   `RedactProbeRows` too, top-queries uses `metrics.RedactStatementText`,
   `query_datastore` uses `metrics.RedactStatementValue` from the same

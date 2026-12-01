@@ -97,12 +97,57 @@ func TestRedactedTextIntegration(t *testing.T) {
 	}
 }
 
+// shellCommandCases are shell commands, as configured, for checking
+// redactedShellCommandPattern against pgsettings.RedactShellCommand.
+var shellCommandCases = []string{
+	"PGPASSWORD=s3cret pgbackrest archive-push %p",
+	"AWS_SECRET_ACCESS_KEY=s3cret aws s3 cp %p s3://example/%f",
+	"A=1 B=2 /usr/local/bin/archive.sh %p %f",
+	"cp /archive/%f %p",
+	"/usr/local/bin/archive.sh",
+	"~/bin/archive %p",
+	"PGPASSWORD=s3cret",
+	"true \t ",
+	"  cp %p %f",
+	"'/opt/my tools/archive' %p",
+	"PGPASSWORD=$(cat /secret) cp %p",
+	"PGPASSWORD= s3cret cp %p",
+	"cp %p /archive && rm %p",
+	"PGPASSWORD=\\\n s3cret cp",
+	"pgbackrest ********",
+	"PGPASSWORD=******** pgbackrest ********",
+	"********",
+}
+
+// TestRedactedShellCommandPattern checks the pattern matches every value
+// pgsettings.RedactShellCommand returns, other than RedactedValue and a
+// command of blanks, and matches a command as configured only when the
+// command is its own redaction, so the pattern never keeps a value the
+// Go redaction would change.
+func TestRedactedShellCommandPattern(t *testing.T) {
+	if !slices.Equal(shellCommandSettings,
+		[]string{"archive_cleanup_command", "archive_command", "recovery_end_command", "restore_command"}) {
+		t.Errorf("shellCommandSettings = %v", shellCommandSettings)
+	}
+	re := regexp.MustCompile(redactedShellCommandPattern)
+	for _, in := range shellCommandCases {
+		out := pgsettings.RedactShellCommand(in)
+		if want := out != RedactedValue && strings.TrimLeft(out, " \t") != ""; re.MatchString(out) != want {
+			t.Errorf("redaction of %q is %q: pattern match = %v, want %v", in, out, !want, want)
+		}
+		if re.MatchString(in) && out != in {
+			t.Errorf("pattern matches %q, which redacts to %q", in, out)
+		}
+	}
+}
+
 // TestRedactedSettingIntegration runs RedactedSetting in PostgreSQL and
 // checks a connection string comes back either as stored, when the
 // credential patterns leave it unchanged, or masked whole, never partly
-// rewritten, that a shell-command setting is masked whole even though
-// pgsettings.RedactValue keeps its program name, and that every other
-// setting is masked as pgsettings.RedactValue masks it.
+// rewritten, that a shell-command setting comes back as stored when it
+// is already in the form pgsettings.RedactShellCommand returns and
+// masked whole otherwise, and that every other setting is masked as
+// pgsettings.RedactValue masks it.
 func TestRedactedSettingIntegration(t *testing.T) {
 	if !slices.Contains(conninfoSettings, "primary_conninfo") {
 		t.Fatalf("conninfoSettings = %v, want primary_conninfo in it", conninfoSettings)
@@ -125,6 +170,13 @@ func TestRedactedSettingIntegration(t *testing.T) {
 			RedactedValue},
 		{"primary_conninfo", "", ""},
 		{"restore_command", "cp /archive/%f %p", RedactedValue},
+		{"archive_command", "PGPASSWORD=s3cret pgbackrest archive-push %p", RedactedValue},
+		{"ARCHIVE_COMMAND", "PGPASSWORD=" + RedactedValue + " pgbackrest " + RedactedValue,
+			"PGPASSWORD=" + RedactedValue + " pgbackrest " + RedactedValue},
+		{"recovery_end_command", "/usr/local/bin/notify.sh", "/usr/local/bin/notify.sh"},
+		{"archive_cleanup_command", "pg_archivecleanup " + RedactedValue, "pg_archivecleanup " + RedactedValue},
+		{"archive_cleanup_command", "pg_archivecleanup " + RedactedValue + "x", RedactedValue},
+		{"restore_command", RedactedValue, RedactedValue},
 		{"ssl_passphrase_command", "echo example-secret", ""},
 		{"work_mem", "4MB", ""},
 		{"password_encryption", "scram-sha-256", ""},
@@ -139,6 +191,25 @@ func TestRedactedSettingIntegration(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s = %.80q: got %.80q, want %.80q", tc.name, tc.value, got, want)
+		}
+	}
+	// PostgreSQL's regular expression engine keeps a shell command
+	// exactly when Go's does: as stored when it is its own redaction,
+	// and whole otherwise.
+	re := regexp.MustCompile(redactedShellCommandPattern)
+	for _, in := range shellCommandCases {
+		for _, value := range []string{in, pgsettings.RedactShellCommand(in)} {
+			var got string
+			if err := pool.QueryRow(context.Background(), query, "archive_command", value).Scan(&got); err != nil {
+				t.Fatalf("archive_command %q: %v", value, err)
+			}
+			want := RedactedValue
+			if re.MatchString(value) {
+				want = value
+			}
+			if got != want {
+				t.Errorf("archive_command = %q: got %q, want %q", value, got, want)
+			}
 		}
 	}
 	// A custom setting whose name marks it as a secret is masked whole,

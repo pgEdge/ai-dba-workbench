@@ -603,10 +603,16 @@ basis, in the same way as the `query_datastore` MCP tool:
   returned as stored when the masking finds no password in it,
   as when the collector has already masked its passwords, and
   as `********` otherwise, so the value is never returned partly
-  rewritten; the value of any other setting that can hold a
-  credential, such as `restore_command`, is returned as
-  `********`. The `query_datastore` tool returns both kinds as
-  `********`.
+  rewritten. An archive or recovery command, such as
+  `archive_command` or `restore_command`, is returned as
+  stored when it is already in the form the collector stores,
+  with its program name kept and its arguments and any
+  environment variable values replaced, as in
+  `PGPASSWORD=******** pgbackrest ********`, and as `********`
+  otherwise. The value of any other setting that can hold a
+  credential, such as `ssl_passphrase_command`, is returned as
+  `********`. The `query_datastore` tool returns all of these
+  as `********`.
 - The `setting`, `reset_val` and `boot_val` columns of
   `pg_settings` cannot be named in `order_by`, since sorting on
   them could reveal the order of masked values; such a request

@@ -1040,7 +1040,10 @@ SQL-masked text, an accepted risk;
 `MaskedProbeColumn` and the timeline use `metrics.RedactedSetting`,
 which returns a connection string setting such as `primary_conninfo`
 as stored when the patterns leave it unchanged (as they leave a value
-the collector redacted) and whole as `********` otherwise, never partly
+the collector redacted) and whole as `********` otherwise, and a
+shell-command setting such as `archive_command` as stored only when it
+matches `redactedShellCommandPattern` (already in
+`pgsettings.RedactShellCommand`'s output form, #911), never partly
 rewritten, because the Go `pgsettings.RedactValue` post-pass sees the
 SQL's output and a rewritten quote can hide a password from it; the
 latest routes refuse `order_by` on setting value columns

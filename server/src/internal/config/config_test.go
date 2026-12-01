@@ -3000,16 +3000,82 @@ func TestLLMRequestSettingsFromYAML(t *testing.T) {
 	}
 }
 
-// TestLLMRequestSettingsDefaultToUnset checks that a configuration
-// without the new keys leaves every request as it was before them.
-func TestLLMRequestSettingsDefaultToUnset(t *testing.T) {
+// TestLLMRequestSettingsDefaults checks that a configuration without
+// the request settings leaves reasoning_effort and extra_body unset and
+// gives prompt_caching its default.
+func TestLLMRequestSettingsDefaults(t *testing.T) {
 	configPath := writeTempConfig(t, "llm:\n    max_tokens: 100\n")
 	cfg, err := LoadConfig(configPath, CLIFlags{ConfigFileSet: true, ConfigFile: configPath})
 	if err != nil {
 		t.Fatalf("LoadConfig() error = %v", err)
 	}
 	got := cfg.LLM.RequestSettings
-	if got.ReasoningEffort != "" || got.PromptCaching != "" || got.ExtraBody != nil {
-		t.Errorf("settings = %+v, want all unset", got)
+	if got.ReasoningEffort != "" || got.PromptCaching != DefaultLLMPromptCaching || got.ExtraBody != nil {
+		t.Errorf("settings = %+v, want effort and extra_body unset and caching %q",
+			got, DefaultLLMPromptCaching)
+	}
+}
+
+// TestLLMPromptCachingDefault checks that an unset prompt_caching
+// resolves to auto, with or without a configuration file, and that an
+// explicit off or auto is kept.
+func TestLLMPromptCachingDefault(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string // empty means no configuration file
+		want        string
+		wantEnabled bool
+	}{
+		{name: "no config file", want: "auto", wantEnabled: true},
+		{name: "unset", yaml: "llm:\n    max_tokens: 100\n", want: "auto", wantEnabled: true},
+		{name: "explicit off", yaml: "llm:\n    prompt_caching: off\n", want: "off"},
+		{name: "explicit auto", yaml: "llm:\n    prompt_caching: auto\n", want: "auto", wantEnabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var configPath string
+			flags := CLIFlags{}
+			if tt.yaml != "" {
+				configPath = writeTempConfig(t, tt.yaml)
+				flags = CLIFlags{ConfigFileSet: true, ConfigFile: configPath}
+			}
+			cfg, err := LoadConfig(configPath, flags)
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			got := cfg.LLM.RequestSettings
+			if got.PromptCaching != tt.want {
+				t.Errorf("PromptCaching = %q, want %q", got.PromptCaching, tt.want)
+			}
+			if got.CachingEnabled() != tt.wantEnabled {
+				t.Errorf("CachingEnabled() = %v, want %v", got.CachingEnabled(), tt.wantEnabled)
+			}
+		})
+	}
+}
+
+// TestMergeConfigPromptCaching checks that merging a file's explicit
+// off over the defaults keeps off, and that a file without the setting
+// leaves the default in place.
+func TestMergeConfigPromptCaching(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{name: "explicit off", src: "off", want: "off"},
+		{name: "explicit auto", src: "auto", want: "auto"},
+		{name: "unset keeps default", src: "", want: DefaultLLMPromptCaching},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := defaultConfig()
+			src := &Config{}
+			src.LLM.RequestSettings.PromptCaching = tt.src
+			mergeConfig(dest, src)
+			if got := dest.LLM.RequestSettings.PromptCaching; got != tt.want {
+				t.Errorf("PromptCaching = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

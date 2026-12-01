@@ -101,7 +101,7 @@ llm:
   max_iterations: 50
   compact_tool_descriptions: "auto"
   # reasoning_effort: "medium"
-  # prompt_caching: "auto"
+  # prompt_caching: "auto"   # Default; "off" disables caching
   # extra_body: {}
 
 #=====================================================

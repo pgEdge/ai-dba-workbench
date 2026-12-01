@@ -72,6 +72,14 @@ project adheres to
   Docker images for `linux/amd64` only, and skip the Docker and E2E
   workflows for changes that touch only test files. (#846)
 
+- Default the server's `llm.prompt_caching` option to `auto`. With
+  Anthropic, each step of an Ask Ellie conversation and of the web
+  client's alert, server and query analyses now reads the tool list
+  and the system prompt from the cache. OpenAI and Gemini cache
+  prompts automatically and Ollama ignores the option, so other
+  providers are unaffected. Set `prompt_caching: off` to restore the
+  previous behaviour. The alerter's default is unchanged.
+
 ### Fixed
 
 - Stop the alert, server and query analyses in the web client from

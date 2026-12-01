@@ -323,6 +323,11 @@ var rbacExemptTools = map[string]bool{
 	"test_query": true, // Query validation never returns data; gating it would prevent tokens from validating their own queries
 }
 
+// IsRBACExempt reports whether the tool called name runs without an MCP privilege.
+func IsRBACExempt(name string) bool {
+	return rbacExemptTools[name]
+}
+
 // rbacCompanionTools maps a tool to another tool whose grant also admits
 // it. describe_datastore only describes the sources query_datastore reads
 // and returns no rows, and it was added after groups and tokens were
@@ -337,7 +342,7 @@ var rbacCompanionTools = map[string]string{
 // canAccessTool reports whether the caller in ctx may list and run the
 // tool called name.
 func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) bool {
-	if rbacExemptTools[name] || p.rbacChecker.CanAccessMCPItem(ctx, name) {
+	if IsRBACExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
 		return true
 	}
 	companion, ok := rbacCompanionTools[name]

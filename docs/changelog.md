@@ -316,6 +316,13 @@ project adheres to
 
 ### Security
 
+- Cookie-authenticated REST write requests (any method other than
+  `GET`, `HEAD` or `OPTIONS`) now require the browser to mark them as
+  coming from the web client's own origin or the configured
+  `http.cors_origin`, and refuse a request body whose `Content-Type`
+  is not `application/json` with HTTP 415. Requests that authenticate
+  with an `Authorization: Bearer` token are unaffected.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

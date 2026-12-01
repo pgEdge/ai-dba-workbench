@@ -30,6 +30,20 @@ Placing the gate first prevents denied callers from probing payload
 shape via validation error messages, and avoids needless datastore
 load on rejected requests.
 
+Before any handler runs, `sessionWriteGuard`
+(`internal/mcp/session_write_guard.go`, installed in
+`buildHTTPHandler` when auth is enabled) refuses a non-GET/HEAD/OPTIONS
+request whose credential is the session cookie
+(`auth.CredentialFromCookie`) with 403 when `Sec-Fetch-Site`, or
+failing that `Origin`, places it off the server's own origin and the
+configured `cors_origin`, and with 415 when its body is not
+`application/json`. Bearer-token requests and `/mcp/v1` skip it.
+Handlers therefore never see a cross-site cookie write, but they must
+not take a non-JSON body from a browser. A test that drives the full
+chain with a cookie sets `Content-Type: application/json` and
+`Sec-Fetch-Site: same-origin`; `mcp.Server.HTTPHandlerForTesting`
+returns that chain (see `session_write_guard_chain_test.go`).
+
 GET handlers gate on visibility (`resolveVisibleConnections` +
 `clusterMembersVisible` / `clusterHasVisibleConnection`) rather than
 admin permission; that is a different surface and is documented in

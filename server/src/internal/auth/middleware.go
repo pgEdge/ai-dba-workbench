@@ -353,7 +353,19 @@ func ExtractBearerToken(r *http.Request) string {
 		}
 		return ""
 	}
-	if cookie, err := r.Cookie("session_token"); err == nil && cookie.Value != "" {
+	return sessionCookieValue(r)
+}
+
+// CredentialFromCookie reports whether ExtractBearerToken takes the
+// request's credential from the session cookie, which a browser attaches
+// on its own, rather than from a header the caller had to set.
+func CredentialFromCookie(r *http.Request) bool {
+	return r.Header.Get("Authorization") == "" && sessionCookieValue(r) != ""
+}
+
+// sessionCookieValue returns the session_token cookie's value, or "".
+func sessionCookieValue(r *http.Request) string {
+	if cookie, err := r.Cookie("session_token"); err == nil {
 		return cookie.Value
 	}
 	return ""

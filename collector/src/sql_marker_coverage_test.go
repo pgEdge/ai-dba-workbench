@@ -71,8 +71,8 @@ type sqlScanPackage struct {
 	// package-level variable can be told apart from a local one.
 	pkgSpecs map[*ast.ValueSpec]bool
 	// reassigns records every assignment to a variable other than its
-	// declaring one, keyed by the variable's *ast.Object for a variable
-	// the parser resolved and by "pkg:<name>" for a package-level one.
+	// declaring one, keyed by "pkg:<name>" for a package-level variable
+	// and by the variable's *ast.Object for any other.
 	reassigns map[any][]sqlAssign
 }
 
@@ -122,6 +122,12 @@ import "github.com/pgedge/ai-workbench/pkg/sqlmarker"
 var taggedVar = sqlmarker.Tag("SELECT 1")
 var plainVar = "SELECT 1"
 
+// Reassigned in this file and used from other.go, where the parser
+// leaves the identifier unresolved.
+var crossFileVar = sqlmarker.Tag("SELECT 1")
+
+func resetCrossFile() { crossFileVar = "SELECT 2" }
+
 func taggedBuilder() string { return sqlmarker.Tag("SELECT 1") }
 func twiceBuilder(b bool) string {
 	if b {
@@ -166,27 +172,39 @@ func use(c conn, param string) {
 	c.Exec("only one argument")                    // ignored: no SQL arg
 }
 `
+	const otherSrc = `package fake
+
+func useOther(c conn) {
+	c.Query(ctx, taggedVar)                        // ok: package var
+	c.Query(ctx, crossFileVar)                     // bad: reassigned elsewhere
+}
+`
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "fake.go", src, parser.ParseComments)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
 	pkg := newSQLScanPackage(fset)
-	pkg.add("fake.go", f)
+	// The calls the scanner must flag are the ones commented "bad".
+	var want []string
+	for _, file := range []struct{ name, src string }{
+		{"fake.go", src}, {"other.go", otherSrc},
+	} {
+		f, err := parser.ParseFile(fset, file.name, file.src,
+			parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file.name, err)
+		}
+		pkg.add(file.name, f)
+		for _, cg := range f.Comments {
+			if strings.HasPrefix(cg.Text(), "bad:") {
+				want = append(want, file.name+":"+
+					strconv.Itoa(fset.Position(cg.Pos()).Line))
+			}
+		}
+	}
 
 	got := pkg.untaggedCalls()
 	var lines []string
 	for _, p := range got {
-		// Each problem reads "fake.go:<line> (<call>)"; keep the line.
+		// Each problem reads "<file>:<line> (<call>)"; keep the line.
 		lines = append(lines, strings.SplitN(p, " ", 2)[0])
-	}
-	// The calls the scanner must flag are the ones commented "bad".
-	var want []string
-	for _, cg := range f.Comments {
-		if strings.HasPrefix(cg.Text(), "bad:") {
-			want = append(want,
-				"fake.go:"+strconv.Itoa(fset.Position(cg.Pos()).Line))
-		}
 	}
 	if len(want) == 0 ||
 		strings.Join(lines, ",") != strings.Join(want, ",") {
@@ -303,9 +321,15 @@ func (p *sqlScanPackage) add(name string, f *ast.File) {
 				// The declaring assignment, resolved separately.
 				continue
 			}
+			// A package-level variable is keyed by name wherever it
+			// is assigned, since the parser resolves it only within
+			// its declaring file.
 			key := any("pkg:" + id.Name)
 			if id.Obj != nil {
-				key = id.Obj
+				if vs, ok := id.Obj.Decl.(*ast.ValueSpec); !ok ||
+					!p.pkgSpecs[vs] {
+					key = id.Obj
+				}
 			}
 			p.reassigns[key] = append(p.reassigns[key],
 				sqlAssign{stmt: stmt, idx: i})
@@ -389,14 +413,12 @@ func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool
 		case *ast.ValueSpec:
 			for i, n := range decl.Names {
 				if n.Name == id.Name && i < len(decl.Values) {
-					if !p.isTagged(decl.Values[i], seen) ||
-						!p.reassignsTagged(id.Obj, seen) {
-						return false
+					key := any(id.Obj)
+					if p.pkgSpecs[decl] {
+						key = "pkg:" + id.Name
 					}
-					// A package-level variable can also be assigned
-					// from another file, where it is unresolved.
-					return !p.pkgSpecs[decl] ||
-						p.reassignsTagged("pkg:"+id.Name, seen)
+					return p.isTagged(decl.Values[i], seen) &&
+						p.reassignsTagged(key, seen)
 				}
 			}
 			return false

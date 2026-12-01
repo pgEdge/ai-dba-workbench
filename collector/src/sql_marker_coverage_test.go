@@ -67,6 +67,20 @@ type sqlScanPackage struct {
 	files map[string]*ast.File
 	vars  map[string]ast.Expr
 	funcs map[string]*ast.FuncDecl
+	// pkgSpecs holds the package-level value declarations, so that a
+	// package-level variable can be told apart from a local one.
+	pkgSpecs map[*ast.ValueSpec]bool
+	// reassigns records every assignment to a variable other than its
+	// declaring one, keyed by the variable's *ast.Object for a variable
+	// the parser resolved and by "pkg:<name>" for a package-level one.
+	reassigns map[any][]sqlAssign
+}
+
+// sqlAssign is one assignment to a variable: the statement and the
+// position of the variable on its left-hand side.
+type sqlAssign struct {
+	stmt *ast.AssignStmt
+	idx  int
 }
 
 // TestCollectorSQLIsTagged fails on any statement the collector issues
@@ -109,6 +123,12 @@ var taggedVar = sqlmarker.Tag("SELECT 1")
 var plainVar = "SELECT 1"
 
 func taggedBuilder() string { return sqlmarker.Tag("SELECT 1") }
+func twiceBuilder(b bool) string {
+	if b {
+		return taggedBuilder()
+	}
+	return taggedBuilder()
+}
 func plainBuilder() string  { return "SELECT 1" }
 func mixedBuilder(b bool) string {
 	if b {
@@ -124,6 +144,10 @@ func use(c conn, param string) {
 	c.QueryRow(ctx, taggedBuilder())               // ok: local builder
 	local := sqlmarker.Tag("SELECT 1")
 	c.Query(ctx, local)                            // ok: local var
+	c.Query(ctx, twiceBuilder(true))               // ok: builder reused
+	retagged := sqlmarker.Tag("SELECT 1")
+	retagged = sqlmarker.Tag("SELECT 2")
+	c.Query(ctx, retagged)                         // ok: tagged reassignment
 	c.Exec(ctx, "SELECT 1")                        // bad: literal
 	c.Exec(ctx, plainVar)                          // bad: package var
 	c.Exec(ctx, plainBuilder())                    // bad: builder
@@ -132,6 +156,12 @@ func use(c conn, param string) {
 	c.Query(ctx, q)                                // bad: local literal
 	c.Query(ctx, param)                            // bad: unresolvable
 	c.Query(ctx, "SELECT " + param)                // bad: concatenation
+	r := sqlmarker.Tag("SELECT 1")
+	r = "SELECT 2"
+	c.Query(ctx, r)                                // bad: plain reassignment
+	a := sqlmarker.Tag("SELECT 1")
+	a += " WHERE true"
+	c.Query(ctx, a)                                // bad: appended to
 	c.Other(ctx, "SELECT 1")                       // ignored: not SQL
 	c.Exec("only one argument")                    // ignored: no SQL arg
 }
@@ -227,6 +257,9 @@ func newSQLScanPackage(fset *token.FileSet) *sqlScanPackage {
 		files: map[string]*ast.File{},
 		vars:  map[string]ast.Expr{},
 		funcs: map[string]*ast.FuncDecl{},
+
+		pkgSpecs:  map[*ast.ValueSpec]bool{},
+		reassigns: map[any][]sqlAssign{},
 	}
 }
 
@@ -243,6 +276,7 @@ func (p *sqlScanPackage) add(name string, f *ast.File) {
 				if !ok {
 					continue
 				}
+				p.pkgSpecs[vs] = true
 				for i, n := range vs.Names {
 					if i < len(vs.Values) {
 						p.vars[n.Name] = vs.Values[i]
@@ -255,6 +289,29 @@ func (p *sqlScanPackage) add(name string, f *ast.File) {
 			}
 		}
 	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		stmt, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range stmt.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			if id.Obj != nil && id.Obj.Decl == stmt {
+				// The declaring assignment, resolved separately.
+				continue
+			}
+			key := any("pkg:" + id.Name)
+			if id.Obj != nil {
+				key = id.Obj
+			}
+			p.reassigns[key] = append(p.reassigns[key],
+				sqlAssign{stmt: stmt, idx: i})
+		}
+		return true
+	})
 }
 
 // untaggedCalls returns "file:line (call)" for every SQL call in the
@@ -289,7 +346,9 @@ func (p *sqlScanPackage) untaggedCalls() []string {
 }
 
 // isTagged reports whether expr is SQL that carries a marker. seen
-// guards against a builder that, directly or not, returns itself.
+// holds the builders and package-level variables on the current
+// resolution path, guarding against one that, directly or not,
+// resolves to itself.
 func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[string]bool) bool {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
@@ -312,9 +371,9 @@ func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[string]bool) bool {
 }
 
 // identIsTagged resolves a local variable through its declaring
-// assignment, or a package-level one through its declaration. Only the
-// declaring assignment is followed, which is how every collector call
-// site is written.
+// assignment, or a package-level one through its declaration, and then
+// requires every later assignment to the variable to be tagged too, so
+// that a plain string assigned after the tagged one is caught.
 func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool {
 	if id.Obj != nil {
 		switch decl := id.Obj.Decl.(type) {
@@ -322,14 +381,22 @@ func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool
 			for i, lhs := range decl.Lhs {
 				l, ok := lhs.(*ast.Ident)
 				if ok && l.Name == id.Name && i < len(decl.Rhs) {
-					return p.isTagged(decl.Rhs[i], seen)
+					return p.isTagged(decl.Rhs[i], seen) &&
+						p.reassignsTagged(id.Obj, seen)
 				}
 			}
 			return false
 		case *ast.ValueSpec:
 			for i, n := range decl.Names {
 				if n.Name == id.Name && i < len(decl.Values) {
-					return p.isTagged(decl.Values[i], seen)
+					if !p.isTagged(decl.Values[i], seen) ||
+						!p.reassignsTagged(id.Obj, seen) {
+						return false
+					}
+					// A package-level variable can also be assigned
+					// from another file, where it is unresolved.
+					return !p.pkgSpecs[decl] ||
+						p.reassignsTagged("pkg:"+id.Name, seen)
 				}
 			}
 			return false
@@ -343,10 +410,26 @@ func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool
 		return false
 	}
 	seen[key] = true
+	defer delete(seen, key)
 	if v, ok := p.vars[id.Name]; ok {
-		return p.isTagged(v, seen)
+		return p.isTagged(v, seen) &&
+			p.reassignsTagged("pkg:"+id.Name, seen)
 	}
 	return false
+}
+
+// reassignsTagged reports whether every recorded assignment to the
+// variable under key stores tagged SQL. A compound assignment such as
+// += and a multi-value assignment from a call are never accepted.
+func (p *sqlScanPackage) reassignsTagged(key any, seen map[string]bool) bool {
+	for _, a := range p.reassigns[key] {
+		if (a.stmt.Tok != token.ASSIGN && a.stmt.Tok != token.DEFINE) ||
+			len(a.stmt.Lhs) != len(a.stmt.Rhs) ||
+			!p.isTagged(a.stmt.Rhs[a.idx], seen) {
+			return false
+		}
+	}
+	return true
 }
 
 // builderIsTagged reports whether every return statement of the named
@@ -356,7 +439,10 @@ func (p *sqlScanPackage) builderIsTagged(name string, seen map[string]bool) bool
 	if seen[key] {
 		return false
 	}
+	// Only the active resolution path is guarded, so that sibling
+	// returns of the same builder resolve independently.
 	seen[key] = true
+	defer delete(seen, key)
 	fn, ok := p.funcs[name]
 	if !ok || fn.Body == nil {
 		return false

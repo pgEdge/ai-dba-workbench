@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -39,14 +41,14 @@ func (p *PgReplicationSlotsProbe) GetQuery() string {
 // checkStatReplicationSlotsAvailable checks if pg_stat_replication_slots view exists (PG14+)
 func (p *PgReplicationSlotsProbe) checkStatReplicationSlotsAvailable(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1
             FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_replication_slots'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for pg_stat_replication_slots view: %w", err)
@@ -58,7 +60,7 @@ func (p *PgReplicationSlotsProbe) checkStatReplicationSlotsAvailable(ctx context
 // checkHasTotalCount checks if pg_stat_replication_slots has total_count column (PG15+)
 func (p *PgReplicationSlotsProbe) checkHasTotalCount(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1
             FROM information_schema.columns
@@ -66,7 +68,7 @@ func (p *PgReplicationSlotsProbe) checkHasTotalCount(ctx context.Context, conn *
             AND table_name = 'pg_stat_replication_slots'
             AND column_name = 'total_count'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for total_count column: %w", err)

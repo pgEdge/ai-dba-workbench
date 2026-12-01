@@ -21,10 +21,10 @@
 // reads whose shape must not change. This package supplies the
 // complementary comment marker for those statements.
 //
-// Almost all tagged statements run against the datastore, but not
-// quite all: the collector also tags the database-list query in its
-// scheduler, which runs against each monitored server rather than
-// against the datastore.
+// Not every tagged statement runs against the datastore: the collector
+// also tags the statements it runs against monitored servers outside a
+// probe's main query, such as its database list, version and
+// capability checks, whose result shape WrapQuery would change.
 package sqlmarker
 
 import "strings"

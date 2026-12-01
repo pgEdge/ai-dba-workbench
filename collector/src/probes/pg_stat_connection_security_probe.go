@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -39,14 +41,14 @@ func (p *PgStatConnectionSecurityProbe) GetQuery() string {
 // checkGSSAPIAvailable checks if pg_stat_gssapi view exists (PG 12+)
 func (p *PgStatConnectionSecurityProbe) checkGSSAPIAvailable(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1
             FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_gssapi'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for pg_stat_gssapi view: %w", err)
@@ -58,7 +60,7 @@ func (p *PgStatConnectionSecurityProbe) checkGSSAPIAvailable(ctx context.Context
 // checkCredentialsDelegatedColumn checks if credentials_delegated column exists (PG 16+)
 func (p *PgStatConnectionSecurityProbe) checkCredentialsDelegatedColumn(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1
             FROM information_schema.columns
@@ -66,7 +68,7 @@ func (p *PgStatConnectionSecurityProbe) checkCredentialsDelegatedColumn(ctx cont
             AND table_name = 'pg_stat_gssapi'
             AND column_name = 'credentials_delegated'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for credentials_delegated column: %w", err)

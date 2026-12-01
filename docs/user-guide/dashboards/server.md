@@ -438,9 +438,9 @@ so each change returns the pane to its first page.
 The `Hide monitoring queries` toggle filters out the Workbench's own monitoring
 queries from the list. The toggle is on by default to focus on application
 queries. The toggle does not hide every Workbench query: the server's own
-queries against the datastore, the collector's probe configuration queries, and
-most of the alerter's datastore queries carry no marker, so those queries stay
-in the list, under the datastore database, with the toggle on.
+queries against the datastore and most of the alerter's datastore queries
+carry no marker, so those queries stay in the list, under the datastore
+database, with the toggle on.
 
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a

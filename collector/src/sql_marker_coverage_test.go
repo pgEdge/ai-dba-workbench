@@ -1,0 +1,381 @@
+/*-------------------------------------------------------------------------
+ *
+ * pgEdge AI DBA Workbench
+ *
+ * Copyright (c) 2025 - 2026, pgEdge, Inc.
+ * This software is released under The PostgreSQL License
+ *
+ *-------------------------------------------------------------------------
+ */
+
+package main
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The "Hide monitoring queries" toggle on the Top Queries panel can only
+// hide a statement that carries one of the two Workbench markers: the
+// probe alias that WrapQuery adds, or the comment that sqlmarker.Tag
+// adds. Every untagged statement the collector issues therefore shows up
+// in that panel as though it were the user's own workload, which is how
+// the capability checks of issue #912 leaked. The scanner below walks
+// the collector's source and fails on any Query, QueryRow or Exec call
+// whose SQL it cannot trace back to one of those two functions, so that
+// a new untagged statement is caught here rather than by a user.
+
+// sqlCallMethods are the pgx methods whose second argument is SQL.
+var sqlCallMethods = map[string]bool{
+	"Query":    true,
+	"QueryRow": true,
+	"Exec":     true,
+}
+
+// markerFuncs are the functions whose result carries a marker.
+var markerFuncs = map[string]bool{
+	"Tag":       true, // sqlmarker.Tag
+	"WrapQuery": true, // probes.WrapQuery
+}
+
+// untaggedSQLExemptFiles lists the source files, relative to
+// collector/src, whose statements are deliberately left untagged.
+var untaggedSQLExemptFiles = map[string]string{
+	// Schema migrations run once per upgrade, inside their own
+	// transaction, and are not recurring Workbench overhead.
+	"database/schema.go": "one-off schema migrations",
+	// The ColdFront setup statements run once at startup, and most are
+	// DDL built from identifiers that sqlmarker.Tag cannot safely be
+	// applied to without a per-statement review.
+	"database/coldfront_schema.go": "one-off ColdFront schema setup",
+	"database/coldfront_check.go":  "one-off ColdFront compatibility check",
+	"database/coldfront_insert.go": "one-off ColdFront helper installation",
+}
+
+// sqlScanPackage holds the parsed non-test files of one package, with
+// the package-level declarations needed to resolve an identifier or a
+// call to a local function.
+type sqlScanPackage struct {
+	fset  *token.FileSet
+	files map[string]*ast.File
+	vars  map[string]ast.Expr
+	funcs map[string]*ast.FuncDecl
+}
+
+// TestCollectorSQLIsTagged fails on any statement the collector issues
+// without a Workbench marker (issue #912).
+func TestCollectorSQLIsTagged(t *testing.T) {
+	t.Parallel()
+
+	// A renamed file would otherwise drop out of the exemption list
+	// unnoticed and leave a stale entry behind.
+	for file := range untaggedSQLExemptFiles {
+		if _, err := os.Stat(file); err != nil {
+			t.Errorf("exempt file %s: %v", file, err)
+		}
+	}
+
+	pkgs := parseSQLScanPackages(t, ".")
+	var problems []string
+	for _, pkg := range pkgs {
+		problems = append(problems, pkg.untaggedCalls()...)
+	}
+	sort.Strings(problems)
+	for _, p := range problems {
+		t.Errorf("untagged SQL: %s; wrap it in sqlmarker.Tag (or "+
+			"probes.WrapQuery for a probe's main query) so the "+
+			"\"Hide monitoring queries\" toggle can hide it", p)
+	}
+}
+
+// TestSQLMarkerScanner_Classification checks the scanner itself against
+// the shapes it must accept and reject, so that a change to it cannot
+// quietly turn the coverage test above into a no-op.
+func TestSQLMarkerScanner_Classification(t *testing.T) {
+	t.Parallel()
+
+	const src = `package fake
+
+import "github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
+var taggedVar = sqlmarker.Tag("SELECT 1")
+var plainVar = "SELECT 1"
+
+func taggedBuilder() string { return sqlmarker.Tag("SELECT 1") }
+func plainBuilder() string  { return "SELECT 1" }
+func mixedBuilder(b bool) string {
+	if b {
+		return sqlmarker.Tag("SELECT 1")
+	}
+	return "SELECT 2"
+}
+
+func use(c conn, param string) {
+	c.QueryRow(ctx, sqlmarker.Tag("SELECT 1"))     // ok: direct
+	c.QueryRow(ctx, WrapQuery("p", "SELECT 1"))    // ok: probe alias
+	c.QueryRow(ctx, taggedVar)                     // ok: package var
+	c.QueryRow(ctx, taggedBuilder())               // ok: local builder
+	local := sqlmarker.Tag("SELECT 1")
+	c.Query(ctx, local)                            // ok: local var
+	c.Exec(ctx, "SELECT 1")                        // bad: literal
+	c.Exec(ctx, plainVar)                          // bad: package var
+	c.Exec(ctx, plainBuilder())                    // bad: builder
+	c.Exec(ctx, mixedBuilder(true))                // bad: one plain return
+	q := "SELECT 1"
+	c.Query(ctx, q)                                // bad: local literal
+	c.Query(ctx, param)                            // bad: unresolvable
+	c.Query(ctx, "SELECT " + param)                // bad: concatenation
+	c.Other(ctx, "SELECT 1")                       // ignored: not SQL
+	c.Exec("only one argument")                    // ignored: no SQL arg
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "fake.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg := newSQLScanPackage(fset)
+	pkg.add("fake.go", f)
+
+	got := pkg.untaggedCalls()
+	var lines []string
+	for _, p := range got {
+		// Each problem reads "fake.go:<line> (<call>)"; keep the line.
+		lines = append(lines, strings.SplitN(p, " ", 2)[0])
+	}
+	// The calls the scanner must flag are the ones commented "bad".
+	var want []string
+	for _, cg := range f.Comments {
+		if strings.HasPrefix(cg.Text(), "bad:") {
+			want = append(want,
+				"fake.go:"+strconv.Itoa(fset.Position(cg.Pos()).Line))
+		}
+	}
+	if len(want) == 0 ||
+		strings.Join(lines, ",") != strings.Join(want, ",") {
+		t.Errorf("flagged %v, want %v\nproblems: %v", lines, want, got)
+	}
+}
+
+// parseSQLScanPackages parses every non-test Go file under root, grouped
+// by directory, skipping the exempt files.
+func parseSQLScanPackages(t *testing.T, root string) []*sqlScanPackage {
+	t.Helper()
+
+	byDir := map[string]*sqlScanPackage{}
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") ||
+			strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel := filepath.ToSlash(path)
+		if _, exempt := untaggedSQLExemptFiles[rel]; exempt {
+			return nil
+		}
+		f, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			return perr
+		}
+		dir := filepath.Dir(path)
+		pkg := byDir[dir]
+		if pkg == nil {
+			pkg = newSQLScanPackage(fset)
+			byDir[dir] = pkg
+		}
+		pkg.add(rel, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk collector source: %v", err)
+	}
+	if len(byDir) == 0 {
+		t.Fatal("found no collector source to scan")
+	}
+
+	dirs := make([]string, 0, len(byDir))
+	for d := range byDir {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	pkgs := make([]*sqlScanPackage, 0, len(dirs))
+	for _, d := range dirs {
+		pkgs = append(pkgs, byDir[d])
+	}
+	return pkgs
+}
+
+func newSQLScanPackage(fset *token.FileSet) *sqlScanPackage {
+	return &sqlScanPackage{
+		fset:  fset,
+		files: map[string]*ast.File{},
+		vars:  map[string]ast.Expr{},
+		funcs: map[string]*ast.FuncDecl{},
+	}
+}
+
+// add records a file and its package-level variables, constants and
+// functions. Methods are skipped: no SQL builder in the collector is a
+// method, and resolving one would need type information.
+func (p *sqlScanPackage) add(name string, f *ast.File) {
+	p.files[name] = f
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, n := range vs.Names {
+					if i < len(vs.Values) {
+						p.vars[n.Name] = vs.Values[i]
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				p.funcs[d.Name.Name] = d
+			}
+		}
+	}
+}
+
+// untaggedCalls returns "file:line (call)" for every SQL call in the
+// package whose statement cannot be shown to carry a marker.
+func (p *sqlScanPackage) untaggedCalls() []string {
+	names := make([]string, 0, len(p.files))
+	for n := range p.files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	var out []string
+	for _, name := range names {
+		ast.Inspect(p.files[name], func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 2 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !sqlCallMethods[sel.Sel.Name] {
+				return true
+			}
+			if !p.isTagged(call.Args[1], map[string]bool{}) {
+				pos := p.fset.Position(call.Pos())
+				out = append(out, name+":"+strconv.Itoa(pos.Line)+
+					" ("+sel.Sel.Name+")")
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// isTagged reports whether expr is SQL that carries a marker. seen
+// guards against a builder that, directly or not, returns itself.
+func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return p.isTagged(e.X, seen)
+	case *ast.CallExpr:
+		switch fn := e.Fun.(type) {
+		case *ast.SelectorExpr:
+			return markerFuncs[fn.Sel.Name]
+		case *ast.Ident:
+			if markerFuncs[fn.Name] {
+				return true
+			}
+			return p.builderIsTagged(fn.Name, seen)
+		}
+		return false
+	case *ast.Ident:
+		return p.identIsTagged(e, seen)
+	}
+	return false
+}
+
+// identIsTagged resolves a local variable through its declaring
+// assignment, or a package-level one through its declaration. Only the
+// declaring assignment is followed, which is how every collector call
+// site is written.
+func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool {
+	if id.Obj != nil {
+		switch decl := id.Obj.Decl.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range decl.Lhs {
+				l, ok := lhs.(*ast.Ident)
+				if ok && l.Name == id.Name && i < len(decl.Rhs) {
+					return p.isTagged(decl.Rhs[i], seen)
+				}
+			}
+			return false
+		case *ast.ValueSpec:
+			for i, n := range decl.Names {
+				if n.Name == id.Name && i < len(decl.Values) {
+					return p.isTagged(decl.Values[i], seen)
+				}
+			}
+			return false
+		case *ast.Field:
+			// A parameter: the scanner cannot see the callers.
+			return false
+		}
+	}
+	key := "var:" + id.Name
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	if v, ok := p.vars[id.Name]; ok {
+		return p.isTagged(v, seen)
+	}
+	return false
+}
+
+// builderIsTagged reports whether every return statement of the named
+// package-level function returns tagged SQL.
+func (p *sqlScanPackage) builderIsTagged(name string, seen map[string]bool) bool {
+	key := "func:" + name
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	fn, ok := p.funcs[name]
+	if !ok || fn.Body == nil {
+		return false
+	}
+	returns := 0
+	tagged := true
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		returns++
+		if len(ret.Results) == 0 || !p.isTagged(ret.Results[0], seen) {
+			tagged = false
+		}
+		return true
+	})
+	return returns > 0 && tagged
+}

@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lib/pq"
@@ -159,12 +161,12 @@ func (p *PgNodeRoleProbe) Execute(ctx context.Context, connectionName string, mo
 
 // getFundamentalStatus gets basic recovery status
 func (p *PgNodeRoleProbe) getFundamentalStatus(ctx context.Context, conn *pgxpool.Conn, info *NodeRoleInfo) error {
-	query := `
+	query := sqlmarker.Tag(`
         SELECT
             pg_is_in_recovery() as is_in_recovery,
             (SELECT timeline_id FROM pg_control_checkpoint()) as timeline_id,
             pg_postmaster_start_time() as postmaster_start_time
-    `
+    `)
 	row := conn.QueryRow(ctx, query)
 	return row.Scan(&info.IsInRecovery, &info.TimelineID, &info.PostmasterStartTime)
 }
@@ -175,13 +177,13 @@ func (p *PgNodeRoleProbe) getBinaryReplicationStatus(ctx context.Context, conn *
 	// pg_stat_replication shows BOTH physical and logical replication connections,
 	// so we must join with pg_replication_slots to filter out logical replication.
 	// Physical standbys either have no slot (streaming without slot) or a physical slot.
-	countQuery := `
+	countQuery := sqlmarker.Tag(`
         SELECT COUNT(*)
         FROM pg_stat_replication r
         LEFT JOIN pg_replication_slots s ON r.pid = s.active_pid
         WHERE r.state = 'streaming'
           AND (s.slot_type IS NULL OR s.slot_type = 'physical')
-    `
+    `)
 	row := conn.QueryRow(ctx, countQuery)
 	if err := row.Scan(&info.BinaryStandbyCount); err != nil {
 		return fmt.Errorf("failed to count standbys: %w", err)
@@ -192,7 +194,7 @@ func (p *PgNodeRoleProbe) getBinaryReplicationStatus(ctx context.Context, conn *
 	if info.IsInRecovery {
 		// Note: pg_stat_wal_receiver has flushed_lsn (synced to disk) and written_lsn (received)
 		// We use flushed_lsn as the "received" position since it's more reliable
-		receiverQuery := `
+		receiverQuery := sqlmarker.Tag(`
             SELECT
                 sender_host,
                 sender_port,
@@ -200,7 +202,7 @@ func (p *PgNodeRoleProbe) getBinaryReplicationStatus(ctx context.Context, conn *
                 (SELECT pg_last_wal_replay_lsn()::text)
             FROM pg_stat_wal_receiver
             LIMIT 1
-        `
+        `)
 		row := conn.QueryRow(ctx, receiverQuery)
 		err := row.Scan(&info.UpstreamHost, &info.UpstreamPort, &info.ReceivedLSN, &info.ReplayedLSN)
 		if err != nil {
@@ -219,25 +221,25 @@ func (p *PgNodeRoleProbe) getBinaryReplicationStatus(ctx context.Context, conn *
 // getLogicalReplicationStatus gets logical replication information
 func (p *PgNodeRoleProbe) getLogicalReplicationStatus(ctx context.Context, conn *pgxpool.Conn, info *NodeRoleInfo) error {
 	// Count publications
-	pubQuery := `SELECT COUNT(*) FROM pg_publication`
+	pubQuery := sqlmarker.Tag(`SELECT COUNT(*) FROM pg_publication`)
 	row := conn.QueryRow(ctx, pubQuery)
 	if err := row.Scan(&info.PublicationCount); err != nil {
 		return fmt.Errorf("failed to count publications: %w", err)
 	}
 
 	// Count subscriptions
-	subQuery := `SELECT COUNT(*) FROM pg_subscription`
+	subQuery := sqlmarker.Tag(`SELECT COUNT(*) FROM pg_subscription`)
 	row = conn.QueryRow(ctx, subQuery)
 	if err := row.Scan(&info.SubscriptionCount); err != nil {
 		return fmt.Errorf("failed to count subscriptions: %w", err)
 	}
 
 	// Count active subscriptions (those with active workers)
-	activeSubQuery := `
+	activeSubQuery := sqlmarker.Tag(`
         SELECT COUNT(DISTINCT subid)
         FROM pg_stat_subscription
         WHERE relid IS NULL AND pid IS NOT NULL
-    `
+    `)
 	row = conn.QueryRow(ctx, activeSubQuery)
 	if err := row.Scan(&info.ActiveSubscriptionCount); err != nil {
 		// May fail on older versions or if no subscriptions
@@ -245,11 +247,11 @@ func (p *PgNodeRoleProbe) getLogicalReplicationStatus(ctx context.Context, conn 
 	}
 
 	// Count active logical replication slots (indicates subscribers are connected)
-	logicalSlotQuery := `
+	logicalSlotQuery := sqlmarker.Tag(`
         SELECT COUNT(*)
         FROM pg_replication_slots
         WHERE slot_type = 'logical' AND active = true
-    `
+    `)
 	row = conn.QueryRow(ctx, logicalSlotQuery)
 	if err := row.Scan(&info.ActiveLogicalSlotCount); err != nil {
 		info.ActiveLogicalSlotCount = 0
@@ -259,9 +261,9 @@ func (p *PgNodeRoleProbe) getLogicalReplicationStatus(ctx context.Context, conn 
 	// For subscribers, extract publisher host/port from subscription conninfo
 	// We take the first subscription's connection info as the primary publisher
 	if info.SubscriptionCount > 0 {
-		pubConnQuery := `
+		pubConnQuery := sqlmarker.Tag(`
             SELECT subconninfo FROM pg_subscription LIMIT 1
-        `
+        `)
 		var conninfo string
 		row = conn.QueryRow(ctx, pubConnQuery)
 		if err := row.Scan(&conninfo); err == nil && conninfo != "" {
@@ -294,12 +296,12 @@ func (p *PgNodeRoleProbe) getSpockStatus(ctx context.Context, connectionName str
 	// Get local node info from Spock
 	// Note: spock.local_node only has node_id, node_name is in spock.node
 	// Cast node_id to bigint since OID type can't be scanned directly into int64
-	nodeQuery := `
+	nodeQuery := sqlmarker.Tag(`
         SELECT ln.node_id::bigint, n.node_name
         FROM spock.local_node ln
         JOIN spock.node n ON ln.node_id = n.node_id
         LIMIT 1
-    `
+    `)
 	row := conn.QueryRow(ctx, nodeQuery)
 	err = row.Scan(&info.SpockNodeID, &info.SpockNodeName)
 	if err != nil {
@@ -311,11 +313,11 @@ func (p *PgNodeRoleProbe) getSpockStatus(ctx context.Context, connectionName str
 	}
 
 	// Count active Spock subscriptions
-	subCountQuery := `
+	subCountQuery := sqlmarker.Tag(`
         SELECT COUNT(*)
         FROM spock.subscription
         WHERE sub_enabled = true
-    `
+    `)
 	row = conn.QueryRow(ctx, subCountQuery)
 	if err := row.Scan(&info.SpockSubscriptionCount); err != nil {
 		// May fail if subscription table doesn't exist

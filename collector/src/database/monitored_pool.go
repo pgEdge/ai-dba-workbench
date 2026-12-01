@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -92,7 +94,7 @@ func (m *MonitoredConnectionPoolManager) DetectAndCacheVersion(ctx context.Conte
 
 	// Query the server version
 	var serverVersion int
-	err := conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::int / 10000").Scan(&serverVersion)
+	err := conn.QueryRow(ctx, sqlmarker.Tag("SELECT current_setting('server_version_num')::int / 10000")).Scan(&serverVersion)
 	if err != nil {
 		return 0, fmt.Errorf("failed to detect PostgreSQL version: %w", err)
 	}

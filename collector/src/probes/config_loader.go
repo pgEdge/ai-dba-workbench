@@ -37,12 +37,12 @@ import (
 // disabled server-level row to stop the probe it is running, and a
 // disabled global row still names a probe that a server-level
 // override may enable (issue #811).
-const loadProbeConfigsQuery = `
+var loadProbeConfigsQuery = sqlmarker.Tag(`
         SELECT id, name, description, collection_interval_seconds, retention_days, is_enabled, connection_id
         FROM probe_configs
         WHERE scope IN ('global', 'server')
         ORDER BY COALESCE(connection_id, 0), name
-    `
+    `)
 
 // syncInheritedProbeConfigsQuery copies the effective parent settings
 // onto every server-level row that no user has overridden.
@@ -155,11 +155,11 @@ func LoadProbeConfigs(ctx context.Context, conn *pgxpool.Conn) (map[int][]ProbeC
 func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int, probeName string) (*ProbeConfig, error) {
 	// Step 1: Check for server-level config (scope='server' AND connection_id matches)
 	var config ProbeConfig
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT id, name, description, collection_interval_seconds, retention_days, is_enabled, connection_id
         FROM probe_configs
         WHERE scope = 'server' AND name = $1 AND connection_id = $2
-    `, probeName, connectionID).Scan(
+    `), probeName, connectionID).Scan(
 		&config.ID, &config.Name, &config.Description,
 		&config.CollectionIntervalSeconds, &config.RetentionDays, &config.IsEnabled,
 		&config.ConnectionID)
@@ -176,12 +176,12 @@ func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int
 	var parentConfig ProbeConfig
 	found := false
 
-	err = conn.QueryRow(ctx, `
+	err = conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT pc.id, pc.name, pc.description, pc.collection_interval_seconds, pc.retention_days, pc.is_enabled, pc.connection_id
         FROM probe_configs pc
         JOIN connections c ON c.cluster_id = pc.cluster_id
         WHERE pc.scope = 'cluster' AND c.id = $1 AND pc.name = $2
-    `, connectionID, probeName).Scan(
+    `), connectionID, probeName).Scan(
 		&parentConfig.ID, &parentConfig.Name, &parentConfig.Description,
 		&parentConfig.CollectionIntervalSeconds, &parentConfig.RetentionDays, &parentConfig.IsEnabled,
 		&parentConfig.ConnectionID)
@@ -194,13 +194,13 @@ func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int
 
 	// Step 3: Check for group-level config (via connection -> cluster -> group join)
 	if !found {
-		err = conn.QueryRow(ctx, `
+		err = conn.QueryRow(ctx, sqlmarker.Tag(`
             SELECT pc.id, pc.name, pc.description, pc.collection_interval_seconds, pc.retention_days, pc.is_enabled, pc.connection_id
             FROM probe_configs pc
             JOIN clusters cl ON cl.group_id = pc.group_id
             JOIN connections c ON c.cluster_id = cl.id
             WHERE pc.scope = 'group' AND c.id = $1 AND pc.name = $2
-        `, connectionID, probeName).Scan(
+        `), connectionID, probeName).Scan(
 			&parentConfig.ID, &parentConfig.Name, &parentConfig.Description,
 			&parentConfig.CollectionIntervalSeconds, &parentConfig.RetentionDays, &parentConfig.IsEnabled,
 			&parentConfig.ConnectionID)
@@ -214,11 +214,11 @@ func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int
 
 	// Step 4: Check for global config (scope='global' AND connection_id IS NULL)
 	if !found {
-		err = conn.QueryRow(ctx, `
+		err = conn.QueryRow(ctx, sqlmarker.Tag(`
             SELECT id, name, description, collection_interval_seconds, retention_days, is_enabled, connection_id
             FROM probe_configs
             WHERE scope = 'global' AND name = $1 AND connection_id IS NULL
-        `, probeName).Scan(
+        `), probeName).Scan(
 			&parentConfig.ID, &parentConfig.Name, &parentConfig.Description,
 			&parentConfig.CollectionIntervalSeconds, &parentConfig.RetentionDays, &parentConfig.IsEnabled,
 			&parentConfig.ConnectionID)
@@ -235,11 +235,11 @@ func EnsureProbeConfig(ctx context.Context, conn *pgxpool.Conn, connectionID int
 	interval, retention, description, isEnabled := resolveProbeConfigDefaults(probeName, &parentConfig, found)
 
 	// Insert a new server-level config for this connection
-	err = conn.QueryRow(ctx, `
+	err = conn.QueryRow(ctx, sqlmarker.Tag(`
         INSERT INTO probe_configs (name, description, collection_interval_seconds, retention_days, is_enabled, connection_id, scope)
         VALUES ($1, $2, $3, $4, $5, $6, 'server')
         RETURNING id, name, description, collection_interval_seconds, retention_days, is_enabled, connection_id
-    `, probeName, description, interval, retention, isEnabled, connectionID).Scan(
+    `), probeName, description, interval, retention, isEnabled, connectionID).Scan(
 		&config.ID, &config.Name, &config.Description,
 		&config.CollectionIntervalSeconds, &config.RetentionDays, &config.IsEnabled,
 		&config.ConnectionID)
@@ -384,11 +384,11 @@ func GetLastCollectionTime(ctx context.Context, conn *pgxpool.Conn, probeName st
 // Returns true if the extension exists, false otherwise
 func CheckExtensionExists(ctx context.Context, connectionName string, conn *pgxpool.Conn, extensionName string) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1 FROM pg_extension WHERE extname = $1
         )
-    `, extensionName).Scan(&exists)
+    `), extensionName).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("failed to check if extension %s exists: %w", extensionName, err)
 	}

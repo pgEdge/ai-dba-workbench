@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -39,7 +41,7 @@ func (p *PgStatSubscriptionProbe) GetQuery() string {
 // checkHasWorkerType checks if the pg_stat_subscription view has worker_type column (PG 16+)
 func (p *PgStatSubscriptionProbe) checkHasWorkerType(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var hasColumn bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1
             FROM information_schema.columns
@@ -47,7 +49,7 @@ func (p *PgStatSubscriptionProbe) checkHasWorkerType(ctx context.Context, conn *
               AND table_name = 'pg_stat_subscription'
               AND column_name = 'worker_type'
         )
-    `).Scan(&hasColumn)
+    `)).Scan(&hasColumn)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for worker_type column: %w", err)
@@ -59,14 +61,14 @@ func (p *PgStatSubscriptionProbe) checkHasWorkerType(ctx context.Context, conn *
 // checkStatSubscriptionStatsAvailable checks if pg_stat_subscription_stats view exists (PG15+)
 func (p *PgStatSubscriptionProbe) checkStatSubscriptionStatsAvailable(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1
             FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_subscription_stats'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for pg_stat_subscription_stats view: %w", err)

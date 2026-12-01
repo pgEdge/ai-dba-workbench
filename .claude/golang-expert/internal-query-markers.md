@@ -34,9 +34,9 @@ reads whose shape must not change:
 
 The server filters on both in `excludeWorkbenchQueriesClause` in
 `server/src/internal/api/perf_summary_handlers.go`. That clause is a
-compile-time constant built from `sqlmarker.Marker` and a local copy of
-the probe alias; the collector is a separate Go module, so the alias is
-duplicated rather than imported, and the two must be kept in step.
+compile-time constant built from `sqlmarker.Marker` and
+`sqlmarker.ProbeAlias`; both values live in `pkg/sqlmarker`, which the
+collector, server and alerter all import.
 
 The filter is deliberately per-statement. Excluding the whole datastore
 database was rejected: users legitimately run other tools against that
@@ -65,40 +65,62 @@ comment).
 
 ## Where the Tagging Lives
 
-Tag at chokepoints, never by hand-editing individual SQL literals. The
-current chokepoints are:
+Every recurring statement the collector issues must carry a marker,
+and `TestCollectorSQLIsTagged` in
+`collector/src/sql_marker_coverage_test.go` enforces it. The test
+parses the collector's non-test source and fails on any `Query`,
+`QueryRow` or `Exec` call whose SQL argument it cannot trace back to
+`sqlmarker.Tag` or `WrapQuery`, following a local variable through its
+declaring assignment, a package-level variable through its
+declaration, and a package-level builder function through every one of
+its `return` statements. A function parameter, a string concatenation
+or a bare literal fails. `TestSQLMarkerScanner_Classification` pins the
+scanner's own verdicts so that it cannot quietly become a no-op.
+
+The scanner exempts four files in `collector/src/database/`, listed in
+`untaggedSQLExemptFiles`: `schema.go` (one-off migrations) and the
+three ColdFront setup files `coldfront_schema.go`, `coldfront_check.go`
+and `coldfront_insert.go`. Add a file there only for statements that
+run once per startup or upgrade, never for recurring traffic.
+
+So a new collector statement is tagged either by wrapping its literal
+in `sqlmarker.Tag` where it is declared (`query := sqlmarker.Tag(...)`
+or a package-level `var`), or by building it through one of the
+existing chokepoints:
 
 - `buildMetricsInsert` in `collector/src/probes/storage.go`, through
   which every probe's bulk metric writes pass.
 - `HasDataChanged` in `collector/src/probes/change_tracking.go`, which
   tags the caller-supplied stored-snapshot query.
-- The partition maintenance statements in
-  `collector/src/probes/partition.go`: the `partitionExistsQuery` and
-  `partitionCandidatesQuery` variables, and the `createPartitionSQL`,
-  `dropPartitionSQL`, and `protectedPartitionsQuery` builders. See
-  `partitioning.md` for the identifier-quoting and suppression rules
-  those five carry.
-- `lastCollectionTimeQuery` in `collector/src/probes/config_loader.go`.
-- `probeAvailabilityUpsert` in
-  `collector/src/database/probe_availability.go`.
-- The connections statements in `collector/src/database/datastore.go`
-  (`monitoredConnectionsQuery`, `monitoredConnectionByIDQuery`,
-  `setConnectionErrorStatement`).
-- `databaseListQuery` in `collector/src/scheduler/scheduler.go`.
-- `queryTagged` in `alerter/src/internal/database/metric_queries.go`,
-  reached through the `Datastore.queryInternal` method, through which
-  every `metricRegistry` statement is executed; the registry holds over
-  a hundred SQL literals and tagging them individually would guarantee
-  the next addition went untagged. `queryTagged` takes a `rowQuerier`
-  interface rather than the pool so that the tagging can be asserted
-  with a fake, without a database.
+- The partition maintenance builders in
+  `collector/src/probes/partition.go`; see `partitioning.md` for the
+  identifier-quoting and suppression rules they carry.
 
-Probe queries that run against monitored databases must not be tagged
-with `ai_dba_wb_internal`; they already carry `ai_dba_wb_probe`.
+Tagging the literal turns a `const` into a `var`, which is harmless:
+`sqlmarker.Tag` runs once at package initialisation, or once per call
+for a local, and costs a short byte scan.
+
+The collector's capability checks against monitored databases
+(`CheckViewExists`, `CheckExtensionExists`, the per-probe view and
+column checks, `pg_is_in_recovery()`, `current_database()`, the version
+query in `DetectAndCacheVersion`, the connectivity `SELECT 1`) and the
+`pg_node_role` probe's counts all carry `ai_dba_wb_internal`, because
+their result shape must not change and `WrapQuery` would add a column
+(issue #912). A probe's main collection query uses `WrapQuery` and so
+carries `ai_dba_wb_probe` instead; do not tag it with both.
+
+In the alerter, `queryTagged` in
+`alerter/src/internal/database/metric_queries.go`, reached through the
+`Datastore.queryInternal` method, executes every `metricRegistry`
+statement; the registry holds over a hundred SQL literals and tagging
+them individually would guarantee the next addition went untagged.
+`queryTagged` takes a `rowQuerier` interface rather than the pool so
+that the tagging can be asserted with a fake, without a database. The
+alerter has no source scanner.
 
 ## Still Untagged
 
-Three classes of Workbench traffic remain untagged and therefore still
+Two classes of Workbench traffic remain untagged and therefore still
 appear in the Top Queries panel with the toggle on; do not describe the
 tagging as complete:
 
@@ -106,11 +128,6 @@ tagging as complete:
   conversations, timeline, and the API handlers generally). It needs a
   sweep across many handler-level chokepoints and is tracked
   separately from issue #364.
-- The collector's `probe_configs` resolution path, namely
-  `LoadProbeConfigs` and `EnsureProbeConfig` in
-  `collector/src/probes/config_loader.go`. Note that
-  `lastCollectionTimeQuery`, in that same file, *is* tagged, so the
-  file is a mixture.
 - Most of the alerter's datastore traffic. Only `GetClusterPeers` and
   `GetConnectionsWithExtension` (#409) run through `queryInternal`; the
   direct `pool.Query`, `QueryRow` and `Exec` sites across

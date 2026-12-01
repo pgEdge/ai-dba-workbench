@@ -552,7 +552,7 @@ database analysis. The following table describes the LLM proxy options:
 | `gemini_api_key_file` | string | | Gemini key path |
 | `ollama_url` | string | `http://localhost:11434` | Ollama URL |
 | `max_tokens` | int | `4096` | Max output tokens per response |
-| `temperature` | float | `0.7` | Sampling temperature; `0` is honored |
+| `temperature` | float | unset (provider default) | Sampling temperature; `0` is honored |
 | `max_iterations` | int | `50` | Max tool-call iterations |
 | `compact_tool_descriptions` | string | `auto` | Tool description mode |
 | `timeout_seconds` | int | `120` | LLM HTTP request timeout |
@@ -574,12 +574,19 @@ database analysis. The following table describes the LLM proxy options:
 
 ### Using the `temperature` Property
 
+The server sends a sampling temperature only when the configuration file sets
+the `temperature` option; otherwise each request omits the parameter and the
+provider's default applies. The setting covers the chat proxy, the AI
+Overview, the server analysis and alert reasoning. An explicit `0` is sent
+as-is; a negative value is treated as unset.
+
 Some models accept only their own default temperature; these models include
 `claude-sonnet-5`, the default model, and OpenAI's GPT-6 models. When a model
-rejects the configured `temperature`, the server resends the request without
+rejects a configured `temperature`, the server resends the request without
 the setting and omits the setting from later requests. The model's own default
 then applies, so the `temperature` option has no effect, and the server does
-not log the change.
+not log the change. Leave the option unset for these models to avoid the
+rejected first request.
 
 ### Using the `max_tokens` Property
 

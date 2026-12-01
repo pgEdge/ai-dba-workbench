@@ -341,14 +341,11 @@ func (c *Config) AnalysisMaxTokens() int {
 // divergence impossible: a caller cannot pass a different budget. Callers
 // that must also stamp the budget onto their pgllm.ChatRequest read the
 // same value from AnalysisMaxTokens, so request and client stay in step.
-// Temperature remains a parameter because the two paths legitimately tune
-// it per prompt.
 //
-// Unlike providerOptions (which serves the streaming gateway, applies the
-// operator-configured MaxTokens only when positive and applies Temperature
-// whenever it is set, including an explicit 0), the analysis path always
-// sets both: the resolved max-tokens is positive by construction and the
-// callers supply positive temperature constants. The
+// Temperature follows providerOptions: c.Temperature is applied only when
+// set (an explicit 0 included) and otherwise omitted, because some models
+// reject any temperature. Unlike providerOptions, max-tokens is always
+// set, since the resolved budget is positive by construction. The
 // caller is responsible for guarding a nil *Config or an empty Provider
 // before calling; this method assumes c is non-nil.
 //
@@ -356,7 +353,7 @@ func (c *Config) AnalysisMaxTokens() int {
 // so a header misconfiguration never blocks analysis. The returned Options
 // still needs pgllm.NewClient(c.Provider, opts) at the call site so each
 // caller keeps its own client-construction error logging.
-func (c *Config) BuildClientOptions(temperature float64) pgllm.Options {
+func (c *Config) BuildClientOptions() pgllm.Options {
 	var apiKey, baseURL string
 	switch c.Provider {
 	case "anthropic":
@@ -381,7 +378,9 @@ func (c *Config) BuildClientOptions(temperature float64) pgllm.Options {
 		BaseURL:       baseURL,
 		CustomHeaders: headers,
 		MaxTokens:     pgllm.Int(c.AnalysisMaxTokens()),
-		Temperature:   pgllm.Float(temperature),
+	}
+	if c.Temperature != nil {
+		opts.Temperature = pgllm.Float(*c.Temperature)
 	}
 	if c.LLMConfig != nil && c.LLMConfig.TimeoutSeconds > 0 {
 		opts.RequestTimeout = time.Duration(c.LLMConfig.TimeoutSeconds) * time.Second

@@ -1044,6 +1044,56 @@ func TestGenerateSummaryFromPrompt_MaxTokensHonorsConfig(t *testing.T) {
 	}
 }
 
+// TestGenerateSummaryFromPrompt_Temperature verifies that the overview
+// sends the configured temperature, an explicit 0 included, and omits it
+// when none is set so models that reject temperature are not sent one.
+func TestGenerateSummaryFromPrompt_Temperature(t *testing.T) {
+	tests := []struct {
+		name string
+		temp *float64
+	}{
+		{"unset is omitted", nil},
+		{"explicit zero is sent", pgllm.Float(0)},
+		{"explicit value is sent", pgllm.Float(0.4)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(body, &payload); err != nil {
+					t.Errorf("failed to decode request body: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+				}`))
+			}))
+			defer srv.Close()
+
+			g := NewGenerator(nil, &llmproxy.Config{
+				Provider:      "openai",
+				Model:         "gpt-4o",
+				OpenAIAPIKey:  "test-key",
+				OpenAIBaseURL: srv.URL,
+				Temperature:   tc.temp,
+			})
+
+			if _, err := g.generateSummaryFromPrompt(context.Background(), "system", "data"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got, present := payload["temperature"]
+			switch {
+			case tc.temp == nil && present:
+				t.Errorf("request carried temperature %v, want none", got)
+			case tc.temp != nil && got != *tc.temp:
+				t.Errorf("request temperature = %v (present %v), want %v", got, present, *tc.temp)
+			}
+		})
+	}
+}
+
 // TestGenerateSummaryFromPrompt_NoTextContentIsError verifies that a
 // response carrying no usable text (the shape a reasoning model produces
 // when its thinking consumes the whole output budget) surfaces as an

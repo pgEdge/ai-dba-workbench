@@ -19,7 +19,6 @@ import (
 	"os"
 	"time"
 
-	pgllm "github.com/pgEdge/pgedge-go-llm-lib/llm"
 	"github.com/pgedge/ai-workbench/server/internal/api"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/compactor"
@@ -604,9 +603,9 @@ func handleCapabilities(aiEnabled bool, maxIterations int,
 
 // newLLMProxyConfig builds the llmproxy configuration shared by the chat
 // proxy, the AI overview generator and the server info analysis from the
-// operator's llm settings. Temperature is always resolved through
+// operator's llm settings. Temperature is resolved through
 // LLMConfig.Temperature so that an explicit 0 reaches the provider and an
-// unset value falls back to the default. Callers add any path-specific
+// unset value is omitted from requests. Callers add any path-specific
 // fields, such as the memory and auth stores, to the returned value.
 func newLLMProxyConfig(llm *config.LLMConfig) *llmproxy.Config {
 	return &llmproxy.Config{
@@ -620,7 +619,7 @@ func newLLMProxyConfig(llm *config.LLMConfig) *llmproxy.Config {
 		GeminiBaseURL:          llm.GeminiBaseURL,
 		OllamaURL:              llm.OllamaURL,
 		MaxTokens:              llm.MaxTokens,
-		Temperature:            pgllm.Float(llm.Temperature()),
+		Temperature:            llm.Temperature(),
 		UseCompactDescriptions: llm.UseCompactDescriptions(),
 		LLMConfig:              llm,
 		RequestSettings:        llm.RequestSettings,

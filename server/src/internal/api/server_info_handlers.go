@@ -30,9 +30,6 @@ import (
 // aiAnalysisCacheTTL is how long AI database analysis is cached.
 const aiAnalysisCacheTTL = 5 * time.Minute
 
-// llmAnalysisTemperature controls response creativity for analysis.
-const llmAnalysisTemperature = 0.3
-
 // aiAnalysisUnusableMessage is returned to the client when the model
 // produced no usable analysis text. It names the actionable cause: a
 // reasoning model that spent its whole output budget on thinking tokens.
@@ -730,7 +727,6 @@ func (h *ServerInfoHandler) getAIAnalysis(
 		Messages:     []pgllm.Message{pgllm.UserText(prompt)},
 		SystemPrompt: "",
 		MaxTokens:    pgllm.Int(h.llmConfig.AnalysisMaxTokens()),
-		Temperature:  pgllm.Float(llmAnalysisTemperature),
 	})
 	if err != nil {
 		log.Printf("[ERROR] AI analysis failed for connection %d: %v",
@@ -893,7 +889,7 @@ func (h *ServerInfoHandler) createLLMClient() (pgllm.Client, error) {
 	// and the timeout-only-when-positive rule live in the shared llmproxy
 	// helper so the overview and server-info analysis paths stay in
 	// lock-step.
-	opts := h.llmConfig.BuildClientOptions(llmAnalysisTemperature)
+	opts := h.llmConfig.BuildClientOptions()
 
 	client, err := pgllm.NewClient(provider, opts)
 	if err != nil {

@@ -505,9 +505,11 @@ llm:
   # Default: 50
   max_iterations: 50
 
-  # Temperature for sampling; 0 requests the most deterministic output
-  # Default: 0.7
-  temperature: 0.7
+  # Temperature for sampling; 0 requests the most deterministic output.
+  # Sent only when set; models that reject temperature (for example,
+  # claude-sonnet-5) need it left unset.
+  # Default: unset (provider default)
+  # temperature: 0.7
 
   # HTTP client timeout for LLM requests, in seconds.
   # The default of 120 seconds suits most hosted providers. Increase

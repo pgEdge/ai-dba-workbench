@@ -1253,9 +1253,8 @@ func TestProviderOptions_NoLLMConfig(t *testing.T) {
 
 // TestBuildClientOptions_ProviderCredentialSelection verifies that each
 // provider branch selects the matching API key and base URL, that unknown
-// providers select neither, and that the configured max-tokens and the
-// caller-supplied temperature are always applied along with the shared
-// model.
+// providers select neither, and that the configured max-tokens is always
+// applied along with the shared model.
 func TestBuildClientOptions_ProviderCredentialSelection(t *testing.T) {
 	cfg := &Config{
 		Model:            "shared-model",
@@ -1284,7 +1283,7 @@ func TestBuildClientOptions_ProviderCredentialSelection(t *testing.T) {
 		t.Run(tc.provider, func(t *testing.T) {
 			cfg.Provider = tc.provider
 			cfg.MaxTokens = 1234
-			opts := cfg.BuildClientOptions(0.25)
+			opts := cfg.BuildClientOptions()
 			if opts.APIKey != tc.wantAPIKey {
 				t.Errorf("APIKey: got %q, want %q", opts.APIKey, tc.wantAPIKey)
 			}
@@ -1297,8 +1296,32 @@ func TestBuildClientOptions_ProviderCredentialSelection(t *testing.T) {
 			if opts.MaxTokens == nil || *opts.MaxTokens != 1234 {
 				t.Errorf("MaxTokens: got %v, want 1234", opts.MaxTokens)
 			}
-			if opts.Temperature == nil || *opts.Temperature != 0.25 {
-				t.Errorf("Temperature: got %v, want 0.25", opts.Temperature)
+		})
+	}
+}
+
+// TestBuildClientOptions_Temperature verifies that the analysis clients
+// send a temperature only when one is configured, an explicit 0
+// included, so models that reject temperature are not sent one.
+func TestBuildClientOptions_Temperature(t *testing.T) {
+	tests := []struct {
+		name string
+		temp *float64
+		want *float64
+	}{
+		{name: "unset is omitted", temp: nil, want: nil},
+		{name: "explicit zero is sent", temp: pgllm.Float(0), want: pgllm.Float(0)},
+		{name: "non-zero is sent", temp: pgllm.Float(0.4), want: pgllm.Float(0.4)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Provider: "anthropic", Model: "m", Temperature: tt.temp}
+			opts := cfg.BuildClientOptions()
+			switch {
+			case tt.want == nil && opts.Temperature != nil:
+				t.Errorf("expected nil Temperature, got %v", *opts.Temperature)
+			case tt.want != nil && (opts.Temperature == nil || *opts.Temperature != *tt.want):
+				t.Errorf("expected Temperature %v, got %v", *tt.want, opts.Temperature)
 			}
 		})
 	}
@@ -1317,7 +1340,7 @@ func TestBuildClientOptions_TimeoutAndHeaders(t *testing.T) {
 			AnthropicCustomHeaders: map[string]string{"X-Test": "value"},
 		},
 	}
-	opts := cfg.BuildClientOptions(0.5)
+	opts := cfg.BuildClientOptions()
 	if opts.RequestTimeout.Seconds() != 45 {
 		t.Errorf("RequestTimeout: got %v, want 45s", opts.RequestTimeout)
 	}
@@ -1376,7 +1399,7 @@ llm:
 	for _, provider := range []string{"anthropic", "openai", "gemini", "ollama"} {
 		t.Run(provider, func(t *testing.T) {
 			llmCfg := &Config{Provider: provider, Model: "m", LLMConfig: &cfg.LLM}
-			got := llmCfg.BuildClientOptions(0.5).CustomHeaders
+			got := llmCfg.BuildClientOptions().CustomHeaders
 			want := map[string]string{
 				"X-Global":        "global-value",
 				"X-Gateway-Token": "token-from-file",
@@ -1396,11 +1419,11 @@ llm:
 }
 
 // TestBuildClientOptions_NoLLMConfig verifies the nil-LLMConfig guard: no
-// headers are loaded and no timeout is applied, while the caller-supplied
-// the fallback max-tokens and the caller's temperature are still set.
+// headers are loaded and no timeout is applied, while the fallback
+// max-tokens is still set and no temperature is.
 func TestBuildClientOptions_NoLLMConfig(t *testing.T) {
 	cfg := &Config{Provider: "openai", Model: "m", OpenAIAPIKey: "k"}
-	opts := cfg.BuildClientOptions(0.1)
+	opts := cfg.BuildClientOptions()
 	if opts.CustomHeaders != nil {
 		t.Errorf("expected nil headers with no LLMConfig, got %v", opts.CustomHeaders)
 	}
@@ -1410,8 +1433,8 @@ func TestBuildClientOptions_NoLLMConfig(t *testing.T) {
 	if opts.MaxTokens == nil || *opts.MaxTokens != DefaultAnalysisMaxTokens {
 		t.Errorf("MaxTokens: got %v, want %d", opts.MaxTokens, DefaultAnalysisMaxTokens)
 	}
-	if opts.Temperature == nil || *opts.Temperature != 0.1 {
-		t.Errorf("Temperature: got %v, want 0.1", opts.Temperature)
+	if opts.Temperature != nil {
+		t.Errorf("Temperature: got %v, want unset", *opts.Temperature)
 	}
 }
 
@@ -1429,7 +1452,7 @@ func TestBuildClientOptions_HeaderLoadErrorTreatedAsNoHeaders(t *testing.T) {
 			},
 		},
 	}
-	opts := cfg.BuildClientOptions(0.2)
+	opts := cfg.BuildClientOptions()
 	if opts.CustomHeaders != nil {
 		t.Errorf("expected nil headers when header loading fails, got %v", opts.CustomHeaders)
 	}
@@ -1448,7 +1471,7 @@ func TestBuildClientOptions_ZeroTimeoutNotApplied(t *testing.T) {
 		AnthropicAPIKey: "k",
 		LLMConfig:       &config.LLMConfig{TimeoutSeconds: 0},
 	}
-	opts := cfg.BuildClientOptions(0.2)
+	opts := cfg.BuildClientOptions()
 	if opts.RequestTimeout != 0 {
 		t.Errorf("expected zero timeout when TimeoutSeconds=0, got %v", opts.RequestTimeout)
 	}
@@ -1523,7 +1546,7 @@ func TestBuildClientOptions_MaxTokensResolution(t *testing.T) {
 				OpenAIAPIKey: "k",
 				MaxTokens:    tc.maxTokens,
 			}
-			opts := cfg.BuildClientOptions(0.3)
+			opts := cfg.BuildClientOptions()
 			if opts.MaxTokens == nil || *opts.MaxTokens != tc.want {
 				t.Errorf("MaxTokens: got %v, want %d", opts.MaxTokens, tc.want)
 			}
@@ -1709,14 +1732,14 @@ func TestProviderOptions_RequestSettings(t *testing.T) {
 // clients get the same request settings as the chat proxy.
 func TestBuildClientOptions_RequestSettings(t *testing.T) {
 	cfg := &Config{Provider: "openai", Model: "m", OpenAIAPIKey: "k", RequestSettings: testRequestSettings()}
-	assertRequestSettingsApplied(t, cfg.BuildClientOptions(0.1))
+	assertRequestSettingsApplied(t, cfg.BuildClientOptions())
 }
 
 // TestBuildClientOptions_NoRequestSettings verifies that an unset
 // configuration leaves the request settings at the library's defaults.
 func TestBuildClientOptions_NoRequestSettings(t *testing.T) {
 	cfg := &Config{Provider: "openai", Model: "m", OpenAIAPIKey: "k"}
-	opts := cfg.BuildClientOptions(0.1)
+	opts := cfg.BuildClientOptions()
 	if opts.ReasoningEffort != "" || opts.PromptCaching != "" || opts.ExtraBody != nil {
 		t.Errorf("expected unset request settings, got effort=%q caching=%q extra=%v",
 			opts.ReasoningEffort, opts.PromptCaching, opts.ExtraBody)

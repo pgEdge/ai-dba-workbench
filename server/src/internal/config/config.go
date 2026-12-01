@@ -677,10 +677,9 @@ type LLMConfig struct {
 	MaxTokens           int    `yaml:"max_tokens"`             // Maximum tokens for LLM response (default: 4096)
 	MaxIterations       int    `yaml:"max_iterations"`         // Maximum agentic loop iterations (default: 50)
 	// TemperaturePtr is the raw configured sampling temperature; nil
-	// means the setting was omitted from the config file. An explicit 0
-	// is kept and requests deterministic output. Use Temperature()
-	// to read the effective value, which applies the 0.7 default when
-	// this is nil or negative.
+	// means the setting was omitted, and no temperature is sent so the
+	// provider's default applies. An explicit 0 is kept. Use
+	// Temperature() to read the effective value.
 	TemperaturePtr          *float64 `yaml:"temperature"`
 	TimeoutSeconds          int      `yaml:"timeout_seconds"`           // HTTP client timeout for LLM requests in seconds (default: 120)
 	CompactToolDescriptions string   `yaml:"compact_tool_descriptions"` // "auto" (default), "true", or "false"
@@ -770,24 +769,22 @@ func (c OverviewRateLimitConfig) RefreshIntervalSeconds() int {
 	return *c.RefreshIntervalSecondsPtr
 }
 
-// DefaultLLMTemperature is the sampling temperature used when
-// llm.temperature is not configured.
-const DefaultLLMTemperature = 0.7
-
 // DefaultLLMPromptCaching is the llm.prompt_caching value used when the
 // setting is not configured. Only Anthropic acts on it; an explicit off
 // disables caching.
 const DefaultLLMPromptCaching = "auto"
 
-// Temperature returns the effective LLM sampling temperature,
-// defaulting to DefaultLLMTemperature when the setting was not
-// configured or was given a negative value, which no provider accepts.
-// An explicit 0 is returned as-is. A nil receiver yields the default.
-func (c *LLMConfig) Temperature() float64 {
+// Temperature returns the configured LLM sampling temperature, or nil
+// when none was configured so that requests omit it. Some models reject
+// any temperature, so one is sent only when the operator asks for it.
+// A negative value, which no provider accepts, is treated as unset; an
+// explicit 0 is kept. The result is a copy, safe to hand to a client.
+func (c *LLMConfig) Temperature() *float64 {
 	if c == nil || c.TemperaturePtr == nil || *c.TemperaturePtr < 0 {
-		return DefaultLLMTemperature
+		return nil
 	}
-	return *c.TemperaturePtr
+	t := *c.TemperaturePtr
+	return &t
 }
 
 // UseCompactDescriptions resolves the compact_tool_descriptions setting
@@ -1075,8 +1072,7 @@ func defaultConfig() *Config {
 			OllamaURL:       "http://localhost:11434", // Default Ollama URL
 			MaxTokens:       4096,                     // Default max tokens
 			MaxIterations:   50,                       // Default max agentic loop iterations
-			TemperaturePtr:  float64Ptr(DefaultLLMTemperature),
-			TimeoutSeconds:  120, // Default HTTP client timeout in seconds
+			TimeoutSeconds:  120,                      // Default HTTP client timeout in seconds
 			RequestSettings: llmsettings.Settings{PromptCaching: DefaultLLMPromptCaching},
 		},
 		Knowledgebase: KnowledgebaseConfig{

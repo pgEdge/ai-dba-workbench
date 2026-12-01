@@ -49,6 +49,9 @@ const (
 	// UserInfoPath is the path for the user info endpoint (bypasses auth to return auth status)
 	UserInfoPath = "/api/v1/user/info"
 
+	// LoginPath is the local login endpoint, which issues the session cookie
+	LoginPath = "/api/v1/auth/login"
+
 	// LLM provider endpoints (bypasses auth to allow login page to show provider options)
 	LLMProvidersPath = "/api/v1/llm/providers"
 	LLMModelsPath    = "/api/v1/llm/models"
@@ -61,7 +64,7 @@ const (
 var publicPaths = map[string]struct{}{
 	HealthCheckPath:              {},
 	UserInfoPath:                 {},
-	"/api/v1/auth/login":         {},
+	LoginPath:                    {},
 	"/api/v1/auth/logout":        {},
 	"/api/v1/auth/oidc/start":    {},
 	"/api/v1/auth/oidc/callback": {},

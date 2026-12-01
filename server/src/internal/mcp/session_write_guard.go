@@ -19,25 +19,26 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 )
 
 // sessionWriteGuard refuses a state-changing request whose credential is
-// the session cookie unless the browser places it on the client's own
-// origin and any body it carries is JSON. A browser attaches the cookie
-// to a same-site request another page starts, and only a non-JSON
-// Content-Type lets that page skip the CORS preflight, so both checks
-// are needed. Requests authenticated by an Authorization header, which
-// no page can add without a preflight, pass untouched, as does the MCP
-// endpoint, which mcpOriginMiddleware guards.
+// the session cookie, or which asks for one at the login endpoint, unless
+// the browser places it on the client's own origin and any body it
+// carries is JSON. A browser attaches the cookie to a same-site request
+// another page starts, and only a non-JSON Content-Type lets that page
+// skip the CORS preflight, so both checks are needed. Requests
+// authenticated by an Authorization header, which no page can add
+// without a preflight, pass untouched.
 func sessionWriteGuard(allowedOrigin string) func(http.Handler) http.Handler {
 	allowed := normalizeOrigin(allowedOrigin)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == mcpEndpointPath || isSafeMethod(r.Method) ||
-				!auth.CredentialFromCookie(r) {
+			if isSafeMethod(r.Method) || (!auth.CredentialFromCookie(r) &&
+				path.Clean(r.URL.Path) != auth.LoginPath) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -84,6 +85,8 @@ func sameOriginRequest(r *http.Request, configured, normalized string) bool {
 		}
 		return false
 	}
+	// Neither header: a non-browser client, since every browser since
+	// 2020 sends Origin on a POST.
 	if _, present := r.Header["Origin"]; !present {
 		return true
 	}
@@ -92,10 +95,12 @@ func sameOriginRequest(r *http.Request, configured, normalized string) bool {
 }
 
 // originConfigured reports whether the request carries an Origin that
-// matches the configured CORS origin.
+// matches the configured CORS origin. A wildcard matches nothing here:
+// it is accepted only with authentication off, where there is no
+// session to protect.
 func originConfigured(h http.Header, configured, normalized string) bool {
 	_, present := h["Origin"]
-	return present && originAllowed(h, configured, normalized)
+	return present && configured != "*" && originAllowed(h, configured, normalized)
 }
 
 // originIsRequestOwn reports whether the Origin header names the origin

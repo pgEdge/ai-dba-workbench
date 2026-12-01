@@ -63,7 +63,8 @@ func TestSessionWriteGuard(t *testing.T) {
 		{name: "cross-site with Origin equal to cors_origin", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": guardCORSOrigin}, corsOrigin: guardCORSOrigin, want: http.StatusOK},
 		{name: "cross-site", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example.net"}, corsOrigin: guardCORSOrigin, want: http.StatusForbidden},
 		{name: "cross-site, no cors_origin", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example.net"}, want: http.StatusForbidden},
-		{name: "same-site, wildcard cors_origin", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "same-site", "Origin": "https://any.example.net"}, corsOrigin: "*", want: http.StatusOK},
+		{name: "same-site, wildcard cors_origin matches nothing", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "same-site", "Origin": "https://any.example.net"}, corsOrigin: "*", want: http.StatusForbidden},
+		{name: "no metadata, wildcard cors_origin matches nothing", cookie: true, host: "dba.internal:8080", headers: map[string]string{"Origin": "https://any.example.net"}, corsOrigin: "*", want: http.StatusForbidden},
 		{name: "Sec-Fetch-Site none", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "none"}, want: http.StatusOK},
 		{name: "same-origin wins over a foreign Origin", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "http://proxy.internal:5173"}, want: http.StatusOK},
 		{name: "unknown Sec-Fetch-Site", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "Same-Origin"}, want: http.StatusForbidden},
@@ -79,6 +80,8 @@ func TestSessionWriteGuard(t *testing.T) {
 		{name: "no metadata, Origin with other scheme than TLS", cookie: true, host: "dba.internal", tls: true, headers: map[string]string{"Origin": "http://dba.internal"}, want: http.StatusForbidden},
 		{name: "no metadata, Origin matches TLS Host", cookie: true, host: "dba.internal", tls: true, headers: map[string]string{"Origin": "https://dba.internal"}, want: http.StatusOK},
 		{name: "no metadata, Origin matches forwarded host and proto", cookie: true, host: "backend:8080", headers: map[string]string{"Origin": "https://dba.example.com", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "dba.example.com, backend"}, want: http.StatusOK},
+		{name: "no metadata, proxy drops the port from Host", cookie: true, host: "dba.internal", headers: map[string]string{"Origin": "http://dba.internal:8080"}, want: http.StatusForbidden},
+		{name: "no metadata, proxy forwards the host with its port", cookie: true, host: "dba.internal", headers: map[string]string{"Origin": "http://dba.internal:8080", "X-Forwarded-Host": "dba.internal:8080"}, want: http.StatusOK},
 		{name: "no metadata, Origin scheme differs from forwarded proto", cookie: true, host: "dba.example.com", headers: map[string]string{"Origin": "http://dba.example.com", "X-Forwarded-Proto": "https"}, want: http.StatusForbidden},
 
 		// Requests the guard leaves alone.
@@ -88,7 +91,23 @@ func TestSessionWriteGuard(t *testing.T) {
 		{name: "GET with cookie cross-site", method: http.MethodGet, cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example.net"}, want: http.StatusOK},
 		{name: "HEAD with cookie cross-site", method: http.MethodHead, cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusOK},
 		{name: "OPTIONS with cookie cross-site", method: http.MethodOptions, cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusOK},
-		{name: "MCP endpoint is left to its own check", path: mcpEndpointPath, cookie: true, contentType: "text/plain", body: jsonBody, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusOK},
+
+		// Every path is guarded; none can be spelt to slip past.
+		{name: "MCP endpoint, cookie cross-site", path: mcpEndpointPath, cookie: true, contentType: "application/json", body: jsonBody, headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example.net"}, want: http.StatusForbidden},
+		{name: "MCP endpoint with trailing slash", path: "/mcp/v1/", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "same-site"}, want: http.StatusForbidden},
+		{name: "MCP endpoint with encoded slash", path: "/mcp%2Fv1", cookie: true, contentType: "text/plain", body: jsonBody, headers: sameOrigin, want: http.StatusUnsupportedMediaType},
+		{name: "uncleaned API path", path: "/api/v1//rbac/../rbac/users", cookie: true, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusForbidden},
+		{name: "MCP endpoint, bearer cross-site", path: mcpEndpointPath, bearer: true, contentType: "application/json", body: jsonBody, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusOK},
+
+		// The login endpoint is guarded without a credential.
+		{name: "login, same-site text/plain", path: "/api/v1/auth/login", contentType: "text/plain", body: jsonBody, headers: map[string]string{"Sec-Fetch-Site": "same-site", "Origin": "http://dba.example.com:8080"}, corsOrigin: guardCORSOrigin, want: http.StatusForbidden},
+		{name: "login, same-origin text/plain", path: "/api/v1/auth/login", contentType: "text/plain", body: jsonBody, headers: sameOrigin, want: http.StatusUnsupportedMediaType},
+		{name: "login, curl without Content-Type", path: "/api/v1/auth/login", body: jsonBody, want: http.StatusUnsupportedMediaType},
+		{name: "login, same-origin JSON", path: "/api/v1/auth/login", contentType: "application/json", body: jsonBody, headers: sameOrigin, want: http.StatusOK},
+		{name: "login, curl JSON", path: "/api/v1/auth/login", contentType: "application/json", body: jsonBody, want: http.StatusOK},
+		{name: "login, uncleaned path", path: "/api/v1//auth/login/", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusForbidden},
+		{name: "login, bearer header", path: "/api/v1/auth/login", bearer: true, contentType: "text/plain", body: jsonBody, want: http.StatusUnsupportedMediaType},
+		{name: "logout without cookie is left alone", path: "/api/v1/auth/logout", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusOK},
 	}
 
 	for _, tt := range tests {

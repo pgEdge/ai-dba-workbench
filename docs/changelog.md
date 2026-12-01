@@ -316,12 +316,20 @@ project adheres to
 
 ### Security
 
-- Cookie-authenticated REST write requests (any method other than
-  `GET`, `HEAD` or `OPTIONS`) now require the browser to mark them as
-  coming from the web client's own origin or the configured
-  `http.cors_origin`, and refuse a request body whose `Content-Type`
-  is not `application/json` with HTTP 415. Requests that authenticate
-  with an `Authorization: Bearer` token are unaffected.
+- Cookie-authenticated write requests (any method other than `GET`,
+  `HEAD` or `OPTIONS`) to the REST API and the MCP endpoint, and every
+  request to `POST /api/v1/auth/login`, now require the browser to
+  mark them as coming from the web client's own origin or the
+  configured `http.cors_origin` (HTTP 403 otherwise), and refuse a
+  request body whose `Content-Type` is not `application/json` with
+  HTTP 415. Requests that authenticate with an `Authorization: Bearer`
+  token are unaffected. Upgrade note: a reverse proxy in front of the
+  server must forward the host the browser requested, including any
+  port, in `X-Forwarded-Host` or `Host`, and the scheme in
+  `X-Forwarded-Proto`; otherwise browser writes over plain HTTP are
+  refused with HTTP 403. The bundled Nginx configurations now send
+  `X-Forwarded-Host`; a login script that posts without
+  `Content-Type: application/json` must add it.
 
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback

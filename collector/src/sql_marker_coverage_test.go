@@ -168,6 +168,9 @@ func use(c conn, param string) {
 	a := sqlmarker.Tag("SELECT 1")
 	a += " WHERE true"
 	c.Query(ctx, a)                                // bad: appended to
+	s := sqlmarker.Tag("SELECT 1")
+	s = s
+	c.Query(ctx, s)                                // bad: self-reassignment
 	c.Other(ctx, "SELECT 1")                       // ignored: not SQL
 	c.Exec("only one argument")                    // ignored: no SQL arg
 }
@@ -358,7 +361,7 @@ func (p *sqlScanPackage) untaggedCalls() []string {
 			if !ok || !sqlCallMethods[sel.Sel.Name] {
 				return true
 			}
-			if !p.isTagged(call.Args[1], map[string]bool{}) {
+			if !p.isTagged(call.Args[1], map[any]bool{}) {
 				pos := p.fset.Position(call.Pos())
 				out = append(out, name+":"+strconv.Itoa(pos.Line)+
 					" ("+sel.Sel.Name+")")
@@ -373,7 +376,7 @@ func (p *sqlScanPackage) untaggedCalls() []string {
 // holds the builders and package-level variables on the current
 // resolution path, guarding against one that, directly or not,
 // resolves to itself.
-func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[string]bool) bool {
+func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[any]bool) bool {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
 		return p.isTagged(e.X, seen)
@@ -398,8 +401,15 @@ func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[string]bool) bool {
 // assignment, or a package-level one through its declaration, and then
 // requires every later assignment to the variable to be tagged too, so
 // that a plain string assigned after the tagged one is caught.
-func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool {
+func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[any]bool) bool {
 	if id.Obj != nil {
+		// Guard the variable itself, so that a reassignment which
+		// refers back to it (q = q) ends rather than recursing.
+		if seen[id.Obj] {
+			return false
+		}
+		seen[id.Obj] = true
+		defer delete(seen, id.Obj)
 		switch decl := id.Obj.Decl.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range decl.Lhs {
@@ -443,7 +453,7 @@ func (p *sqlScanPackage) identIsTagged(id *ast.Ident, seen map[string]bool) bool
 // reassignsTagged reports whether every recorded assignment to the
 // variable under key stores tagged SQL. A compound assignment such as
 // += and a multi-value assignment from a call are never accepted.
-func (p *sqlScanPackage) reassignsTagged(key any, seen map[string]bool) bool {
+func (p *sqlScanPackage) reassignsTagged(key any, seen map[any]bool) bool {
 	for _, a := range p.reassigns[key] {
 		if (a.stmt.Tok != token.ASSIGN && a.stmt.Tok != token.DEFINE) ||
 			len(a.stmt.Lhs) != len(a.stmt.Rhs) ||
@@ -456,7 +466,7 @@ func (p *sqlScanPackage) reassignsTagged(key any, seen map[string]bool) bool {
 
 // builderIsTagged reports whether every return statement of the named
 // package-level function returns tagged SQL.
-func (p *sqlScanPackage) builderIsTagged(name string, seen map[string]bool) bool {
+func (p *sqlScanPackage) builderIsTagged(name string, seen map[any]bool) bool {
 	key := "func:" + name
 	if seen[key] {
 		return false

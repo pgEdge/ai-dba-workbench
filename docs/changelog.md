@@ -65,6 +65,15 @@ project adheres to
 
 ### Fixed
 
+- Stop the alert, server and query analyses in the web client from
+  losing their report. When the model spent its whole output budget on
+  reasoning, the analysis showed a blank report with no error; the
+  client now retries that request once and otherwise shows an error;
+  it also no longer runs a tool call that the output limit cut off.
+  When the model wrote its report while still running tools and its
+  last reply held only SQL or other fragments, that last reply
+  replaced the report; the client now keeps the earlier report.
+
 - Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
   configuration that the RPM and Debian packages install as
   `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120

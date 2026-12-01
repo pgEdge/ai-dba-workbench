@@ -153,56 +153,138 @@ async function repairInvalidSql(
     }
 }
 
+/** Error raised when the model spent its output budget on reasoning. */
+export const NO_REPORT_TOKEN_BUDGET_ERROR =
+    'The model used its entire output token budget on reasoning and '
+    + 'returned no report. Try the analysis again; if it keeps failing, '
+    + 'raise llm.max_tokens or choose a model that reasons less.';
+
+/** Error raised when the model returned no report text at all. */
+export const NO_REPORT_ERROR =
+    'The analysis returned no report. Try the analysis again.';
+
+/** The analysis prompts require `## ` section headings. */
+const REPORT_HEADING = /^##\s/m;
+
+function joinText(data: LLMResponse): string {
+    return data.content
+        ?.filter(c => c.type === 'text')
+        .map(c => c.text)
+        .join('\n') || '';
+}
+
+interface Turn {
+    data: LLMResponse;
+    /** A cut-off trailing tool call was removed from `data.content`. */
+    truncatedCall: boolean;
+}
+
+/**
+ * Remove a trailing tool call that `max_tokens` cut off before its
+ * arguments were written. It is dropped from the content itself, not
+ * just skipped, because every tool_use replayed to the provider needs a
+ * matching tool_result. An empty input is only a truncation signal under
+ * `max_tokens`: some tools legitimately take no arguments.
+ */
+function dropTruncatedToolUse(data: LLMResponse): Turn {
+    const content = data.content;
+    if (data.stop_reason !== 'max_tokens' || !content) {
+        return { data, truncatedCall: false };
+    }
+    const toolUses = content.filter(c => c.type === 'tool_use');
+    const last = toolUses[toolUses.length - 1];
+    const input = last?.tool_use?.input;
+    if (!last || (input && Object.keys(input).length > 0)) {
+        return { data, truncatedCall: false };
+    }
+    return {
+        data: { ...data, content: content.filter(c => c !== last) },
+        truncatedCall: true,
+    };
+}
+
+/**
+ * The turn ran out of output tokens before producing anything usable: no
+ * complete tool call, and either no text or, before a truncated tool
+ * call, only lead-in text without a report heading.
+ */
+function isThinkingOnlyCutoff({ data, truncatedCall }: Turn): boolean {
+    const text = joinText(data);
+    return data.stop_reason === 'max_tokens'
+        && !data.content?.some(c => c.type === 'tool_use')
+        && (truncatedCall ? !REPORT_HEADING.test(text) : !text.trim());
+}
+
+async function requestTurn(options: AgenticLoopOptions): Promise<Turn> {
+    const { messages, tools, systemPrompt } = options;
+    const response = await apiFetch(
+        LLM_CHAT_PATH,
+        buildChatRequestInit({ messages, tools, systemPrompt }),
+    );
+
+    if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`Analysis request failed: ${errorText}`);
+    }
+
+    return dropTruncatedToolUse(await response.json());
+}
+
 /**
  * Run an agentic tool loop: repeatedly call the LLM, execute any
  * requested tools, feed results back, and repeat until the LLM
  * returns a final text response or the iteration limit is reached.
  *
- * Returns the final text response with any conversational preamble
- * stripped.
+ * Returns the report with any conversational preamble stripped: the
+ * final turn's text when it is a report, otherwise the latest report
+ * the model wrote alongside tool calls. Throws rather than returning
+ * an empty report.
  */
 export async function runAgenticLoop(
     options: AgenticLoopOptions,
 ): Promise<string> {
-    const {
-        messages,
-        tools,
-        systemPrompt,
-        maxIterations,
-        onActiveTools,
-        onProgress,
-    } = options;
+    const { messages, maxIterations, onActiveTools, onProgress } = options;
 
     let iterations = 0;
+    let earlierReport = '';
 
     while (iterations < maxIterations) {
         iterations++;
 
-        const response = await apiFetch(
-            LLM_CHAT_PATH,
-            buildChatRequestInit({ messages, tools, systemPrompt }),
-        );
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`Analysis request failed: ${errorText}`);
+        let turn = await requestTurn(options);
+        // Outside the iteration budget, like the SQL repair round.
+        if (isThinkingOnlyCutoff(turn)) {
+            turn = await requestTurn(options);
         }
+        const { data } = turn;
 
-        const data: LLMResponse = await response.json();
         const toolUses = data.content?.filter(
             c => c.type === 'tool_use',
         ) || [];
 
         if (toolUses.length === 0) {
-            // Final text response
-            const textContent = data.content
-                ?.filter(c => c.type === 'text')
-                .map(c => c.text)
-                .join('\n') || '';
-            const finalText = stripPreamble(textContent);
-            const repaired = await repairInvalidSql(finalText, options);
+            // Lead-in text before a call cut off on the retry is not a report.
+            const finalText = isThinkingOnlyCutoff(turn) ? '' : joinText(data);
+            let reportText = finalText;
+            if (earlierReport && !REPORT_HEADING.test(finalText)) {
+                reportText = earlierReport;
+            }
+            if (!reportText.trim()) {
+                throw new Error(data.stop_reason === 'max_tokens'
+                    ? NO_REPORT_TOKEN_BUDGET_ERROR
+                    : NO_REPORT_ERROR);
+            }
+            const repaired = await repairInvalidSql(
+                stripPreamble(reportText),
+                options,
+            );
             onActiveTools?.([]);
             return repaired;
+        }
+
+        const turnText = joinText(data);
+        if (REPORT_HEADING.test(turnText)) {
+            earlierReport = turnText;
         }
 
         // Add assistant message with tool-use blocks

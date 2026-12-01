@@ -150,16 +150,16 @@ func TestRedactedShellCommandPattern(t *testing.T) {
 // TestRedactedSettingIntegration runs RedactedSetting in PostgreSQL and
 // checks a connection string comes back either as stored, when the
 // credential patterns leave it unchanged, or masked whole, never partly
-// rewritten, that a shell-command setting comes back as stored when it
-// is already in the form pgsettings.RedactShellCommand returns and
-// masked whole otherwise, and that every other setting is masked as
-// pgsettings.RedactValue masks it.
+// rewritten, that a shell-command setting is kept or masked whole as
+// TestRedactedShellSettingIntegration describes, and that every other
+// setting is masked as pgsettings.RedactValue masks it.
 func TestRedactedSettingIntegration(t *testing.T) {
 	if !slices.Contains(conninfoSettings, "primary_conninfo") {
 		t.Fatalf("conninfoSettings = %v, want primary_conninfo in it", conninfoSettings)
 	}
 	pool, cleanup := newLatestRowsTestPool(t)
 	defer cleanup()
+	query := "SELECT " + RedactedSetting("$2::text", "$1::text")
 	// An empty want means pgsettings.RedactValue's result.
 	for _, tc := range []struct{ name, value, want string }{
 		{"primary_conninfo", "host=192.0.2.1 user=replicator password=example-secret", RedactedValue},
@@ -187,7 +187,7 @@ func TestRedactedSettingIntegration(t *testing.T) {
 		{"password_encryption", "scram-sha-256", ""},
 	} {
 		var got string
-		if err := pool.QueryRow(context.Background(), redactSettingQuery, tc.name, tc.value).Scan(&got); err != nil {
+		if err := pool.QueryRow(context.Background(), query, tc.name, tc.value).Scan(&got); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		want := tc.want
@@ -198,9 +198,27 @@ func TestRedactedSettingIntegration(t *testing.T) {
 			t.Errorf("%s = %.80q: got %.80q, want %.80q", tc.name, tc.value, got, want)
 		}
 	}
-	// PostgreSQL's regular expression engine keeps a shell command
-	// exactly when Go's does: as stored when it is its own redaction,
-	// and whole otherwise.
+	// A custom setting whose name marks it as a secret is masked whole,
+	// which goes further than pgsettings.RedactValue's fixed list.
+	var custom string
+	if err := pool.QueryRow(context.Background(), query, "custom.api_key", "example-secret").Scan(&custom); err != nil ||
+		custom != RedactedValue {
+		t.Errorf("custom.api_key: got %q (%v), want %q", custom, err, RedactedValue)
+	}
+	var null *string
+	if err := pool.QueryRow(context.Background(), query, "primary_conninfo", nil).Scan(&null); err != nil || null != nil {
+		t.Errorf("NULL should stay NULL: %v, %v", null, err)
+	}
+}
+
+// TestRedactedShellSettingIntegration runs RedactedSetting in
+// PostgreSQL on each shellCommandCases entry, as configured and as
+// pgsettings.RedactShellCommand redacts it, and checks PostgreSQL's
+// regular expression engine keeps a shell command exactly when Go's
+// does: as stored when it is its own redaction, and whole otherwise.
+func TestRedactedShellSettingIntegration(t *testing.T) {
+	pool, cleanup := newLatestRowsTestPool(t)
+	defer cleanup()
 	re := regexp.MustCompile(redactedShellCommandPattern)
 	for _, in := range shellCommandCases {
 		for _, value := range []string{in, pgsettings.RedactShellCommand(in)} {
@@ -216,17 +234,6 @@ func TestRedactedSettingIntegration(t *testing.T) {
 				t.Errorf("archive_command = %q: got %q, want %q", value, got, want)
 			}
 		}
-	}
-	// A custom setting whose name marks it as a secret is masked whole,
-	// which goes further than pgsettings.RedactValue's fixed list.
-	var custom string
-	if err := pool.QueryRow(context.Background(), redactSettingQuery, "custom.api_key", "example-secret").Scan(&custom); err != nil ||
-		custom != RedactedValue {
-		t.Errorf("custom.api_key: got %q (%v), want %q", custom, err, RedactedValue)
-	}
-	var null *string
-	if err := pool.QueryRow(context.Background(), redactSettingQuery, "primary_conninfo", nil).Scan(&null); err != nil || null != nil {
-		t.Errorf("NULL should stay NULL: %v, %v", null, err)
 	}
 }
 

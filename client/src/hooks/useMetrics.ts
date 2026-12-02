@@ -74,6 +74,9 @@ const parseMetricsResponse = (
                 start: result.time_start,
                 end: result.time_end,
                 bucketSeconds: result.bucket_seconds,
+                ...(typeof result.buckets === 'number'
+                    ? { buckets: result.buckets }
+                    : {}),
             }
             : null,
     };

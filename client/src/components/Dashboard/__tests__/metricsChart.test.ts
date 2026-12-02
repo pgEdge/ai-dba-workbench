@@ -71,6 +71,52 @@ describe('buildWindowCategories', () => {
         })).toEqual([]);
     });
 
+    // 4000s in buckets of 27s: 148 whole buckets and a partial one
+    // starting at 3996s, which the server returns as the 149th.
+    const UNEVEN_WINDOW: MetricsWindow = {
+        start: '2026-09-16T09:00:00.000Z',
+        end: '2026-09-16T10:06:40.000Z',
+        bucketSeconds: 27,
+    };
+
+    it('keeps the partial last bucket of an uneven window', () => {
+        const categories = buildWindowCategories(UNEVEN_WINDOW);
+        expect(categories).toHaveLength(149);
+        expect(categories[0]).toBe('2026-09-16T09:00:00.000Z');
+        expect(categories[148]).toBe('2026-09-16T10:06:36.000Z');
+    });
+
+    it('emits exactly span over width buckets for an even window', () => {
+        const categories = buildWindowCategories({
+            start: '2026-09-16T09:00:00.000Z',
+            end: '2026-09-16T10:00:00.000Z',
+            bucketSeconds: 8,
+        });
+        expect(categories).toHaveLength(450);
+        expect(categories[449]).toBe('2026-09-16T09:59:52.000Z');
+    });
+
+    it('uses the bucket count the server reported', () => {
+        expect(buildWindowCategories({
+            ...UNEVEN_WINDOW, buckets: 149,
+        })).toHaveLength(149);
+        expect(buildWindowCategories({
+            ...HOUR_WINDOW, buckets: 3,
+        })).toEqual([
+            '2026-09-16T09:00:00.000Z',
+            '2026-09-16T09:15:00.000Z',
+            '2026-09-16T09:30:00.000Z',
+        ]);
+    });
+
+    it('ignores an unusable reported bucket count', () => {
+        for (const buckets of [0, -1, 1.5, Number.NaN]) {
+            expect(buildWindowCategories({
+                ...UNEVEN_WINDOW, buckets,
+            })).toHaveLength(149);
+        }
+    });
+
     it('caps an absurd bucket count rather than allocating unbounded', () => {
         const categories = buildWindowCategories({
             start: '2026-08-16T10:00:00.000Z',
@@ -178,6 +224,24 @@ describe('buildMetricChartData', () => {
                 filled: [false, false, false, false],
             },
         ]);
+    });
+
+    it('keeps the newest bucket of an uneven window', () => {
+        const result = buildMetricChartData(
+            [series('cpu', [
+                { time: '2026-09-16T10:06:09.000Z', value: 7 },
+                { time: '2026-09-16T10:06:36.000Z', value: 9 },
+            ])],
+            ['cpu'],
+            ['CPU'],
+            {
+                start: '2026-09-16T09:00:00.000Z',
+                end: '2026-09-16T10:06:40.000Z',
+                bucketSeconds: 27,
+            },
+        );
+        expect(result?.categories).toHaveLength(149);
+        expect(result?.series[0].data.slice(-2)).toEqual([7, 9]);
     });
 
     it('falls back to the bucket times when no window is reported', () => {

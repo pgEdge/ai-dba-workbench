@@ -50,6 +50,10 @@ type ContextAwareProvider struct {
 	// Hidden tools registry: not listed, but executed through the same
 	// authentication and privilege checks as listed tools
 	hiddenRegistry *Registry
+
+	// exemptTools replaces rbacExemptTools when non-nil, so a test can
+	// exempt a tool without writing to the package-global map.
+	exemptTools map[string]bool
 }
 
 // authSessionAdapter adapts auth.AuthStore to database.SessionProvider
@@ -357,11 +361,20 @@ var rbacCompanionTools = map[string]string{
 // canAccessTool reports whether the caller in ctx may list and run the
 // tool called name.
 func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) bool {
-	if IsRBACExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
+	if p.isExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
 		return true
 	}
 	companion, ok := rbacCompanionTools[name]
 	return ok && p.rbacChecker.CanAccessMCPItem(ctx, companion)
+}
+
+// isExempt reports whether the tool called name bypasses MCP tool RBAC
+// for this provider.
+func (p *ContextAwareProvider) isExempt(name string) bool {
+	if p.exemptTools != nil {
+		return p.exemptTools[name]
+	}
+	return IsRBACExempt(name)
 }
 
 // toolDenialTarget names a refused tool as a denial target: tools/ and

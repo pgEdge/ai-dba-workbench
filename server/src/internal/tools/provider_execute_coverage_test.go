@@ -11,6 +11,7 @@ package tools
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -112,8 +113,8 @@ func TestExecute_HiddenToolsFollowToolAuthorization(t *testing.T) {
 		gated, false); err != nil {
 		t.Fatalf("RegisterMCPPrivilege: %v", err)
 	}
-	rbacExemptTools[exempt] = true
-	t.Cleanup(func() { delete(rbacExemptTools, exempt) })
+	provider.exemptTools = maps.Clone(rbacExemptTools)
+	provider.exemptTools[exempt] = true
 
 	calls := map[string]int{}
 	for _, name := range []string{gated, exempt} {

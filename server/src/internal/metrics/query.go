@@ -974,6 +974,46 @@ func BuildMetricsQuery(
 	aggregation string,
 	filters MetricFilters,
 ) (string, []any, error) {
+	return buildMetricsQuery(probeName, metricCols, colTypes, connectionID,
+		timeStart, timeEnd, buckets, aggregation, filters, false)
+}
+
+// BuildMetricsPeakQuery is BuildMetricsQuery with, after the metric
+// columns, each one's max per bucket in the same order, so that one
+// scan yields both the aggregated bucket values and the highest single
+// sample in each bucket.
+func BuildMetricsPeakQuery(
+	probeName string,
+	metricCols []string,
+	colTypes map[string]string,
+	connectionID int,
+	timeStart, timeEnd time.Time,
+	buckets int,
+	aggregation string,
+	filters MetricFilters,
+) (string, []any, error) {
+	return buildMetricsQuery(probeName, metricCols, colTypes, connectionID,
+		timeStart, timeEnd, buckets, aggregation, filters, true)
+}
+
+// peakColumnAlias names the per-bucket max of col in a peak query. The
+// colon keeps it from matching any metric column, which IsValidIdentifier
+// limits to letters, digits and underscores.
+func peakColumnAlias(col string) string {
+	return QuoteIdentifier("peak:" + col)
+}
+
+func buildMetricsQuery(
+	probeName string,
+	metricCols []string,
+	colTypes map[string]string,
+	connectionID int,
+	timeStart, timeEnd time.Time,
+	buckets int,
+	aggregation string,
+	filters MetricFilters,
+	peaks bool,
+) (string, []any, error) {
 	if !IsValidAggregation(aggregation) {
 		return "", nil, fmt.Errorf("invalid aggregation %q", aggregation)
 	}
@@ -982,6 +1022,17 @@ func BuildMetricsQuery(
 
 	parts := metricQueryClauses(
 		probeName, connectionID, timeStart, timeEnd, bucketWidth, filters)
+
+	aggCols := GetAggSelectCols(metricCols, aggregation, colTypes)
+	outCols := GetQualifiedSelectCols(metricCols, "data_buckets")
+	if peaks {
+		for _, col := range metricCols {
+			alias := peakColumnAlias(col)
+			aggCols = append(aggCols, AggregateExpr("max",
+				QuoteIdentifier(col), colTypes[col])+" AS "+alias)
+			outCols = append(outCols, "data_buckets."+alias)
+		}
+	}
 
 	query := fmt.Sprintf(`
         WITH data_buckets AS (
@@ -1002,9 +1053,9 @@ func BuildMetricsQuery(
         LEFT JOIN data_buckets ON all_buckets.bucket_time = data_buckets.bucket_time
         ORDER BY all_buckets.bucket_time
     `,
-		strings.Join(GetAggSelectCols(metricCols, aggregation, colTypes), ", "),
+		strings.Join(aggCols, ", "),
 		sampleSource(probeName, parts.where(), parts.statementFilter),
-		strings.Join(GetQualifiedSelectCols(metricCols, "data_buckets"), ", "),
+		strings.Join(outCols, ", "),
 	)
 
 	return query, parts.args, nil

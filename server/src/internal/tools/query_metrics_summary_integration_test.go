@@ -100,6 +100,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 		args       map[string]any
 		wantSeries bool
 		want       []string
+		notWant    []string
 	}{
 		{
 			name: "wide probe, defaults: summary only",
@@ -147,6 +148,16 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 				"rise_at\n",
 				"numbackends\t10\t" + at("00:00") + "\t100\t" + at("10:00") + "\t",
 			},
+			notWant: []string{"peak"},
+		},
+		{
+			name: "aggregation last: peak from the same query",
+			args: day(map[string]any{"metrics": "numbackends", "aggregation": "last", "series": false}),
+			want: []string{
+				"rise_at\tpeak\tpeak_at\n",
+				"each the last of its samples",
+				"\t100\t" + at("10:00") + "\n",
+			},
 		},
 		{
 			name:       "narrow probe, defaults: series",
@@ -175,6 +186,11 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			for _, w := range tt.want {
 				if !strings.Contains(text, w) {
 					t.Errorf("result lacks %q:\n%s", w, text)
+				}
+			}
+			for _, w := range tt.notWant {
+				if strings.Contains(text, w) {
+					t.Errorf("result holds %q:\n%s", w, text)
 				}
 			}
 		})

@@ -340,14 +340,31 @@ window rather than raising buckets.
 				}
 				buckets = queryMetricsDefaultBucketCount(timeEnd.Sub(timeStart), interval)
 			}
-			query, queryArgs, err := metrics.BuildMetricsQuery(probeName, metricCols, colTypes, connectionID, timeStart, timeEnd, buckets, aggregation, filters)
+			// A bucket's average hides a spike shorter than the bucket,
+			// so the summary also gives each metric's highest sample,
+			// read in the same query as each bucket's max; with
+			// aggregation max the buckets already hold it.
+			withPeaks := aggregation != "max"
+			build := metrics.BuildMetricsQuery
+			if withPeaks {
+				build = metrics.BuildMetricsPeakQuery
+			}
+			query, queryArgs, err := build(probeName, metricCols, colTypes, connectionID, timeStart, timeEnd, buckets, aggregation, filters)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Failed to build query: %v", err))
 			}
 
-			times, values, err := queryMetricBuckets(ctx, pool, query, queryArgs, len(metricCols))
+			columns := len(metricCols)
+			if withPeaks {
+				columns *= 2
+			}
+			times, values, err := queryMetricBuckets(ctx, pool, query, queryArgs, columns)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Failed to query metrics: %v", err))
+			}
+			var peakValues [][]any
+			if withPeaks {
+				values, peakValues = splitPeakColumns(values, len(metricCols))
 			}
 			withData := 0
 			for _, row := range values {
@@ -362,21 +379,9 @@ window rather than raising buckets.
 				return mcp.NewToolSuccess(fmt.Sprintf("No metrics data found for probe '%s' in the specified time range.", probeName))
 			}
 
-			// A bucket's average hides a spike shorter than the bucket,
-			// so the summary also gives each metric's highest sample,
-			// read as the max of each bucket; with aggregation max the
-			// buckets already hold it.
 			var peaks []metricSummary
-			if aggregation != "max" {
-				peakQuery, peakArgs, err := metrics.BuildMetricsQuery(probeName, metricCols, colTypes, connectionID, timeStart, timeEnd, buckets, "max", filters)
-				if err != nil {
-					return mcp.NewToolError(fmt.Sprintf("Failed to build query: %v", err))
-				}
-				peakTimes, peakValues, err := queryMetricBuckets(ctx, pool, peakQuery, peakArgs, len(metricCols))
-				if err != nil {
-					return mcp.NewToolError(fmt.Sprintf("Failed to query metrics: %v", err))
-				}
-				peaks = summarizeMetrics(peakTimes, peakValues, len(metricCols))
+			if withPeaks {
+				peaks = summarizeMetrics(times, peakValues, len(metricCols))
 			}
 
 			width := metrics.BucketWidth(timeStart, timeEnd, buckets)
@@ -418,8 +423,9 @@ window rather than raising buckets.
 }
 
 // queryMetricBuckets runs a bucketed metrics query and returns each
-// bucket's time and its values, nil where the bucket holds none.
-func queryMetricBuckets(ctx context.Context, pool *pgxpool.Pool, query string, args []any, metricCount int) ([]time.Time, [][]any, error) {
+// bucket's time and its columns values, nil where the bucket holds
+// none.
+func queryMetricBuckets(ctx context.Context, pool *pgxpool.Pool, query string, args []any, columns int) ([]time.Time, [][]any, error) {
 	rows, err := pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query: %w", err)
@@ -430,8 +436,8 @@ func queryMetricBuckets(ctx context.Context, pool *pgxpool.Pool, query string, a
 	var values [][]any
 	for rows.Next() {
 		var bucketTime time.Time
-		row := make([]any, metricCount)
-		ptrs := make([]any, metricCount+1)
+		row := make([]any, columns)
+		ptrs := make([]any, columns+1)
 		ptrs[0] = &bucketTime
 		for i := range row {
 			ptrs[i+1] = &row[i]
@@ -446,6 +452,18 @@ func queryMetricBuckets(ctx context.Context, pool *pgxpool.Pool, query string, a
 		return nil, nil, fmt.Errorf("iterate rows: %w", err)
 	}
 	return times, values, nil
+}
+
+// splitPeakColumns splits each row of a peak query into its first
+// metricCount values, the aggregated buckets, and the rest, each
+// bucket's max.
+func splitPeakColumns(rows [][]any, metricCount int) (values, peaks [][]any) {
+	values = make([][]any, len(rows))
+	peaks = make([][]any, len(rows))
+	for i, row := range rows {
+		values[i], peaks[i] = row[:metricCount:metricCount], row[metricCount:]
+	}
+	return values, peaks
 }
 
 // queryMetricsProbeInterval resolves a probe's collection interval; a

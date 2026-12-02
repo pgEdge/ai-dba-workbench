@@ -100,8 +100,12 @@ const getUserBubbleSx = (theme: Theme) => ({
     color: theme.palette.text.primary,
 });
 
+// Long identifiers and URLs would otherwise run past the bubble edge.
+// Every markdown element inherits this; fenced blocks set their own
+// white-space and tables reset it.
 const getAssistantBubbleSx = (theme: Theme) => ({
     maxWidth: '92%',
+    wordBreak: 'break-word',
     px: 2,
     py: 1.25,
     borderRadius: 2,
@@ -161,7 +165,6 @@ const getMdH1Sx = (theme: Theme) => ({
     mt: 1.5,
     mb: 0.75,
     pb: 0.5,
-    wordBreak: 'break-word',
     borderBottom: '1px solid',
     borderColor: alpha(
         theme.palette.secondary.main,
@@ -176,7 +179,6 @@ const getMdH2Sx = (theme: Theme) => ({
     mt: 1.5,
     mb: 0.75,
     pb: 0.5,
-    wordBreak: 'break-word',
     borderBottom: '1px solid',
     borderColor: alpha(
         theme.palette.secondary.main,
@@ -190,22 +192,17 @@ const sxMdH3 = {
     fontSize: '1rem',
     mt: 1.5,
     mb: 0.5,
-    wordBreak: 'break-word',
 };
 
-// Long identifiers and URLs would otherwise run past the bubble edge;
-// inline code inherits this, and fenced blocks set their own white-space.
 const sxMdParagraph = {
     color: 'text.primary',
     lineHeight: 1.7,
     my: 0.75,
-    wordBreak: 'break-word',
 };
 
 const sxMdList = {
     pl: 2.5,
     my: 1,
-    wordBreak: 'break-word',
     '& li': {
         mb: 0.5,
         lineHeight: 1.6,
@@ -293,8 +290,8 @@ const getMdTableContainerSx = () => ({
     // Smooth momentum scrolling on iOS / iPadOS Safari.
     WebkitOverflowScrolling: 'touch',
     my: 1,
-    // A table inside a list item would inherit the list's break-word and
-    // squeeze its cells instead of scrolling.
+    // Tables would inherit the bubble's break-word and squeeze their
+    // cells instead of scrolling.
     wordBreak: 'normal',
 });
 
@@ -615,7 +612,10 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
     // Assistant message rendering with markdown
     return (
         <Box sx={getMessageContainerSx('assistant')}>
-            <Box sx={getAssistantBubbleSx(theme)}>
+            <Box
+                sx={getAssistantBubbleSx(theme)}
+                data-testid="chat-assistant-bubble"
+            >
                 <ReplyTargetsContext.Provider value={replyTargets}>
                     <ReactMarkdown
                         remarkPlugins={[remarkGfm]}

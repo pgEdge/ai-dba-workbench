@@ -378,56 +378,48 @@ describe('ChatMessage', () => {
     describe('long unbroken tokens', () => {
         const longToken = 'a'.repeat(120);
 
-        it('lets paragraphs break long words', () => {
+        const wordBreakOf = (el: Element) =>
+            window.getComputedStyle(el).getPropertyValue('word-break');
+
+        it('sets break-word once on the assistant bubble', () => {
             const message: ChatMessageData = {
                 role: 'assistant',
                 content: `See ${longToken} and \`code_${longToken}\`.`,
             };
             renderWithTheme(<ChatMessage message={message} mode="dark" />);
 
-            const paragraph = screen.getByText(/^See /);
-            expect(paragraph.tagName).toBe('P');
             expect(
-                window.getComputedStyle(paragraph)
-                    .getPropertyValue('word-break'),
+                wordBreakOf(screen.getByTestId('chat-assistant-bubble')),
             ).toBe('break-word');
-            // Inline code inherits the paragraph's setting.
-            const code = screen.getByText(`code_${longToken}`);
-            expect(code.parentElement).toBe(paragraph);
         });
 
         it.each([
-            ['unordered', `- ${longToken}`, 'UL'],
-            ['ordered', `1. ${longToken}`, 'OL'],
-        ])('lets %s list items break long words', (_kind, content, tag) => {
+            ['paragraph', longToken, 'P'],
+            ['inline code', `See \`${longToken}\``, 'CODE'],
+            ['unordered list', `- ${longToken}`, 'LI'],
+            ['ordered list', `1. ${longToken}`, 'LI'],
+            ['h1', `# ${longToken}`, 'H5'],
+            ['h2', `## ${longToken}`, 'H6'],
+            ['h3', `### ${longToken}`, 'H6'],
+            ['h4', `#### ${longToken}`, 'H4'],
+        ])('lets %s inherit break-word', (_kind, content, tag) => {
             const message: ChatMessageData = { role: 'assistant', content };
             renderWithTheme(<ChatMessage message={message} mode="dark" />);
 
-            const list = screen.getByText(longToken).closest('ul, ol');
-            expect(list?.tagName).toBe(tag);
+            const el = screen.getByText(longToken);
+            expect(el.tagName).toBe(tag);
             expect(
-                window.getComputedStyle(list as Element)
-                    .getPropertyValue('word-break'),
-            ).toBe('break-word');
-        });
-
-        it.each([
-            ['h1', '#', 'H5'],
-            ['h2', '##', 'H6'],
-            ['h3', '###', 'H6'],
-        ])('lets %s headings break long words', (_kind, marker, tag) => {
-            const message: ChatMessageData = {
-                role: 'assistant',
-                content: `${marker} ${longToken}`,
-            };
-            renderWithTheme(<ChatMessage message={message} mode="dark" />);
-
-            const heading = screen.getByText(longToken);
-            expect(heading.tagName).toBe(tag);
-            expect(
-                window.getComputedStyle(heading)
-                    .getPropertyValue('word-break'),
-            ).toBe('break-word');
+                el.closest('[data-testid="chat-assistant-bubble"]'),
+            ).not.toBeNull();
+            // No ancestor below the bubble may reset the inherited value.
+            for (
+                let node: Element | null = el;
+                node && node.getAttribute('data-testid')
+                    !== 'chat-assistant-bubble';
+                node = node.parentElement
+            ) {
+                expect(wordBreakOf(node)).not.toBe('normal');
+            }
         });
 
         it.each([
@@ -441,10 +433,7 @@ describe('ChatMessage', () => {
             renderWithTheme(<ChatMessage message={message} mode="dark" />);
 
             const text = screen.getByText(/^Request failed: /);
-            expect(
-                window.getComputedStyle(text)
-                    .getPropertyValue('word-break'),
-            ).toBe('break-word');
+            expect(wordBreakOf(text)).toBe('break-word');
         });
 
         it('keeps a table nested in a list scrolling', () => {
@@ -462,10 +451,7 @@ describe('ChatMessage', () => {
 
             const wrapper = screen.getByTestId('chat-table-container');
             expect(wrapper.closest('ul')).not.toBeNull();
-            expect(
-                window.getComputedStyle(wrapper)
-                    .getPropertyValue('word-break'),
-            ).toBe('normal');
+            expect(wordBreakOf(wrapper)).toBe('normal');
         });
     });
 

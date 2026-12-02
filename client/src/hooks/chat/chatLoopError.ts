@@ -9,6 +9,7 @@
  */
 
 import type { ContentBlock } from '../../components/ChatPanel/ChatMessage';
+import type { ToolActivity } from '../../components/ChatPanel/ToolStatus';
 
 /**
  * Error thrown when a request to the model fails after the model has
@@ -20,6 +21,8 @@ export class ChatLoopError extends Error {
         message: string,
         /** Text the model wrote before the failure, joined. */
         readonly interimText: string,
+        /** Tool calls run before the failure; they target its SQL. */
+        readonly activity?: ToolActivity[],
     ) {
         super(message);
         this.name = 'ChatLoopError';

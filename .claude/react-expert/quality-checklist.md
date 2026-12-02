@@ -1056,7 +1056,10 @@ An error reply (unknown tool, repeated-failure breaker, iteration
 limit) puts the earlier turns' text ahead of the error. A failed model
 request after such text throws `ChatLoopError` (`chatLoopError.ts`,
 kept apart so `useChat` tests can mock the loop) carrying
-`interimText`, which `useChat` shows ahead of its error line. Both
+`interimText`, which `useChat` shows ahead of its error line, and
+the tool `activity` so far, which `useChat` attaches to the error
+message: without it the kept text's SQL blocks lose their reply
+targets and run on the connection's default database. Both
 build the content with `errorReplyContent`: the error alone as a
 string, or after model text as two text blocks, so the text survives
 the conversation store. `ChatMessage` renders the last text block of

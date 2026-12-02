@@ -257,6 +257,9 @@ export async function runAgenticLoop(
             throw new ChatLoopError(
                 (err as Error).message,
                 interimTexts.join('\n\n'),
+                collectedActivity.length > 0
+                    ? [...collectedActivity]
+                    : undefined,
             );
         }
     };

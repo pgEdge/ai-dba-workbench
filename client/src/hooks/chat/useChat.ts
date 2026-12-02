@@ -381,6 +381,9 @@ export function useChat(): UseChatReturn {
                     ),
                     timestamp: new Date().toISOString(),
                     isError: true,
+                    ...(err instanceof ChatLoopError && err.activity
+                        ? { activity: err.activity }
+                        : {}),
                 };
                 setMessages(prev => [...prev, errorAssistantMessage]);
             } finally {

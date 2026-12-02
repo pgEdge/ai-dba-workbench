@@ -2041,6 +2041,28 @@ describe('chatAgenticLoop', () => {
                 expect(error.interimText).toBe(finding);
             });
 
+            it('attaches the tool targets to a failed request', async () => {
+                const mockFetch = fetchThen(
+                    [findingTurn('query_database', {
+                        query: 'SELECT 1',
+                        connection_id: 3,
+                        database_name: 'app',
+                    })],
+                    () => Promise.reject(new Error('Network down')),
+                );
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.activity).toHaveLength(1);
+                expect(error.activity[0]).toMatchObject({
+                    name: 'query_database',
+                    connectionId: 3,
+                    databaseName: 'app',
+                });
+            });
+
             it('attaches the text to a network failure', async () => {
                 const mockFetch = fetchThen([findingTurn()], () =>
                     Promise.reject(new Error('Network down')));

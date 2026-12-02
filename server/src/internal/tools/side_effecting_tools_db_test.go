@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -246,6 +247,47 @@ func TestCountRows_Database(t *testing.T) {
 			t.Fatalf("got %+v, want SQLSTATE 42601 without the row value", resp)
 		}
 	})
+
+	// The server's message and detail for a failed cast quote the row
+	// value, so count_rows replies with the SQLSTATE alone. This runs
+	// each condition directly to learn the exact message and detail the
+	// server raises, so that a change routing count_rows through
+	// safeToolQueryError, which returns both, fails here.
+	// The jsonb cast's detail names the token it could not read, which
+	// is part of the row value.
+	for _, tc := range []struct {
+		where, code string
+		wantDetail  bool
+	}{
+		{"name::int = 0", "22P02", false},
+		{`('{"a":' || name || '}')::jsonb IS NULL`, "22P02", true},
+	} {
+		t.Run("server message and detail withheld: "+tc.where, func(t *testing.T) {
+			var count int64
+			err := env.pool.QueryRow(ctx, "SELECT count(*) FROM "+resolverTestSchemaName+
+				".connections WHERE "+tc.where).Scan(&count)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != tc.code || pgErr.Message == "" ||
+				(tc.wantDetail && pgErr.Detail == "") {
+				t.Fatalf("direct query: got %v, want a server error with SQLSTATE %s", err, tc.code)
+			}
+
+			args := base()
+			args["where"] = tc.where
+			resp := callTool(t, tool, ctx, args)
+			text := queryErrorText(responseText(resp))
+			want := "the query failed (SQLSTATE " + tc.code + "); the server's message " +
+				"is withheld because it can quote table values"
+			if !resp.IsError || !strings.HasPrefix(text, want) {
+				t.Fatalf("got %q, want it to start with %q", text, want)
+			}
+			for _, leaked := range []string{pgErr.Message, pgErr.Detail, "resolver-test"} {
+				if leaked != "" && strings.Contains(text, leaked) {
+					t.Errorf("reply %q carries the server's text %q", text, leaked)
+				}
+			}
+		})
+	}
 
 	t.Run("unknown column", func(t *testing.T) {
 		args := base()

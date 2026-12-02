@@ -93,7 +93,9 @@ moved.
   guard, since their input functions read the catalogs. A number with
   a letter, `_`, `$` or quote glued to it fails closed (`1x''`,
   `1.e0union`), beyond PostgreSQL 16's digit separators (`1_000`) and
-  hexadecimal, octal and binary integers (`0x1F`, `radixIntegerEnd`).
+  hexadecimal, octal and binary integers (`0x1F`, `radixIntegerEnd`),
+  except that a radix integer before `(` is refused, since older
+  releases read `0xab(` as `0` then a call to `xab`.
   Implicit casts from integers to `regconfig` mean
   `to_tsvector(99999, 'a')` says whether a text search configuration
   OID exists; that is accepted. Errors never echo the caller's names.
@@ -116,7 +118,9 @@ moved.
     and a value cast to `tsquery` or `jsonpath` (42601) both do. So
     `countRowsQueryError` returns only the SQLSTATE and a fixed hint
     from `countRowsErrorHints`, never `Message`, `Detail`, `Hint` or
-    `Where`.
+    `Where`; it must not be replaced by `safeToolQueryError`, which
+    returns `Message` and `Detail`. `TestCountRows_Database` locks this
+    in against the server's real text for a failed cast.
   - Set-returning functions are inert in `WHERE` (PostgreSQL rejects
     them there) only while `ORDER BY` and `GROUP BY` cannot be
     smuggled in.
@@ -234,7 +238,9 @@ moved.
   text (`database.FailedConnectText`, or the HTTP handlers' "Failed to
   connect to database"), and the cause goes only to the log; this
   includes `tools.BeginReadOnlyTx`, whose `pool.Begin` may dial
-  (`beginTxErrorText`). Check that
+  (`beginTxErrorText`), and its `SET TRANSACTION READ ONLY` and
+  `SET LOCAL statement_timeout` failures, which log the error and
+  reply with fixed text. Check that
   a new monitored-connect path uses the helper, and that its reply text
   does not unwrap or print the error chain. `ClientManager` connects run
   outside `cm.mu`, with one connect shared per key and connection

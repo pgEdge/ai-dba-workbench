@@ -523,7 +523,7 @@ func TestReadConnectionInfoReportsSessionLookupFailure(t *testing.T) {
 	if info.Connected {
 		t.Error("Expected connected to be false when the lookup fails")
 	}
-	if !strings.Contains(info.Message, "Error retrieving connection session") {
+	if info.Message != "Error retrieving connection session" {
 		t.Errorf("Unexpected message: %s", info.Message)
 	}
 }

@@ -316,11 +316,11 @@ func (r *ContextAwareRegistry) readConnectionInfo(ctx context.Context) (mcp.Reso
 	// Get the connection session for this token
 	session, err := r.authStore.GetConnectionSession(tokenHash)
 	if err != nil {
-		info := &ConnectionInfo{
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to get connection session for connection_info: %v\n", err)
+		return BuildConnectionInfoResponse(&ConnectionInfo{
 			Connected: false,
-			Message:   fmt.Sprintf("Error retrieving connection session: %v", err),
-		}
-		return BuildConnectionInfoResponse(info)
+			Message:   "Error retrieving connection session",
+		})
 	}
 
 	if session == nil {

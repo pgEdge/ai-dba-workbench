@@ -32,8 +32,18 @@ const (
 
 // Request limits.
 const (
-	datastoreDefaultPageSize = 100
-	datastoreMaxPageSize     = 1000
+	// A page of 50 answers most questions once the caller filters and
+	// orders; the head line's total says when more rows exist.
+	datastoreDefaultPageSize = 50
+	datastoreMaxPageSize     = 200
+	// datastoreAcceptedPageSize is the largest page_size accepted. A
+	// value above datastoreMaxPageSize is lowered to it, so a request
+	// that was valid under the former maximum of 1000 still runs.
+	datastoreAcceptedPageSize = 1000
+	// datastoreCellChars is the length a text or JSON value is cut to
+	// when the caller did not name the columns, so that a long free-text
+	// column such as alerts.ai_analysis cannot fill a page.
+	datastoreCellChars = 200
 	// datastoreMaxRows bounds page * page_size, so a caller cannot page
 	// deep into a large source and make the server sort and skip an
 	// unbounded number of rows. It also bounds page by itself.
@@ -115,7 +125,10 @@ type datastoreRequest struct {
 	OrderBy  []datastoreOrder
 	Page     int
 	PageSize int
-	Explain  bool
+	// RequestedPageSize is the caller's page_size when it was above
+	// datastoreMaxPageSize and so lowered, and zero otherwise.
+	RequestedPageSize int
+	Explain           bool
 }
 
 // visibleSet is the set of connections a caller may read, as
@@ -288,8 +301,12 @@ func (req *datastoreRequest) parsePaging(args map[string]any) error {
 	if err := parseBoundedInteger(args, "page", datastoreMaxPage, &req.Page); err != nil {
 		return err
 	}
-	if err := parseBoundedInteger(args, "page_size", datastoreMaxPageSize, &req.PageSize); err != nil {
-		return err
+	if err := parseBoundedInteger(args, "page_size", datastoreAcceptedPageSize, &req.PageSize); err != nil {
+		return fmt.Errorf("page_size must be an integer between 1 and %d", datastoreMaxPageSize)
+	}
+	if req.PageSize > datastoreMaxPageSize {
+		req.RequestedPageSize = req.PageSize
+		req.PageSize = datastoreMaxPageSize
 	}
 	return checkDatastorePaging(req.Page, req.PageSize)
 }
@@ -550,6 +567,32 @@ func qualified(alias, column string) string {
 //
 // explain is the caller's concern: the statement is the same either way.
 func buildDatastoreQuery(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, []any, error) {
+	sql, q, err := buildDatastoreStatement(src, req, vis, now)
+	if err != nil {
+		return "", nil, err
+	}
+	limit := q.bind(int64(req.PageSize) + 1)
+	offset := q.bind(int64(req.Page-1) * int64(req.PageSize))
+	return sql + " LIMIT " + limit + " OFFSET " + offset, q.args, nil
+}
+
+// buildDatastoreCountQuery returns a statement counting the rows
+// buildDatastoreQuery's statement would return over every page, up to
+// datastoreMaxRows+1, so the count does no more work than paging to the
+// last reachable page would.
+func buildDatastoreCountQuery(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, []any, error) {
+	sql, q, err := buildDatastoreStatement(src, req, vis, now)
+	if err != nil {
+		return "", nil, err
+	}
+	limit := q.bind(int64(datastoreMaxRows) + 1)
+	return "SELECT count(*) FROM (" + sql + " LIMIT " + limit + ") AS counted", q.args, nil
+}
+
+// buildDatastoreStatement builds buildDatastoreQuery's statement without
+// its LIMIT and OFFSET, and returns it with the query holding its bind
+// parameters so far.
+func buildDatastoreStatement(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, *datastoreQuery, error) {
 	if err := checkDatastoreRequest(src, req); err != nil {
 		return "", nil, err
 	}
@@ -583,10 +626,7 @@ func buildDatastoreQuery(src datastoreSource, req datastoreRequest, vis visibleS
 	if err != nil {
 		return "", nil, err
 	}
-
-	limit := q.bind(int64(req.PageSize) + 1)
-	offset := q.bind(int64(req.Page-1) * int64(req.PageSize))
-	return sql + " LIMIT " + limit + " OFFSET " + offset, q.args, nil
+	return sql, q, nil
 }
 
 // checkDatastoreRequest repeats parseDatastoreRequest's limits, so a

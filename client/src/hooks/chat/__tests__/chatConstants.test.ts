@@ -220,6 +220,9 @@ describe('chatConstants', () => {
             expect(queryDatastore?.inputSchema.properties).not.toHaveProperty(
                 'query'
             );
+            expect(queryDatastore?.description).toContain(
+                'the line before the rows gives the total and the next page'
+            );
         });
 
         it('declares a type on every property of every tool schema', () => {
@@ -268,8 +271,8 @@ describe('chatConstants', () => {
             expect(props.filters.maxItems).toBe(20);
             expect(props.group_by.maxItems).toBe(20);
             expect(props.order_by.maxItems).toBe(20);
-            expect(props.page_size.maximum).toBe(1000);
-            expect(props.page_size.default).toBe(100);
+            expect(props.page_size.maximum).toBe(200);
+            expect(props.page_size.default).toBe(50);
         });
 
         it('describes the time window for every shape', () => {

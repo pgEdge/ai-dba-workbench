@@ -165,6 +165,17 @@ project adheres to
   to silence the warning. A value of `0` still disables the timeout,
   and a longer value is kept. (#891)
 
+- Keep `query_datastore` MCP tool results small enough for an
+  assistant to read. A page of every `alerts` column could run to
+  more than two million characters, almost all of it cached AI
+  analysis text. `page_size` now defaults to 50 rows with a maximum
+  of 200; a larger value, up to the former maximum of 1000, is
+  lowered to 200 with a note rather than refused. When `columns` is
+  omitted, text and JSON values longer than 200 characters are cut
+  and marked; naming a column returns its values whole. The line
+  before the rows now gives the total number of matching rows, and an
+  empty page past the end names the last page.
+
 - Return metric baselines from the `get_metric_baselines` MCP tool
   one page at a time, filtered and sorted, so a highest or lowest
   value question takes one small call. The tool returned every

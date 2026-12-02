@@ -390,7 +390,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
         // (queryDatastoreInputSchema). Change both together.
         name: 'query_datastore',
         description:
-            'Query one DATASTORE source (a metrics probe, or alerts, blackouts, connections and other configuration) with structured parameters; SQL is not accepted. Call describe_datastore first to list sources and columns. Use query_metrics for counter rates.',
+            'Query one DATASTORE source (a metrics probe, or alerts, blackouts, connections and other configuration) with structured parameters; SQL is not accepted. Call describe_datastore first to list sources and columns. Name the columns you need and filter or order_by so page 1 answers; long values are cut unless you name their columns, and the line before the rows gives the total and the next page. Use query_metrics for counter rates.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -403,7 +403,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                     type: 'array',
                     items: { type: 'string' },
                     description:
-                        'Columns to return. Defaults to every column of the source; with shape aggregate, the columns to aggregate.',
+                        'Columns to return. Defaults to every column of the source, with text and JSON values over 200 characters cut; with shape aggregate, the columns to aggregate.',
                 },
                 connection_ids: {
                     type: 'array',
@@ -502,9 +502,9 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                 page_size: {
                     type: 'integer',
                     minimum: 1,
-                    maximum: 1000,
-                    default: 100,
-                    description: 'Rows per page. Keep it small to save tokens.',
+                    maximum: 200,
+                    default: 50,
+                    description: 'Rows per page; default 50, at most 200.',
                 },
                 explain: {
                     type: 'boolean',

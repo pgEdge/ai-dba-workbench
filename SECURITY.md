@@ -42,7 +42,8 @@ We assess reports about the read-only checks as follows:
 
 - A way round the read-only checks is welcome as a report. We fix it as an
   ordinary bug in a normal release and treat the fix as hardening, so it
-  does not receive a security advisory.
+  does not receive a security advisory. The exception is a way round a fix
+  that was itself published with an advisory, which may receive one too.
 - A way round correctly configured database privileges is a vulnerability,
   and we handle it under this policy.
 

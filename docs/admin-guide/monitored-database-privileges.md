@@ -404,9 +404,10 @@ following properties:
   no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege on any table.
 - The role holds no `CREATE` privilege on any database or schema, and owns
   none of the objects it reads.
-- The role cannot execute functions that run SQL given to them as text or
-  that act outside the current transaction, such as the functions of the
-  `dblink` and `tablefunc` extensions.
+- The role cannot execute any extension function that runs SQL given to
+  it as text or that acts outside the current transaction, such as the
+  functions of the `dblink` and `tablefunc` extensions, the `pgr_*`
+  functions of pgRouting, or the `run_command_on_*` functions of Citus.
 - The role is not a superuser, and is not a member of
   `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`,
   `pg_execute_server_program`, or `pg_signal_backend`.
@@ -441,13 +442,19 @@ the `dblink` and `tablefunc` extensions install their functions that way.
 Revoking `EXECUTE` from the monitoring role alone therefore has no effect;
 revoke the privilege from `PUBLIC`, and grant the privilege back only to
 the roles that need it. Do not install these extensions on a monitored
-database that does not need them.
+database that does not need them. The `tablefunc` extension is a trusted
+extension, so any role with `CREATE` on a database can install it; this is
+one reason the monitoring role must not hold `CREATE` on any database.
 
 In the following example, a `DO` block revokes `EXECUTE` from `PUBLIC` on
 every function that belongs to the `dblink`, `tablefunc`, or `adminpack`
-extension in the current database. Run the block as a superuser or as the
-owner of the extensions, in every database where any of them is
-installed, and again after you create one of them:
+extension in the current database. Run the block as a superuser; when a
+role that is not a superuser installs a trusted extension, the bootstrap
+superuser owns the extension's functions, so a `REVOKE` run by the
+installing role changes nothing and only raises a warning. Run the block
+in every database where any of these extensions is installed, and again
+after `ALTER EXTENSION ... UPDATE` or after you install one of them in
+another database:
 
 ```sql
 DO $$
@@ -478,13 +485,17 @@ privilege to the monitoring role. The collector calls none of the
 functions that this section describes, so revoking them does not affect
 collection.
 
-In the following example, the `has_function_privilege` function confirms
-the result in a database where `dblink` and `tablefunc` are installed;
-both columns read `false` once the role can no longer call the functions:
+In the following example, the query lists every function of these
+extensions in the current database that the `workbench_monitor` role can
+still execute; the query returns no rows once the revoke has taken effect,
+and works whether or not the extensions are installed:
 
 ```sql
-SELECT has_function_privilege('workbench_monitor',
-                              'dblink_exec(text)', 'EXECUTE') AS dblink,
-       has_function_privilege('workbench_monitor',
-                              'crosstab(text)', 'EXECUTE') AS tablefunc;
+SELECT d.objid::regprocedure
+FROM pg_depend d
+JOIN pg_extension e ON e.oid = d.refobjid
+WHERE d.classid = 'pg_proc'::regclass
+  AND d.deptype = 'e'
+  AND e.extname IN ('dblink', 'tablefunc', 'adminpack')
+  AND has_function_privilege('workbench_monitor', d.objid, 'EXECUTE');
 ```

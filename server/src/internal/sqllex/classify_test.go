@@ -42,6 +42,10 @@ func TestClassifyReadStatement(t *testing.T) {
 			explain, Classification{}},
 		{"keyword as part of a name", "WITH x AS (SELECT 1 AS updated_at) SELECT * FROM x",
 			explain, Classification{}},
+		{"keyword after a dollar in a name", "WITH x AS (SELECT 1 AS foo$delete) SELECT * FROM x",
+			explain, Classification{}},
+		{"keyword before a dollar in a name", "WITH x AS (SELECT 1 AS delete$foo) SELECT * FROM x",
+			explain, Classification{}},
 		{"trailing semicolon", "SELECT 1;", explain, Classification{}},
 		{"trailing semicolon and comment", "SELECT 1; -- done\n/* end */", explain, Classification{}},
 		{"repeated semicolons", "SELECT 1;;", explain, Classification{}},
@@ -155,6 +159,10 @@ func TestContainsWord(t *testing.T) {
 		{"UNDELETE", false},
 		{"UNDELETE DELETE", true},
 		{"_DELETE", false},
+		{"FOO$DELETE", false},
+		{"DELETE$FOO", false},
+		{"$DELETE", false},
+		{"FOO$DELETE DELETE", true},
 		{"", false},
 	}
 	for _, tt := range tests {

@@ -90,8 +90,9 @@ func ClassifyReadStatement(sql string, allowed ...string) Classification {
 	return Classification{Refusal: Accepted}
 }
 
-// containsWord reports whether word appears in s with no identifier
-// character on either side.
+// containsWord reports whether word appears in s as a word of its own
+// rather than inside an identifier. PostgreSQL identifiers continue
+// through $, so foo$delete and delete$foo are single names.
 func containsWord(s, word string) bool {
 	for from := 0; ; {
 		pos := strings.Index(s[from:], word)
@@ -100,8 +101,8 @@ func containsWord(s, word string) bool {
 		}
 		start := from + pos
 		end := start + len(word)
-		if (start == 0 || !IsIdentChar(s[start-1])) &&
-			(end == len(s) || !IsIdentChar(s[end])) {
+		if !ContinuesIdentifier(s, start) &&
+			(end == len(s) || (!IsIdentChar(s[end]) && s[end] != '$')) {
 			return true
 		}
 		from = start + 1

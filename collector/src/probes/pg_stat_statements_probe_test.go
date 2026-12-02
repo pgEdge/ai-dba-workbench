@@ -172,40 +172,53 @@ func TestPgStatStatementsProbe_ExecuteWithExtension(t *testing.T) {
 	}
 	requirePgStatStatementsReadable(t, conn)
 
-	// Run a statement in this database so the view holds at least one
-	// row whose dbid is this database's.
-	var ownDB string
-	var ownOID uint32
-	if err := conn.QueryRow(ctx, `
-		SELECT current_database(), oid FROM pg_database
-		WHERE datname = current_database()
-	`).Scan(&ownDB, &ownOID); err != nil {
-		t.Fatalf("read current database: %v", err)
-	}
-
 	metrics, err := p.Execute(ctx, "stmts-with-ext", conn, pgVersion)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	// Each row names the database its dbid belongs to, which for this
-	// database's own statements is the current database (#903).
-	ownRows := 0
+
+	// Each row names the database its dbid belongs to (#903). The probe
+	// reads only the instance-wide top PgStatStatementsQueryLimit rows, so
+	// on a busy instance this database's own statements need not be among
+	// them (#915); check every row returned against pg_database instead.
+	// The snapshot is taken after Execute, so a database dropped in the
+	// meantime is absent from it and its rows are not checked.
+	databases := map[string]string{}
+	rows, err := conn.Query(ctx, "SELECT oid, datname FROM pg_database")
+	if err != nil {
+		t.Fatalf("read pg_database: %v", err)
+	}
+	for rows.Next() {
+		var oid uint32
+		var name string
+		if err := rows.Scan(&oid, &name); err != nil {
+			t.Fatalf("scan pg_database: %v", err)
+		}
+		databases[fmt.Sprint(oid)] = name
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read pg_database: %v", err)
+	}
+
+	checked := 0
 	for _, m := range metrics {
 		name, present := m["statement_database_name"]
 		if !present {
 			t.Fatal("statement_database_name missing from Execute result")
 		}
-		if fmt.Sprint(m["dbid"]) == fmt.Sprint(ownOID) {
-			ownRows++
-			if name != ownDB {
-				t.Errorf("statement_database_name = %v for dbid %d, want %q",
-					name, ownOID, ownDB)
+		dbid := fmt.Sprint(m["dbid"])
+		if want, live := databases[dbid]; live {
+			checked++
+			if name != want {
+				t.Errorf("statement_database_name = %v for dbid %s, want %q",
+					name, dbid, want)
 			}
 		}
 		m["_database_name"] = "testdb"
 	}
-	if ownRows == 0 {
-		t.Errorf("no pg_stat_statements row with this database's dbid %d", ownOID)
+	if checked == 0 {
+		t.Errorf("none of the %d pg_stat_statements rows belongs to a "+
+			"database in pg_database", len(metrics))
 	}
 	// Every row must carry stats_reset, and on a server whose extension
 	// exposes pg_stat_statements_info it must be a real timestamp.

@@ -132,7 +132,7 @@ describe('useQueryAnalysis', () => {
         mockAnalysis = null;
         mockLoading = false;
         mockError = null;
-        mockRunAgenticLoop.mockResolvedValue('## Summary\nAnalysis result.');
+        mockRunAgenticLoop.mockResolvedValue({ text: '## Summary\nAnalysis result.', complete: true });
         mockGetKnowledgebaseTool.mockResolvedValue(null);
         mockApiGet.mockResolvedValue({});
         mockFormatConnectionContext.mockReturnValue('');
@@ -174,7 +174,7 @@ describe('useQueryAnalysis', () => {
 
     it('sets analysis text after successful agentic loop', async () => {
         const analysisText = '## Summary\nQuery is well-optimized.';
-        mockRunAgenticLoop.mockResolvedValue(analysisText);
+        mockRunAgenticLoop.mockResolvedValue({ text: analysisText, complete: true });
 
         const { result } = renderHook(() => useQueryAnalysis());
 
@@ -360,7 +360,7 @@ describe('hasCachedQueryAnalysis', () => {
     });
 
     it('returns true after an analysis has been cached', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Cached analysis.');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Cached analysis.', complete: true });
         mockGetKnowledgebaseTool.mockResolvedValue(null);
         mockApiGet.mockResolvedValue({});
         mockFormatConnectionContext.mockReturnValue('');
@@ -380,6 +380,29 @@ describe('hasCachedQueryAnalysis', () => {
 
         expect(hasCachedQueryAnalysis('cached-q', 42, 'mydb')).toBe(true);
     });
+
+    it('stays false after a cut-off analysis', async () => {
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Partial', complete: false });
+        mockGetKnowledgebaseTool.mockResolvedValue(null);
+        mockApiGet.mockResolvedValue({});
+        mockFormatConnectionContext.mockReturnValue('');
+        mockFetchTimelineEventsForRange.mockResolvedValue('');
+
+        const { result } = renderHook(() => useQueryAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(
+                makeInput({
+                    queryId: 'cut-q',
+                    connectionId: 42,
+                    databaseName: 'mydb',
+                }),
+            );
+        });
+
+        expect(mockSetAnalysis).toHaveBeenCalledWith('Partial');
+        expect(hasCachedQueryAnalysis('cut-q', 42, 'mydb')).toBe(false);
+    });
 });
 
 describe('clearQueryAnalysisCache', () => {
@@ -388,7 +411,7 @@ describe('clearQueryAnalysisCache', () => {
     });
 
     it('removes all cached entries', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis.');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis.', complete: true });
         mockGetKnowledgebaseTool.mockResolvedValue(null);
         mockApiGet.mockResolvedValue({});
         mockFormatConnectionContext.mockReturnValue('');

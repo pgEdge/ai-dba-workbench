@@ -113,7 +113,8 @@ project adheres to
   off as if it were complete. The client now asks the model to
   continue the report up to twice and joins the parts; a report that
   is still unfinished ends with a notice that it is incomplete and
-  suggests raising `llm.max_tokens`.
+  suggests raising `llm.max_tokens`. An incomplete report is not
+  cached, so trying the analysis again runs a new one.
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

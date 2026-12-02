@@ -1040,6 +1040,13 @@ off: it is removed from the replayed assistant content as well as left
 unexecuted, since every replayed tool_use needs a tool_result, and a
 turn left with no complete call counts as a thinking-only cutoff.
 
+`runAgenticLoop` returns `{ text, complete }`. A report still cut off
+at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with
+`REPORT_CUT_OFF_NOTICE` (after closing any code fence the cut left
+open) and has `complete: false`. Callers show such a report but never
+cache or persist it, so trying again runs a new analysis; never
+string-match the notice to detect this.
+
 ## Runnable SQL Blocks in Chat
 
 - Never add a second placeholder check: `hasSqlParameters` is the

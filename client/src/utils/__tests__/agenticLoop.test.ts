@@ -13,7 +13,9 @@ import {
     CONTINUE_REPORT_INSTRUCTION,
     MAX_REPORT_CONTINUATIONS,
     REPORT_CUT_OFF_NOTICE,
+    appendCutOffNotice,
     joinContinuation,
+    openFenceCloser,
     runAgenticLoop,
     trimToWordBoundary,
     type AgenticLoopOptions,
@@ -79,7 +81,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('Hello, how can I help?');
         });
@@ -94,7 +96,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('First part.\nSecond part.');
         });
@@ -127,7 +129,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(mockStripPreamble).toHaveBeenCalledWith('Preamble here\n## Stripped content');
             expect(result).toBe('## Stripped content');
@@ -166,7 +168,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('The result is 1.');
             expect(mockApiFetch).toHaveBeenCalledTimes(3);
@@ -198,7 +200,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('Combined analysis.');
             expect(mockApiFetch).toHaveBeenCalledTimes(4);
@@ -271,7 +273,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('Error occurred.');
         });
@@ -301,7 +303,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('I encountered an error.');
         });
@@ -328,7 +330,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('No data was returned.');
         });
@@ -637,7 +639,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('Done.');
         });
@@ -664,7 +666,7 @@ describe('runAgenticLoop', () => {
                 }),
             );
 
-            const result = await runAgenticLoop(baseOptions);
+            const { text: result } = await runAgenticLoop(baseOptions);
 
             expect(result).toBe('Done.');
         });
@@ -722,7 +724,7 @@ describe('runAgenticLoop SQL self-repair', () => {
     it('returns the text unchanged when no validator is supplied', async () => {
         mockApiFetch.mockResolvedValueOnce(textResponse(report));
 
-        expect(await runAgenticLoop(options())).toBe(report);
+        expect((await runAgenticLoop(options())).text).toBe(report);
         expect(mockApiFetch).toHaveBeenCalledTimes(1);
     });
 
@@ -730,7 +732,7 @@ describe('runAgenticLoop SQL self-repair', () => {
         const validator = vi.fn();
         mockApiFetch.mockResolvedValueOnce(textResponse('No SQL here'));
 
-        const result = await runAgenticLoop(
+        const { text: result } = await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
         );
 
@@ -742,7 +744,7 @@ describe('runAgenticLoop SQL self-repair', () => {
         const validator = vi.fn().mockResolvedValue(validResult);
         mockApiFetch.mockResolvedValueOnce(textResponse(report));
 
-        const result = await runAgenticLoop(
+        const { text: result } = await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
         );
 
@@ -755,9 +757,9 @@ describe('runAgenticLoop SQL self-repair', () => {
         const validator = vi.fn().mockResolvedValue(null);
         mockApiFetch.mockResolvedValueOnce(textResponse(report));
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
         expect(mockApiFetch).toHaveBeenCalledTimes(1);
     });
 
@@ -765,9 +767,9 @@ describe('runAgenticLoop SQL self-repair', () => {
         const validator = vi.fn().mockRejectedValue(new Error('offline'));
         mockApiFetch.mockResolvedValueOnce(textResponse(report));
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
     });
 
     it('asks the model once for a correction and returns it', async () => {
@@ -778,7 +780,7 @@ describe('runAgenticLoop SQL self-repair', () => {
             .mockResolvedValueOnce(textResponse(corrected));
 
         const onProgress = vi.fn();
-        const result = await runAgenticLoop(
+        const { text: result } = await runAgenticLoop(
             options({ validateSqlBlocks: validator, onProgress }),
         );
 
@@ -820,9 +822,9 @@ describe('runAgenticLoop SQL self-repair', () => {
                 text: vi.fn().mockResolvedValue('boom'),
             });
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
     });
 
     it('keeps the original text when the repair request throws', async () => {
@@ -831,9 +833,9 @@ describe('runAgenticLoop SQL self-repair', () => {
             .mockResolvedValueOnce(textResponse(report))
             .mockRejectedValueOnce(new Error('network'));
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
     });
 
     it('keeps the original text when the repair answers with a tool call', async () => {
@@ -851,9 +853,9 @@ describe('runAgenticLoop SQL self-repair', () => {
                 text: vi.fn().mockResolvedValue(''),
             });
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
     });
 
     it('keeps the original text when the repair answers with nothing', async () => {
@@ -862,9 +864,9 @@ describe('runAgenticLoop SQL self-repair', () => {
             .mockResolvedValueOnce(textResponse(report))
             .mockResolvedValueOnce(textResponse('   '));
 
-        expect(await runAgenticLoop(
+        expect((await runAgenticLoop(
             options({ validateSqlBlocks: validator }),
-        )).toBe(report);
+        )).text).toBe(report);
     });
 });
 
@@ -974,7 +976,7 @@ describe('runAgenticLoop report selection', () => {
             mockApiFetch.mockResolvedValueOnce(response);
         });
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result).toBe(expected);
         expect(mockApiFetch).toHaveBeenCalledTimes(responses.length);
@@ -1039,7 +1041,7 @@ describe('runAgenticLoop report selection', () => {
         mockStripPreamble.mockImplementation((value: string) =>
             value.replace(/^Preamble\n/, ''));
 
-        const result = await runAgenticLoop({
+        const { text: result } = await runAgenticLoop({
             ...options(),
             validateSqlBlocks: validator,
         });
@@ -1106,7 +1108,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                 'end_turn'));
 
         const opts = options();
-        const result = await runAgenticLoop(opts);
+        const { text: result } = await runAgenticLoop(opts);
 
         expect(result).toBe(report);
         expect(executedCalls().map(c => c.arguments)).toEqual([
@@ -1127,7 +1129,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                 .mockResolvedValueOnce(llm([{ type: 'text', text: report }],
                     'end_turn'));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(report);
             expect(executedCalls()).toEqual([
@@ -1151,7 +1153,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                 'end_turn'));
 
         const opts = options();
-        const result = await runAgenticLoop(opts);
+        const { text: result } = await runAgenticLoop(opts);
 
         expect(result).toBe(report);
         expect(mockApiFetch).toHaveBeenCalledTimes(2);
@@ -1185,7 +1187,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                 .mockResolvedValueOnce(llm([leadIn, call('t2')],
                     'max_tokens'));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(report);
             expect(mockApiFetch).toHaveBeenCalledTimes(4);
@@ -1198,7 +1200,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                 call('t1', {}),
             ], 'max_tokens'));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(report);
             expect(mockApiFetch).toHaveBeenCalledTimes(1);
@@ -1218,7 +1220,7 @@ describe('runAgenticLoop truncated tool calls', () => {
                     { type: 'text', text: '```sql\nSELECT 1;\n```' },
                 ], 'end_turn'));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(report);
             expect(executedCalls().map(c => c.arguments)).toEqual([
@@ -1332,7 +1334,7 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(llm([thinking, text('rising.')]));
         const onProgress = vi.fn();
 
-        const result = await runAgenticLoop(options({ onProgress }));
+        const { text: result } = await runAgenticLoop(options({ onProgress }));
 
         expect(result).toBe(`${trimmed}rising.`);
         expect(onProgress).toHaveBeenCalledWith('Continuing report...');
@@ -1353,7 +1355,7 @@ describe('runAgenticLoop cut-off reports', () => {
                 llm([text('rising and the ap')], 'max_tokens'))
             .mockResolvedValueOnce(llm([text('apply queue is growing.')]));
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result)
             .toBe(`${trimmed}rising and the apply queue is growing.`);
@@ -1370,9 +1372,10 @@ describe('runAgenticLoop cut-off reports', () => {
                 llm([text(`part ${i + 1} and`)], 'max_tokens'));
         }
 
-        const result = await runAgenticLoop(options());
+        const { text: result, complete } = await runAgenticLoop(options());
 
         // Each round drops the trailing "and"; the last is kept untrimmed.
+        expect(complete).toBe(false);
         expect(result).toBe(
             `${trimmed}part 1 part 2 and${REPORT_CUT_OFF_NOTICE}`);
         expect(chatBodies()).toHaveLength(1 + MAX_REPORT_CONTINUATIONS);
@@ -1384,9 +1387,11 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(cutOff())
             .mockResolvedValueOnce(llm([text('rising.')]));
 
-        const result = await runAgenticLoop(options({ maxIterations: 1 }));
+        const { text: result, complete } =
+            await runAgenticLoop(options({ maxIterations: 1 }));
 
         expect(result).toBe(`${trimmed}rising.`);
+        expect(complete).toBe(true);
     });
 
     it.each([
@@ -1410,18 +1415,34 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(cutOff())
             .mockResolvedValueOnce(reply());
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result).toBe(`${partial}${REPORT_CUT_OFF_NOTICE}`);
         expect(chatBodies()).toHaveLength(2);
     });
+
+    it('closes a code fence the cut left open before the notice',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(cutOff())
+                .mockResolvedValueOnce(
+                    llm([text('rising.\n\n```sql\nSELECT 1')], 'max_tokens'))
+                .mockResolvedValueOnce(
+                    llm([text('FROM t')], 'max_tokens'));
+
+            const { text: result, complete } = await runAgenticLoop(options());
+
+            expect(complete).toBe(false);
+            expect(result).toBe(`${trimmed}rising.\n\n\`\`\`sql\nSELECT `
+                + `FROM t\n\`\`\`${REPORT_CUT_OFF_NOTICE}`);
+        });
 
     it('marks the report incomplete when continuing throws', async () => {
         mockApiFetch
             .mockResolvedValueOnce(cutOff())
             .mockRejectedValueOnce(new Error('network down'));
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result).toBe(`${partial}${REPORT_CUT_OFF_NOTICE}`);
     });
@@ -1434,7 +1455,7 @@ describe('runAgenticLoop cut-off reports', () => {
                     llm([text('rising and the ap')], 'max_tokens'))
                 .mockRejectedValueOnce(new Error('network down'));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(
                 `${trimmed}rising and the ap${REPORT_CUT_OFF_NOTICE}`);
@@ -1485,7 +1506,7 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(llm([text(report)], 'max_tokens'))
             .mockResolvedValueOnce(llm([text(more)]));
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result).toBe(`${sent}${more}`);
         expect(chatBodies()[1].messages.at(-2).content[0].text).toBe(sent);
@@ -1498,7 +1519,7 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(
                 llm([text('(superuser), with care.')]));
 
-        const result = await runAgenticLoop(options());
+        const { text: result } = await runAgenticLoop(options());
 
         expect(result)
             .toBe('## Risks\nThis needs elevated rights (superuser), with care.');
@@ -1511,7 +1532,7 @@ describe('runAgenticLoop cut-off reports', () => {
                 .mockResolvedValueOnce(llm([text(report)], 'max_tokens'))
                 .mockResolvedValueOnce(llm([text('b for details.')]));
 
-            const result = await runAgenticLoop(options());
+            const { text: result } = await runAgenticLoop(options());
 
             expect(result).toBe(`${report}b for details.`);
             expect(chatBodies()[1].messages.at(-2).content[0].text)
@@ -1521,7 +1542,7 @@ describe('runAgenticLoop cut-off reports', () => {
     it('does not continue a report that ended normally', async () => {
         mockApiFetch.mockResolvedValueOnce(llm([text(partial)]));
 
-        expect(await runAgenticLoop(options())).toBe(partial);
+        expect((await runAgenticLoop(options())).text).toBe(partial);
         expect(chatBodies()).toHaveLength(1);
     });
 
@@ -1530,7 +1551,7 @@ describe('runAgenticLoop cut-off reports', () => {
             mockApiFetch.mockResolvedValueOnce(
                 llm([text(partial), call('t1', {})], 'max_tokens'));
 
-            expect(await runAgenticLoop(options())).toBe(partial);
+            expect((await runAgenticLoop(options())).text).toBe(partial);
             expect(chatBodies()).toHaveLength(1);
         });
 
@@ -1543,7 +1564,7 @@ describe('runAgenticLoop cut-off reports', () => {
             .mockResolvedValueOnce(llm([text('```sql\nSELECT 1;')],
                 'max_tokens'));
 
-        expect(await runAgenticLoop(options())).toBe(earlier);
+        expect((await runAgenticLoop(options())).text).toBe(earlier);
         expect(chatBodies()).toHaveLength(2);
     });
 
@@ -1572,10 +1593,11 @@ describe('runAgenticLoop cut-off reports', () => {
                     .mockResolvedValueOnce(llm([text(fixed)]));
                 const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
-                const result = await runAgenticLoop(
+                const { text: result, complete } = await runAgenticLoop(
                     options({ validateSqlBlocks }));
 
                 expect(result).toBe(fixed);
+                expect(complete).toBe(true);
                 expect(result).not.toContain(REPORT_CUT_OFF_NOTICE);
                 const repair = chatBodies()[3];
                 expect(repair.messages.at(-2).content[0].text)
@@ -1593,9 +1615,10 @@ describe('runAgenticLoop cut-off reports', () => {
                     .mockResolvedValueOnce(llm([text('## Fix\n')], 'max_tokens'));
                 const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
-                const result = await runAgenticLoop(
+                const { text: result, complete } = await runAgenticLoop(
                     options({ validateSqlBlocks }));
 
+                expect(complete).toBe(false);
                 expect(result).toBe(
                     `${sqlPartial}More still${REPORT_CUT_OFF_NOTICE}`);
                 expect(chatBodies()).toHaveLength(4);
@@ -1607,7 +1630,7 @@ describe('runAgenticLoop cut-off reports', () => {
                 .mockResolvedValueOnce(llm([text(fixed)]));
             const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
-            const result = await runAgenticLoop(options({ validateSqlBlocks }));
+            const { text: result } = await runAgenticLoop(options({ validateSqlBlocks }));
 
             expect(result).toBe(fixed);
             expect(chatBodies()).toHaveLength(2);
@@ -1620,10 +1643,64 @@ describe('runAgenticLoop cut-off reports', () => {
                 .mockResolvedValueOnce(llm([text('## Fix\n')], 'max_tokens'));
             const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
-            const result = await runAgenticLoop(options({ validateSqlBlocks }));
+            const { text: result } = await runAgenticLoop(options({ validateSqlBlocks }));
 
             expect(result).toBe(`${sqlPartial}Done.`);
             expect(chatBodies()).toHaveLength(3);
         });
+    });
+});
+
+describe('openFenceCloser', () => {
+    it.each([
+        { name: 'no fence', report: 'Plain text', closer: '' },
+        { name: 'a closed fence', report: '```sql\nSELECT 1;\n```\n', closer: '' },
+        { name: 'an open backtick fence', report: 'a\n```sql\nSELECT', closer: '```' },
+        { name: 'an open tilde fence', report: '~~~~\ncode', closer: '~~~~' },
+        { name: 'an indented open fence', report: '   ```\ncode', closer: '```' },
+        { name: 'a fence indented as code', report: '    ```\ncode', closer: '' },
+        {
+            name: 'a shorter run inside a longer fence',
+            report: '````\n```\ncode',
+            closer: '````',
+        },
+        {
+            name: 'the other fence character inside a fence',
+            report: '```\n~~~\ncode',
+            closer: '```',
+        },
+        {
+            name: 'an info string on a would-be closer',
+            report: '```\ncode\n```sql\n',
+            closer: '```',
+        },
+        {
+            name: 'a longer closer',
+            report: '```\ncode\n`````\nafter',
+            closer: '',
+        },
+        {
+            name: 'a second fence opened after a closed one',
+            report: '```\na\n```\n~~~\nb',
+            closer: '~~~',
+        },
+    ])('returns $closer for $name', ({ report, closer }) => {
+        expect(openFenceCloser(report)).toBe(closer);
+    });
+});
+
+describe('appendCutOffNotice', () => {
+    it('appends the notice when no fence is open', () => {
+        expect(appendCutOffNotice('Text')).toBe(`Text${REPORT_CUT_OFF_NOTICE}`);
+    });
+
+    it('closes an open fence on a new line first', () => {
+        expect(appendCutOffNotice('```\nSELECT'))
+            .toBe(`\`\`\`\nSELECT\n\`\`\`${REPORT_CUT_OFF_NOTICE}`);
+    });
+
+    it('does not add a blank line when the report ends a line', () => {
+        expect(appendCutOffNotice('~~~\nSELECT\n'))
+            .toBe(`~~~\nSELECT\n~~~${REPORT_CUT_OFF_NOTICE}`);
     });
 });

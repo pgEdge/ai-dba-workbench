@@ -229,7 +229,7 @@ Analyze performance metrics, schema design, security configuration, and replicat
             : createRoutedSqlValidator();
 
         try {
-            const analysisText = await runAgenticLoop({
+            const { text: analysisText, complete } = await runAgenticLoop({
                 messages,
                 tools,
                 systemPrompt,
@@ -240,7 +240,11 @@ Analyze performance metrics, schema design, security configuration, and replicat
             });
 
             setAnalysis(analysisText);
-            analysisCache.set(cacheKey, { analysis: analysisText, timestamp: Date.now() });
+            // A cut-off report is shown but not cached, so trying again
+            // runs a new analysis.
+            if (complete) {
+                analysisCache.set(cacheKey, { analysis: analysisText, timestamp: Date.now() });
+            }
         } catch (err) {
             logger.error('Server analysis error:', err);
             setActiveTools([]);

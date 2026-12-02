@@ -44,6 +44,17 @@ export interface AgenticLoopOptions {
     validateSqlBlocks?: SqlBlockValidator;
 }
 
+/** The report an agentic loop produced. */
+export interface AgenticLoopResult {
+    /** The report, ending with {@link REPORT_CUT_OFF_NOTICE} if cut off. */
+    text: string;
+    /**
+     * False when the output budget cut the report off, so a caller
+     * shows it but does not cache it as a finished analysis.
+     */
+    complete: boolean;
+}
+
 /**
  * Prompt used for the single SQL self-repair round.
  */
@@ -172,6 +183,42 @@ export const CONTINUE_REPORT_INSTRUCTION =
     + 'the report from exactly where it stopped, starting with the next '
     + 'character. Do not repeat any text you already wrote, do not add a '
     + 'preamble or comment, and do not call tools.';
+
+/**
+ * Return the line that closes a code fence the report leaves open, or
+ * '' when every fence is closed. Follows CommonMark: a fence is three or
+ * more backticks or tildes indented at most three spaces, and only a
+ * run of the same character at least as long closes it.
+ */
+export function openFenceCloser(report: string): string {
+    let open = '';
+    for (const line of report.split('\n')) {
+        const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+        if (!fence) {
+            continue;
+        }
+        if (!open) {
+            open = fence;
+        } else if (fence[0] === open[0] && fence.length >= open.length
+            && line.trim() === fence) {
+            open = '';
+        }
+    }
+    return open;
+}
+
+/**
+ * Append {@link REPORT_CUT_OFF_NOTICE}, first closing any code fence the
+ * cut left open so the notice is not rendered as code.
+ */
+export function appendCutOffNotice(report: string): string {
+    const closer = openFenceCloser(report);
+    if (!closer) {
+        return report + REPORT_CUT_OFF_NOTICE;
+    }
+    const newline = report.endsWith('\n') ? '' : '\n';
+    return report + newline + closer + REPORT_CUT_OFF_NOTICE;
+}
 
 /** Continuation requests allowed for one cut-off report. */
 export const MAX_REPORT_CONTINUATIONS = 2;
@@ -348,12 +395,12 @@ async function continueReport(
  *
  * Returns the report with any conversational preamble stripped: the
  * final turn's text when it is a report, otherwise the latest report
- * the model wrote alongside tool calls. Throws rather than returning
- * an empty report.
+ * the model wrote alongside tool calls, and whether it is complete.
+ * Throws rather than returning an empty report.
  */
 export async function runAgenticLoop(
     options: AgenticLoopOptions,
-): Promise<string> {
+): Promise<AgenticLoopResult> {
     const { messages, maxIterations, onActiveTools, onProgress } = options;
 
     let iterations = 0;
@@ -398,8 +445,8 @@ export async function runAgenticLoop(
             // The repair round only replaces the report with a reply that
             // ended normally, so a replaced report is no longer cut off.
             return complete || repaired !== report
-                ? repaired
-                : repaired + REPORT_CUT_OFF_NOTICE;
+                ? { text: repaired, complete: true }
+                : { text: appendCutOffNotice(repaired), complete: false };
         }
 
         const turnText = joinText(data);

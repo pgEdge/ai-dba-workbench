@@ -120,7 +120,7 @@ describe('useAlertAnalysis', () => {
         mockLoading = false;
         mockError = null;
         clearAlertAnalysisCache();
-        mockRunAgenticLoop.mockResolvedValue('Analysis complete.');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis complete.', complete: true });
         mockApiGet.mockResolvedValue({});
         mockApiPut.mockResolvedValue({});
     });
@@ -174,7 +174,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze sets analysis result on success', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('The alert analysis result.');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'The alert analysis result.', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -186,7 +186,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze saves result to server when alert has id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis text');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis text', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
         const alert = makeAlertInput({ id: 42, metricValue: 90 });
@@ -206,7 +206,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze does not save to server when alert has no id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis text');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis text', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
         const alert = makeAlertInput({ id: undefined });
@@ -232,7 +232,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze sets loading to false in finally block', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Result');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Result', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -264,7 +264,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('does not use server cache when metric value differs by more than 10%', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Fresh analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Fresh analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -284,7 +284,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('uses client-side cache on second call with same alert id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('First analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'First analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -309,8 +309,29 @@ describe('useAlertAnalysis', () => {
         expect(mockSetAnalysis).toHaveBeenLastCalledWith('First analysis');
     });
 
+    it('shows but does not cache or save a cut-off analysis', async () => {
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Partial', complete: false });
+
+        const { result } = renderHook(() => useAlertAnalysis());
+        const alert = makeAlertInput({ id: 250, metricValue: 50 });
+
+        await act(async () => {
+            await result.current.analyze(alert);
+        });
+
+        expect(mockSetAnalysis).toHaveBeenCalledWith('Partial');
+        expect(mockApiPut).not.toHaveBeenCalled();
+
+        // Trying again runs a new analysis rather than reusing the cut-off one.
+        await act(async () => {
+            await result.current.analyze(alert);
+        });
+
+        expect(mockRunAgenticLoop).toHaveBeenCalledTimes(2);
+    });
+
     it('clearAlertAnalysisCache clears the client cache', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -409,7 +430,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('handles apiPut failure silently', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis', complete: true });
         mockApiPut.mockRejectedValueOnce(new Error('Save failed'));
 
         const { result } = renderHook(() => useAlertAnalysis());

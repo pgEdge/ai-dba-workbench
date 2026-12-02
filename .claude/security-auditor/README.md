@@ -535,8 +535,11 @@ moved.
   connection string setting such as `primary_conninfo` as stored when
   `RedactedText` leaves it unchanged, as it leaves one the collector
   redacted, and whole as `********` otherwise, never partly rewritten,
-  and masks the whole of any other credential setting;
-  `query_datastore` keeps `MaskedSetting`, which masks both whole;
+  returns a shell-command setting such as `archive_command` as stored
+  only when it matches `redactedShellCommandPattern` (already in
+  `pgsettings.RedactShellCommand`'s output form) and masks it whole otherwise
+  (#911), and masks the whole of any other credential setting;
+  `query_datastore` keeps `MaskedSetting`, which masks all of them whole;
   changes are detected on the raw values, and `get_timeline_events`
   lists no details). The latest routes and the timeline then run a Go
   `pgsettings.RedactValue` pass (`metrics.RedactProbeRows`,

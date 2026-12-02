@@ -82,6 +82,15 @@ project adheres to
 
 ### Fixed
 
+- Return archive and recovery commands, such as `archive_command` and
+  `restore_command`, with their program name from
+  `GET /api/v1/metrics/latest`, the latest-rows mode of
+  `GET /api/v1/metrics/query` and timeline configuration change
+  events, as the collector stores them
+  (`PGPASSWORD=******** pgbackrest ********`), rather than replacing
+  the whole value with `********`. A value not already in that form is
+  still returned as `********`. (#911)
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

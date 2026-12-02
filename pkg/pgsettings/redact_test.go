@@ -137,6 +137,26 @@ func TestIsConnectionStringSetting(t *testing.T) {
 	}
 }
 
+func TestIsShellCommandSetting(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"archive_command", true},
+		{"ARCHIVE_CLEANUP_COMMAND", true},
+		{"restore_command", true},
+		{"recovery_end_command", true},
+		{"ssl_passphrase_command", false},
+		{"primary_conninfo", false},
+		{"work_mem", false},
+	}
+	for _, tt := range tests {
+		if got := IsShellCommandSetting(tt.name); got != tt.want {
+			t.Errorf("IsShellCommandSetting(%q) = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestRedactShellCommand(t *testing.T) {
 	tests := []struct {
 		name, command, want string

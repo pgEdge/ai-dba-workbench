@@ -2756,7 +2756,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/timeline/events": {
 			Get: &OpenAPIOperation{
 				Summary:     "List timeline events",
-				Description: "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, or the whole of any other credential value, masked as ********",
+				Description: "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, the arguments and environment variable values of an archive or recovery command such as archive_command, or the whole of any other credential value, masked as ********",
 				OperationID: "listTimelineEvents",
 				Tags:        []string{"Timeline"},
 				Security:    bearerAuth,
@@ -4208,7 +4208,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/metrics/latest": {
 			Get: &OpenAPIOperation{
 				Summary:     "Get latest probe snapshot",
-				Description: "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
+				Description: "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), an archive or recovery command such as archive_command is returned as stored only when it is already in the redacted form the collector stores, keeping its program name, other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
 				OperationID: "getLatestSnapshot",
 				Tags:        []string{"Metrics"},
 				Security:    bearerAuth,

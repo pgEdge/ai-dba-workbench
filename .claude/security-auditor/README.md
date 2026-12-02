@@ -691,6 +691,8 @@ moved.
   populated `AdminPermissions` map is correct and deliberate, not a
   contradiction: the token may exercise the permissions it names, but
   cannot pass a gate that would hand it every permission at once.
+  `tools/list` on `/mcp/v1` and `/api/v1/mcp/tools` both use
+  `ListForContext`; `resources/list` and `prompts/list` are unfiltered.
 - Everything on these paths fails closed: an unreadable scope denies
   (and withdraws `IsSuperuser` in the report), and an API-token
   context carrying no token id denies. Session callers carry no token

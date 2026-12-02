@@ -18,8 +18,8 @@ import (
 )
 
 // TestProviderListsToolsInStableOrder covers the provider's full tool
-// set on both listing paths: List feeds MCP tools/list, and
-// ListForContext feeds the web client, which sends the list to the LLM.
+// set and ListForContext, which feeds both MCP tools/list and the web
+// client.
 func TestProviderListsToolsInStableOrder(t *testing.T) {
 	provider := newExecuteProvider(t, &config.Config{})
 
@@ -27,7 +27,7 @@ func TestProviderListsToolsInStableOrder(t *testing.T) {
 		name string
 		list func() []mcp.Tool
 	}{
-		{name: "List", list: provider.List},
+		{name: "AllToolsUnfiltered", list: provider.AllToolsUnfiltered},
 		{name: "ListForContext superuser", list: func() []mcp.Tool {
 			return provider.ListForContext(superuserContext())
 		}},

@@ -310,10 +310,24 @@ func (p *ContextAwareProvider) RegisterTools(ctx context.Context) error {
 	return nil
 }
 
-// List returns all registered tool definitions
-// Note: This returns ALL tools without RBAC filtering. Use ListForContext for filtered results.
-func (p *ContextAwareProvider) List() []mcp.Tool {
+// AllToolsUnfiltered returns every registered tool definition without
+// RBAC filtering. It must never reach a caller: listings go through
+// ListForContext. Its only production use is CompactDescriptions.
+func (p *ContextAwareProvider) AllToolsUnfiltered() []mcp.Tool {
 	return p.baseRegistry.List()
+}
+
+// CompactDescriptions maps each registered tool's name to its compact
+// description, omitting tools that have none. The LLM proxy applies
+// these to the tools a client sends, so it needs no tool definitions.
+func (p *ContextAwareProvider) CompactDescriptions() map[string]string {
+	descs := make(map[string]string)
+	for _, t := range p.AllToolsUnfiltered() {
+		if t.CompactDescription != "" {
+			descs[t.Name] = t.CompactDescription
+		}
+	}
+	return descs
 }
 
 // rbacExemptTools lists tools that bypass MCP tool RBAC filtering.

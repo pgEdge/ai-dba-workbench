@@ -55,6 +55,19 @@ func registerDatastoreHandler(mux *http.ServeMux, handler routeRegistrar, authWr
 // audited.
 var denialRecorderWired func(handler any)
 
+// compactDescriptionSource supplies the tool-name to compact-description
+// map the LLM proxy needs, without exposing the unfiltered tool catalog.
+type compactDescriptionSource interface {
+	CompactDescriptions() map[string]string
+}
+
+// handlerToolProvider is what the HTTP handlers need from the tool provider:
+// the RBAC-filtered REST bridge plus the compact descriptions.
+type handlerToolProvider interface {
+	api.ContextAwareToolProvider
+	compactDescriptionSource
+}
+
 // HandlerDependencies holds all dependencies needed for HTTP handlers
 type HandlerDependencies struct {
 	AuthStore    *auth.AuthStore
@@ -65,7 +78,7 @@ type HandlerDependencies struct {
 	Config       *config.Config
 	OverviewGen  *overview.Generator
 	OverviewHub  *overview.Hub
-	ToolProvider api.ContextAwareToolProvider
+	ToolProvider handlerToolProvider
 	AIEnabled    bool
 
 	// OIDCProvider is the discovered identity provider, or nil when
@@ -644,18 +657,13 @@ func overviewRateLimits(cfg *config.Config) overview.RateLimits {
 // setupLLMHandlers configures LLM proxy endpoints by mounting the
 // library LLM proxy handler under /api/v1/llm. Returns an error if the
 // proxy handler cannot be constructed.
-func setupLLMHandlers(mux *http.ServeMux, cfg *config.Config, toolProvider api.ContextAwareToolProvider, memoryStore *memory.Store, authStore *auth.AuthStore) error {
-	// Build a compact description lookup map from registered tools.
+func setupLLMHandlers(mux *http.ServeMux, cfg *config.Config, descSource compactDescriptionSource, memoryStore *memory.Store, authStore *auth.AuthStore) error {
 	// The web client sends tools without CompactDescription populated,
 	// so the proxy's TransformRequest hook looks them up server-side and
 	// applies them before dispatch.
 	compactDescs := make(map[string]string)
-	if toolProvider != nil {
-		for _, t := range toolProvider.List() {
-			if t.CompactDescription != "" {
-				compactDescs[t.Name] = t.CompactDescription
-			}
-		}
+	if descSource != nil {
+		compactDescs = descSource.CompactDescriptions()
 	}
 
 	// Create LLM proxy configuration

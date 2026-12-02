@@ -707,9 +707,25 @@ with `GetMCPPrivilege` first refuses the wildcard (finding C9). Branch on
 individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
 `groupHoldsMCPWildcard` and says the privilege is held through `*`
 (`TestRevokeMCPPrivilegeHeldThroughWildcard`).
-The MCP JSON-RPC `tools/list` uses the
-unfiltered `List()`, so only the REST bridge (`/api/v1/mcp/tools`,
-the chat's source) hides a tool the caller cannot run.
+Both tool listings go through
+`ListForContext`: the REST bridge (`/api/v1/mcp/tools`, the chat's
+source) and the MCP JSON-RPC `tools/list`, which passes the request
+context because `mcp.ToolProvider` has no unfiltered `List()`, and
+neither does `api.ContextAwareToolProvider`. Keep it that way, so a
+new transport cannot list unfiltered by accident. The one unfiltered
+accessor left is `ContextAwareProvider.AllToolsUnfiltered`; production
+uses it only in `CompactDescriptions`, which `setupLLMHandlers`
+(`cmd/mcp-server/handlers.go`) consumes through the narrow
+`compactDescriptionSource` interface to build the LLM proxy's
+name-to-compact-description map. Anywhere else, use it in tests only.
+`TestToolsListMatchesCallPrivileges` (`internal/mcp`) checks, per
+principal (including a scoped token naming a tool its owner lacks),
+that `tools/list` names exactly the tools `tools/call` admits, and
+that `tools/list` with no Authorization header returns 401 naming no
+tool; it reads the public tool set from
+`registerMCPPrivileges`' source with `go/parser`, since package main
+cannot be imported. The MCP `resources/list` and `prompts/list` still
+use the unfiltered `List()`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing

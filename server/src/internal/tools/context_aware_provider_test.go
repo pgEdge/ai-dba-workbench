@@ -66,7 +66,7 @@ func TestContextAwareProvider_List(t *testing.T) {
 
 	t.Run("returns all tools regardless of connection state", func(t *testing.T) {
 		// List tools - should return all tools
-		tools := provider.List()
+		tools := provider.AllToolsUnfiltered()
 
 		// Should have all 19 tools (no filtering)
 		expectedTools := []string{
@@ -287,7 +287,7 @@ func TestContextAwareProvider_RegisterTools_WithContext(t *testing.T) {
 	}
 
 	// Verify tools are registered in base registry
-	tools := provider.List()
+	tools := provider.AllToolsUnfiltered()
 	if len(tools) == 0 {
 		t.Error("Expected tools to be registered")
 	}

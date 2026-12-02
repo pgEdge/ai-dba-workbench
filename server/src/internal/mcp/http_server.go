@@ -382,7 +382,7 @@ func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSON
 			Result:  json.RawMessage(`{}`),
 		}
 	case "tools/list":
-		return s.handleToolsListHTTP(req)
+		return s.handleToolsListHTTP(ctx, req)
 	case "tools/call":
 		return s.handleToolCallHTTP(ctx, req)
 	case "resources/list":
@@ -417,9 +417,8 @@ func (s *Server) handleInitializeHTTP(req JSONRPCRequest) JSONRPCResponse {
 	}
 }
 
-func (s *Server) handleToolsListHTTP(req JSONRPCRequest) JSONRPCResponse {
-	tools := s.tools.List()
-	result := ToolsListResult{Tools: tools}
+func (s *Server) handleToolsListHTTP(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
+	result := ToolsListResult{Tools: s.listTools(ctx)}
 
 	return JSONRPCResponse{
 		JSONRPC: "2.0",

@@ -27,17 +27,23 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/overview"
 )
 
-// stubToolProvider is the smallest ContextAwareToolProvider the server
-// will accept: SetupHandlers only needs List for the compact-description
-// lookup and the REST bridge only needs the interface satisfied.
+// stubToolProvider is the smallest handlerToolProvider the server will
+// accept: SetupHandlers only needs CompactDescriptions for the LLM proxy
+// and the REST bridge only needs the interface satisfied.
 type stubToolProvider struct {
 	tools     []mcp.Tool
-	listCalls int
+	descCalls int
 }
 
-func (p *stubToolProvider) List() []mcp.Tool {
-	p.listCalls++
-	return p.tools
+func (p *stubToolProvider) CompactDescriptions() map[string]string {
+	p.descCalls++
+	descs := make(map[string]string)
+	for _, t := range p.tools {
+		if t.CompactDescription != "" {
+			descs[t.Name] = t.CompactDescription
+		}
+	}
+	return descs
 }
 
 func (p *stubToolProvider) ListForContext(context.Context) []mcp.Tool {
@@ -181,7 +187,7 @@ func TestSetupHandlersRegistersOptionalEndpoints(t *testing.T) {
 		}
 	}
 
-	if provider.listCalls == 0 {
+	if provider.descCalls == 0 {
 		t.Error("Expected the tool provider to be consulted for compact descriptions")
 	}
 	if !strings.Contains(output, "Memory management: ENABLED") {

@@ -100,13 +100,13 @@ Returns TSV data with:
 - connection_id: Connection ID (included when querying across all connections; empty for a system alert)
 - connection_name: Connection name (included when querying across all connections; "AI DBA Workbench alerter" for a system alert)
 - id: Alert ID
-- triggered_at: When the alert was triggered
+- triggered_at: When the alert was triggered (UTC)
 - severity: Alert severity (info, warning, critical)
 - title: Alert title
 - metric_value: The metric value that triggered the alert
 - threshold_value: The threshold that was exceeded
 - status: Current status (active, cleared, acknowledged)
-- cleared_at: When the alert was cleared (if applicable)
+- cleared_at: When the alert was cleared, in UTC (if applicable)
 - false_positive: Whether the alert was marked as a false positive (true/false, empty if not acknowledged)
 - acknowledged_by: Username of who acknowledged the alert (empty if not acknowledged)
 - notes: Acknowledgment notes/message (empty if not acknowledged)
@@ -380,7 +380,7 @@ func alertHistorySingleConnection(
 		// Format row
 		fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			id,
-			triggeredAt.Format(time.RFC3339),
+			formatUTC(triggeredAt),
 			severity,
 			tsv.FormatValue(title),
 			formatOptionalFloat(metricValue),
@@ -523,7 +523,7 @@ func alertHistoryAllConnections(
 			connIDText,
 			tsv.FormatValue(connNameText),
 			id,
-			triggeredAt.Format(time.RFC3339),
+			formatUTC(triggeredAt),
 			severity,
 			tsv.FormatValue(title),
 			formatOptionalFloat(metricValue),
@@ -582,7 +582,7 @@ func parseAlertHistoryWindow(args map[string]any, now time.Time) (start, end *ti
 	if end != nil && end.Before(t) {
 		return fail(fmt.Sprintf("Invalid time range: time_end must not be before time_start (%s); "+
 			"give both, e.g. time_start='2026-11-21T17:00:00Z', time_end='2026-11-21T19:00:00Z'",
-			t.Format(time.RFC3339)))
+			formatUTC(t)))
 	}
 	return &t, end, nil, nil
 }
@@ -593,9 +593,9 @@ func alertHistoryTimeInfo(start, end *time.Time) string {
 	case start == nil:
 		return "all time"
 	case end == nil:
-		return "since " + start.Format(time.RFC3339)
+		return "since " + formatUTC(*start)
 	default:
-		return start.Format(time.RFC3339) + " to " + end.Format(time.RFC3339)
+		return formatUTC(*start) + " to " + formatUTC(*end)
 	}
 }
 
@@ -660,7 +660,7 @@ func formatOptionalTime(t *time.Time) string {
 	if t == nil {
 		return ""
 	}
-	return t.Format(time.RFC3339)
+	return formatUTC(*t)
 }
 
 // formatOptionalBool formats an optional bool pointer for TSV output

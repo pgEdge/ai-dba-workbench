@@ -157,25 +157,20 @@ func writeMetricsSummary(sb *strings.Builder, cols []string, sums, peaks []metri
 		fields[0] = col
 		if s.count > 0 {
 			copy(fields[1:], []string{
-				roundedMetricValue(s.minRaw), bucketTimeText(s.minAt),
-				roundedMetricValue(s.maxRaw), bucketTimeText(s.maxAt),
+				roundedMetricValue(s.minRaw), formatUTC(s.minAt),
+				roundedMetricValue(s.maxRaw), formatUTC(s.maxAt),
 				roundFloat(s.sum / float64(s.count)), roundedMetricValue(s.lastRaw),
 			})
 		}
 		if s.hasRise {
-			fields[7], fields[8] = roundFloat(s.rise), bucketTimeText(s.riseAt)
+			fields[7], fields[8] = roundFloat(s.rise), formatUTC(s.riseAt)
 		}
 		if i < len(peaks) && peaks[i].count > 0 {
-			fields[9], fields[10] = roundedMetricValue(peaks[i].maxRaw), bucketTimeText(peaks[i].maxAt)
+			fields[9], fields[10] = roundedMetricValue(peaks[i].maxRaw), formatUTC(peaks[i].maxAt)
 		}
 		sb.WriteString(strings.Join(fields, "\t"))
 		sb.WriteString("\n")
 	}
-}
-
-// bucketTimeText formats a bucket time for the summary and the series.
-func bucketTimeText(t time.Time) string {
-	return t.Format(time.RFC3339)
 }
 
 // roundedMetricValue formats a metric value as formatMetricValue does,

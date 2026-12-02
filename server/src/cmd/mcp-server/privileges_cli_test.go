@@ -384,10 +384,17 @@ func TestRegisterPrivilegeCommandRefusesWildcard(t *testing.T) {
 }
 
 // TestRegisterMCPPrivilegesWithLegacyWildcardRow checks startup
-// registration completes on a store that already holds a row named
-// "*", written before the name was reserved.
+// registration completes beside a legacy row named "*" that a token
+// scope keeps from being pruned.
 func TestRegisterMCPPrivilegesWithLegacyWildcardRow(t *testing.T) {
 	dataDir, store := newCLITestStore(t)
+	if err := store.CreateUser("alice", cliTestPassword, "", "", ""); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	_, token, err := cliStore(store).CreateToken("alice", "legacy scope", nil, true)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
 	store.Close()
 
 	db, err := sql.Open("sqlite", filepath.Join(dataDir, "auth.db"))
@@ -399,6 +406,13 @@ func TestRegisterMCPPrivilegesWithLegacyWildcardRow(t *testing.T) {
 	); err != nil {
 		t.Fatalf("failed to insert legacy row: %v", err)
 	}
+	if _, err := db.Exec(
+		`INSERT INTO token_mcp_scope (token_id, privilege_identifier_id)
+         SELECT ?, id FROM mcp_privilege_identifiers WHERE identifier = '*'`,
+		token.ID,
+	); err != nil {
+		t.Fatalf("failed to scope token to legacy row: %v", err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("failed to close auth.db: %v", err)
 	}
@@ -408,6 +422,9 @@ func TestRegisterMCPPrivilegesWithLegacyWildcardRow(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer store.Close()
+	if priv, err := store.GetMCPPrivilege("*"); err != nil || priv == nil {
+		t.Fatalf("legacy row pruned before registration: %v", err)
+	}
 
 	registerMCPPrivileges(store)
 

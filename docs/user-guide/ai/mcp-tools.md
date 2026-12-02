@@ -254,7 +254,9 @@ than 100000, and the total is left out if counting fails.
 When `columns` is omitted, each text or JSON value longer than 200 characters
 is cut to its first 200 characters and marked with the number of characters
 left out; masking runs first, so a cut never exposes part of a masked value.
-Name the column in `columns` to return its values whole.
+Name the column in `columns` to return its values whole. The `aggregate`
+shape returns its `group_by` values whole, so that each group stays
+distinct.
 
 Each query runs in a read-only transaction with a statement timeout. When a
 query fails at run time, the tool returns a general message rather than the

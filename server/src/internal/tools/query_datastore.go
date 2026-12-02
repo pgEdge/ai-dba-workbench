@@ -188,9 +188,12 @@ func QueryDatastoreTool(pool *pgxpool.Pool, rbacChecker *auth.RBACChecker, visib
 			redactDatastoreStatements(qr, src)
 
 			// Values are cut only after masking, so a cut cannot leave
-			// part of a credential unmasked.
+			// part of a credential unmasked. The aggregate shape is
+			// never cut: its outputs are group_by keys and aggregates
+			// of columns the caller named, and a cut key could make
+			// two groups read alike.
 			cut := 0
-			if len(req.Columns) == 0 {
+			if len(req.Columns) == 0 && req.Shape != datastoreShapeAggregate {
 				cut = cutLongValues(qr.Rows, datastoreCellChars)
 				if cut > 0 {
 					qr.ResultsTSV = tsv.FormatResults(qr.ColumnNames, qr.Rows)

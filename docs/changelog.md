@@ -172,7 +172,8 @@ project adheres to
   of 200; a larger value, up to the former maximum of 1000, is
   lowered to 200 with a note rather than refused. When `columns` is
   omitted, text and JSON values longer than 200 characters are cut
-  and marked; naming a column returns its values whole. The line
+  and marked; naming a column returns its values whole, and the
+  `aggregate` shape's group keys are never cut. The line
   before the rows now gives the total number of matching rows, and an
   empty page past the end names the last page.
 

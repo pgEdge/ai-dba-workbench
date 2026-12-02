@@ -11,6 +11,7 @@ package tools
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -619,28 +620,55 @@ func TestBuildDatastoreQueryMetricDefaultWindow(t *testing.T) {
 }
 
 // TestBuildDatastoreCountQuery checks the count wraps the page statement
-// without its LIMIT and OFFSET, stops one row past datastoreMaxRows, and
-// binds the same parameters before its own.
+// without its ORDER BY, LIMIT and OFFSET, stops one row past
+// datastoreMaxRows, and binds the same parameters before its own. The
+// latest shape keeps the ORDER BY inside its DISTINCT ON.
 func TestBuildDatastoreCountQuery(t *testing.T) {
-	req := mustParse(t, map[string]any{"source": "pg_stat_database", "page": float64(3)})
-	page, pageArgs, err := buildDatastoreQuery(testMetricSource(), req, everyone, testNow)
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"rows", map[string]any{"source": "pg_stat_database", "page": float64(3)}},
+		{"latest", map[string]any{"source": "pg_stat_database", "shape": "latest"}},
+		{"aggregate", map[string]any{"source": "pg_stat_database", "shape": "aggregate",
+			"aggregation": "count", "group_by": []any{"datname"}}},
 	}
-	sql, args, err := buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inner := strings.TrimSuffix(page, " LIMIT $3 OFFSET $4")
-	if want := "SELECT count(*) FROM (" + inner + " LIMIT $3) AS counted"; sql != want {
-		t.Errorf("SQL =\n%s\nwant\n%s", sql, want)
-	}
-	if len(args) != 3 || args[0] != pageArgs[0] || args[1] != pageArgs[1] || args[2] != int64(datastoreMaxRows+1) {
-		t.Errorf("args = %v", args)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := mustParse(t, tc.args)
+			page, pageArgs, err := buildDatastoreQuery(testMetricSource(), req, everyone, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sql, args, err := buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := len(pageArgs)
+			cut := strings.LastIndex(page, " ORDER BY ")
+			if cut < 0 || !strings.HasSuffix(page, fmt.Sprintf(" LIMIT $%d OFFSET $%d", n-1, n)) {
+				t.Fatalf("page SQL lacks a final ORDER BY, LIMIT and OFFSET: %s", page)
+			}
+			if want := "SELECT count(*) FROM (" + page[:cut] + fmt.Sprintf(" LIMIT $%d) AS counted", n-1); sql != want {
+				t.Errorf("SQL =\n%s\nwant\n%s", sql, want)
+			}
+			if tc.name == "latest" && !strings.Contains(sql, " ORDER BY ") {
+				t.Errorf("latest count lost its DISTINCT ON ordering: %s", sql)
+			}
+			if len(args) != n-1 || args[n-2] != int64(datastoreMaxRows+1) {
+				t.Fatalf("args = %v", args)
+			}
+			for i := range n - 2 {
+				if args[i] != pageArgs[i] {
+					t.Errorf("arg %d = %v, page has %v", i, args[i], pageArgs[i])
+				}
+			}
+		})
 	}
 
+	req := mustParse(t, map[string]any{"source": "pg_stat_database"})
 	req.PageSize = 0
-	_, _, err = buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
+	_, _, err := buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
 	wantErr(t, err, "page_size")
 }
 

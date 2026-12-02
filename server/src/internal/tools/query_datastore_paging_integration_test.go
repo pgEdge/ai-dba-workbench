@@ -83,6 +83,19 @@ func TestQueryDatastoreCutsLongValuesIntegration(t *testing.T) {
 			}
 		}
 	})
+	// The aggregate shape names no columns, but its group keys must
+	// stay whole, or two groups could read alike.
+	t.Run("aggregate group keys", func(t *testing.T) {
+		text, isErr := call(t, tool, admin, map[string]any{"source": "alerts", "shape": "aggregate",
+			"aggregation": "count", "group_by": []any{"ai_analysis"}})
+		if isErr || strings.Contains(text, "cut") {
+			t.Fatalf("group keys should come back whole: %s", text)
+		}
+		rows := parseResultRows(t, text)
+		if len(rows) != 1 || rows[0]["ai_analysis"] != strings.Repeat("a", 2000) || rows[0]["count"] != "3" {
+			t.Errorf("rows = %v", rows)
+		}
+	})
 }
 
 func TestQueryDatastoreTotalsIntegration(t *testing.T) {

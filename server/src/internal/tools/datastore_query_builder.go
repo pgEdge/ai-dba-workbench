@@ -567,21 +567,22 @@ func qualified(alias, column string) string {
 //
 // explain is the caller's concern: the statement is the same either way.
 func buildDatastoreQuery(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, []any, error) {
-	sql, q, err := buildDatastoreStatement(src, req, vis, now)
+	sql, orderBy, q, err := buildDatastoreStatement(src, req, vis, now)
 	if err != nil {
 		return "", nil, err
 	}
 	limit := q.bind(int64(req.PageSize) + 1)
 	offset := q.bind(int64(req.Page-1) * int64(req.PageSize))
-	return sql + " LIMIT " + limit + " OFFSET " + offset, q.args, nil
+	return sql + orderBy + " LIMIT " + limit + " OFFSET " + offset, q.args, nil
 }
 
 // buildDatastoreCountQuery returns a statement counting the rows
 // buildDatastoreQuery's statement would return over every page, up to
 // datastoreMaxRows+1, so the count does no more work than paging to the
-// last reachable page would.
+// last reachable page would. It leaves out the ORDER BY, which cannot
+// change a count and would make the statement sort every matching row.
 func buildDatastoreCountQuery(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, []any, error) {
-	sql, q, err := buildDatastoreStatement(src, req, vis, now)
+	sql, _, q, err := buildDatastoreStatement(src, req, vis, now)
 	if err != nil {
 		return "", nil, err
 	}
@@ -590,15 +591,16 @@ func buildDatastoreCountQuery(src datastoreSource, req datastoreRequest, vis vis
 }
 
 // buildDatastoreStatement builds buildDatastoreQuery's statement without
-// its LIMIT and OFFSET, and returns it with the query holding its bind
-// parameters so far.
-func buildDatastoreStatement(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, *datastoreQuery, error) {
+// its ORDER BY, LIMIT and OFFSET, and returns it with its ORDER BY
+// clause (empty, or starting with a space) and the query holding its
+// bind parameters so far.
+func buildDatastoreStatement(src datastoreSource, req datastoreRequest, vis visibleSet, now time.Time) (string, string, *datastoreQuery, error) {
 	if err := checkDatastoreRequest(src, req); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	columns, err := datastoreColumns(src, req)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 
 	q := &datastoreQuery{}
@@ -606,27 +608,31 @@ func buildDatastoreStatement(src datastoreSource, req datastoreRequest, vis visi
 	// the time window), and conditions the caller's own filters.
 	inner, window, err := serverConditions(q, src, req, vis, now)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	conditions, err := filterConditions(q, src, req.Filters)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 
 	from, err := scopedFrom(src, inner)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	where := ""
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
 
-	sql, err := shapeStatement(q, src, req, columns, window, from, where)
+	sql, order, err := shapeStatement(q, src, req, columns, window, from, where)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	return sql, q, nil
+	orderBy := ""
+	if len(order) > 0 {
+		orderBy = " ORDER BY " + strings.Join(order, ", ")
+	}
+	return sql, orderBy, q, nil
 }
 
 // checkDatastoreRequest repeats parseDatastoreRequest's limits, so a
@@ -743,9 +749,9 @@ func filterConditions(q *datastoreQuery, src datastoreSource, filters []datastor
 	return conditions, nil
 }
 
-// shapeStatement builds the statement for req.Shape, without its LIMIT
-// and OFFSET.
-func shapeStatement(q *datastoreQuery, src datastoreSource, req datastoreRequest, columns []string, window datastoreWindow, from, where string) (string, error) {
+// shapeStatement builds the statement for req.Shape, without its ORDER
+// BY, LIMIT and OFFSET, and returns the terms of its ORDER BY.
+func shapeStatement(q *datastoreQuery, src datastoreSource, req datastoreRequest, columns []string, window datastoreWindow, from, where string) (string, []string, error) {
 	switch req.Shape {
 	case datastoreShapeLatest:
 		return latestStatement(src, req, columns, from, where)
@@ -1513,12 +1519,12 @@ func sourceColumnCheck(src datastoreSource) func(string) error {
 
 // rowsStatement selects filtered rows, newest first by default, and
 // breaks ties by the source's row key.
-func rowsStatement(src datastoreSource, req datastoreRequest, columns []string, from, where string) (string, error) {
+func rowsStatement(src datastoreSource, req datastoreRequest, columns []string, from, where string) (string, []string, error) {
 	var order []string
 	if len(req.OrderBy) > 0 {
 		terms, err := orderTerms(req.OrderBy, datastoreTableAlias, sourceColumnCheck(src))
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		order = terms
 	} else if src.TimeColumn != "" {
@@ -1527,8 +1533,7 @@ func rowsStatement(src datastoreSource, req datastoreRequest, columns []string, 
 	name := func(c string) string { return qualified(datastoreTableAlias, c) }
 	order = tieBreakTerms(order, datastoreRowKey(src), name)
 	selected := append(slices.Clone(columns), rawStatementNames(src, columns)...)
-	return "SELECT " + selectList(datastoreTableAlias, selected) + " FROM " + from + where +
-		" ORDER BY " + strings.Join(order, ", "), nil
+	return "SELECT " + selectList(datastoreTableAlias, selected) + " FROM " + from + where, order, nil
 }
 
 // latestStatement selects the newest row per connection and entity key,
@@ -1537,7 +1542,7 @@ func rowsStatement(src datastoreSource, req datastoreRequest, columns []string, 
 // inside, before the newest row is picked. The caller's ordering, if
 // any, is followed by the distinct keys, which identify a row of the
 // result.
-func latestStatement(src datastoreSource, req datastoreRequest, columns []string, from, where string) (string, error) {
+func latestStatement(src datastoreSource, req datastoreRequest, columns []string, from, where string) (string, []string, error) {
 	all := src.columnNames()
 	all = append(all, rawStatementNames(src, all)...)
 	distinct := append([]string{src.ConnectionColumn}, datastoreEntityKeys(src)...)
@@ -1549,11 +1554,11 @@ func latestStatement(src datastoreSource, req datastoreRequest, columns []string
 
 	order, err := orderTerms(req.OrderBy, "", sourceColumnCheck(src))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	order = tieBreakTerms(order, distinct, metrics.QuoteIdentifier)
 	selected := append(slices.Clone(columns), rawStatementNames(src, columns)...)
-	return "SELECT " + selectList("", selected) + " FROM (" + inner + ") latest ORDER BY " + strings.Join(order, ", "), nil
+	return "SELECT " + selectList("", selected) + " FROM (" + inner + ") latest", order, nil
 }
 
 // aggregateRawStatements selects, after the aggregate's outputs, the
@@ -1588,12 +1593,12 @@ func aggregateRawStatements(src datastoreSource, req datastoreRequest) []string 
 // aggregateStatement groups rows and applies req.Aggregation to the
 // requested columns, optionally in time buckets of
 // metrics.BucketWidth's width starting at the window's start.
-func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreRequest, window datastoreWindow, from, where string) (string, error) {
+func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreRequest, window datastoreWindow, from, where string) (string, []string, error) {
 	var outputs, selects []string
 
 	if req.Buckets > 0 {
 		if window.start == nil || window.end == nil {
-			return "", errors.New("buckets on a configuration source need both time_start and time_end")
+			return "", nil, errors.New("buckets on a configuration source need both time_start and time_end")
 		}
 		width := metrics.BucketWidth(*window.start, *window.end, req.Buckets)
 		widthParam := q.bind(fmt.Sprintf("%d microseconds", width.Microseconds()))
@@ -1607,7 +1612,7 @@ func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreReq
 
 	for _, g := range req.GroupBy {
 		if slices.Contains(req.Columns, g) {
-			return "", fmt.Errorf("column %q is in both group_by and columns", g)
+			return "", nil, fmt.Errorf("column %q is in both group_by and columns", g)
 		}
 		selects = append(selects, qualified(datastoreTableAlias, g))
 		outputs = append(outputs, g)
@@ -1616,7 +1621,7 @@ func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreReq
 
 	if len(req.Columns) == 0 {
 		if req.Aggregation != "count" {
-			return "", fmt.Errorf("columns is required with aggregation %s", req.Aggregation)
+			return "", nil, fmt.Errorf("columns is required with aggregation %s", req.Aggregation)
 		}
 		selects = append(selects, "count(*) AS "+metrics.QuoteIdentifier("count"))
 		outputs = append(outputs, "count")
@@ -1626,11 +1631,11 @@ func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreReq
 		switch req.Aggregation {
 		case "avg", "sum":
 			if !c.IsMetric {
-				return "", fmt.Errorf("aggregation %s needs a numeric metric column, and %q is not one", req.Aggregation, name)
+				return "", nil, fmt.Errorf("aggregation %s needs a numeric metric column, and %q is not one", req.Aggregation, name)
 			}
 		case "min", "max":
 			if c.DataType == typeJSONB || c.DataType == typeBoolean {
-				return "", fmt.Errorf("cannot aggregate %s column %q with %s", c.DataType, name, req.Aggregation)
+				return "", nil, fmt.Errorf("cannot aggregate %s column %q with %s", c.DataType, name, req.Aggregation)
 			}
 		}
 		alias := req.Aggregation + "_" + name
@@ -1660,11 +1665,8 @@ func aggregateStatement(q *datastoreQuery, src datastoreSource, req datastoreReq
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	order = tieBreakTerms(order, outputs[:groupCount], metrics.QuoteIdentifier)
-	if len(order) > 0 {
-		sql += " ORDER BY " + strings.Join(order, ", ")
-	}
-	return sql, nil
+	return sql, order, nil
 }

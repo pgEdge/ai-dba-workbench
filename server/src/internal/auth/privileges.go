@@ -465,8 +465,8 @@ func (s *AuthStore) revokeMCPPrivilege(actor Actor, groupID,
 // RevokeMCPPrivilegeByName revokes an MCP privilege from a group by
 // identifier name, recording the change as the system actor. When
 // identifier is "*", it deletes the wildcard row
-// (privilege_identifier_id = 0) directly instead of looking up a
-// privilege identifier row.
+// (privilege_identifier_id = 0) and any grant of a legacy row named "*"
+// instead of looking up a privilege identifier row.
 func (s *AuthStore) RevokeMCPPrivilegeByName(groupID int64, identifier string) error {
 	return s.revokeMCPPrivilegeByName(systemActor, groupID, identifier)
 }
@@ -500,9 +500,15 @@ func (s *AuthStore) revokeMCPPrivilegeByName(actor Actor, groupID int64,
 	var result sql.Result
 	privilegeID := MCPPrivilegeIDWildcard
 	if identifier == "*" {
+		// A grant of a legacy row named "*" is listed as "*" too, so
+		// it goes with the wildcard grant.
 		result, err = tx.Exec(
-			"DELETE FROM group_mcp_privileges WHERE group_id = ? AND privilege_identifier_id = ?",
-			groupID, MCPPrivilegeIDWildcard,
+			`DELETE FROM group_mcp_privileges
+             WHERE group_id = ?
+             AND (privilege_identifier_id = ?
+                  OR privilege_identifier_id IN (
+                      SELECT id FROM mcp_privilege_identifiers WHERE identifier = ?))`,
+			groupID, MCPPrivilegeIDWildcard, mcpWildcardIdentifier,
 		)
 	} else {
 		// The identifier may no longer be registered, in which case the
@@ -942,12 +948,14 @@ func (s *AuthStore) GetUserMCPPrivileges(userID int64) (map[string]bool, error) 
 	privileges := make(map[string]bool)
 
 	for _, groupID := range groupIDs {
+		// A legacy row named "*" is not the wildcard: only the
+		// sentinel grant checked below may set that key.
 		rows, err := s.db.Query(`
             SELECT mpi.identifier
             FROM mcp_privilege_identifiers mpi
             JOIN group_mcp_privileges gmp ON mpi.id = gmp.privilege_identifier_id
-            WHERE gmp.group_id = ?
-        `, groupID)
+            WHERE gmp.group_id = ? AND mpi.identifier <> ?
+        `, groupID, mcpWildcardIdentifier)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get user privileges: %w", err)
 		}

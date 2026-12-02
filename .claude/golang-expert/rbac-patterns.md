@@ -764,10 +764,19 @@ same `registerMCPPrivileges` source.
 `RegisterMCPPrivilege`, the one
 writer of `mcp_privilege_identifiers` (CLI `-register-privilege` and
 startup `registerMCPPrivileges`), refuses `*` with
-`ErrMCPPrivilegeReserved`. A row named `*` from before that is not
-removed: `GetUserMCPPrivileges` maps it to `privileges["*"]`, so a group
-granted it passes `CanAccessMCPItem` as if wildcarded, yet revoking `*`
-by name deletes only the ID-0 grant.
+`ErrMCPPrivilegeReserved`. Schema v7 (`migrateV6ToV7`,
+`store_migrate_wildcard.go`) replaces each group grant of a legacy row
+named `*` with the ID-0 grant, removing the group's other MCP grants and
+auditing one `privilege.mcp.grant` per group, and deletes the row unless
+a `token_mcp_scope` row still names it (those are left for a later
+decision; such a scope admits no item through the row but is listed as
+`*`, so `actorMCPScope` reads it as unrestricted, pinned by
+`TestLegacyWildcardTokenScopeEffectiveAccess`). It writes audit rows, so
+`initSchema` runs it after the audit gates and skips it on a re-chain
+open, leaving the database at v6 until the next ordinary open. Since
+then `GetUserMCPPrivileges` ignores a row named `*` (only the ID-0 grant
+sets `privileges["*"]`), and `RevokeMCPPrivilegeByName(g, "*")` removes
+a grant of it too, since `ListGroupMCPPrivileges` lists it as `*`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing
@@ -1591,7 +1600,8 @@ than joining with a separator, so a value containing the separator
 cannot render identically to a different pair of columns.
 
 The audit DDL is not gated on the schema version. `initSchema` in
-`store.go` ends by calling `ensureAuditSchema`, which re-runs the
+`store.go` calls `ensureAuditSchema` after the schema migrations (only
+the v7 data step follows the audit gates), which re-runs the
 `IF NOT EXISTS` table, trigger and unique-index statements on every
 open; the version gate alone left a database stamped with the current
 version but created before the index existed without it for good.

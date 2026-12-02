@@ -1620,8 +1620,8 @@ func TestAuditSchemaVersionOnFreshInstall(t *testing.T) {
 	if version != schemaVersion {
 		t.Errorf("Expected schema version %d, got %d", schemaVersion, version)
 	}
-	if schemaVersion != 6 {
-		t.Errorf("Expected schemaVersion 6, got %d", schemaVersion)
+	if schemaVersion != 7 {
+		t.Errorf("Expected schemaVersion 7, got %d", schemaVersion)
 	}
 
 	// The audit table, its append-only trigger and the anti-fork index

@@ -202,6 +202,14 @@ project adheres to
   and stored an ordinary privilege that a grant of `*` could never
   reach, since grants resolve `*` to the wildcard.
 
+- Convert group grants of an MCP privilege named `*`, which earlier
+  releases could register, into the `All MCP Privileges` grant when the
+  server upgrades its authentication store. Such a grant already gave
+  the group every MCP tool, but revoking `*` did not remove it; the
+  upgrade keeps the group's access, records an audit event for each
+  group it changes, and deletes the privilege unless a token scope
+  still names it. Revoking `*` now also removes any such grant.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

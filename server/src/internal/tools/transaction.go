@@ -12,7 +12,6 @@ package tools
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -67,16 +66,20 @@ func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, e
 	// Set transaction to read-only
 	_, err = tx.Exec(ctx, "SET TRANSACTION READ ONLY")
 	if err != nil {
-		_ = rollback.Tx(ctx, tx)                                                                 //nolint:errcheck // cleanup on setup failure
-		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to set transaction read-only: %v", err)) //nolint:errcheck // NewToolError always succeeds
+		_ = rollback.Tx(ctx, tx) //nolint:errcheck // cleanup on setup failure
+		// The driver's text can echo server detail, so it goes to the
+		// log only and the reply is fixed text.
+		logging.Error("set_transaction_read_only_failed", "error", err.Error())
+		resp, _ := mcp.NewToolError("Failed to set transaction read-only") //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}
 
 	// Defense-in-depth: limit query execution time
 	_, err = tx.Exec(ctx, "SET LOCAL statement_timeout = '10s'")
 	if err != nil {
-		_ = rollback.Tx(ctx, tx)                                                             //nolint:errcheck // cleanup on setup failure
-		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to set statement timeout: %v", err)) //nolint:errcheck // NewToolError always succeeds
+		_ = rollback.Tx(ctx, tx) //nolint:errcheck // cleanup on setup failure
+		logging.Error("set_statement_timeout_failed", "error", err.Error())
+		resp, _ := mcp.NewToolError("Failed to set statement timeout") //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}
 

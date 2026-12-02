@@ -23,7 +23,7 @@ func TestAlertMetricSource(t *testing.T) {
 	}{
 		{"computed from a counter", "pg_stat_database.deadlocks_delta",
 			"pg_stat_database:deadlocks (hourly increase)"},
-		{"not queryable", "pg_stat_activity.count",
+		{"stand-in", "pg_stat_activity.count",
 			"~pg_stat_database:numbackends (count of pg_stat_activity client backends)"},
 		{"user-defined", "my_metric", ""},
 	}

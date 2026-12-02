@@ -1604,10 +1604,13 @@ after the rows (`server/src/internal/tools/alert_metric_sources.go`),
 because models passed the bare `probe.metric` name to `query_metrics`.
 `TestRegistryMetricsHaveSources` (alerter) fails on a registry metric
 without one, and `TestMetricSourcesAreQueryMetricsColumns_Integration`
-(server metrics package) on a column `query_metrics` would reject. `historicalScanType` and its constants are
-aliases of `anomaly.HistoricalScan`, whose `PerDatabase()` is the only
-source of a definition's `PerDatabase`. A query error there is
-swallowed by `evaluateRuleForAllConnections` in
+(server metrics package) on a column `query_metrics` would reject. The
+`query_metrics` unknown-metric error (`metricNamesError`) names the same
+source for an alert metric, or says `query_metrics` cannot return one
+with no `Query`. `historicalScanType` and its constants are aliases of
+`anomaly.HistoricalScan`, whose `PerDatabase()` is the only source of a
+definition's `PerDatabase`. A query error there is swallowed by
+`evaluateRuleForAllConnections` in
 `alerter/src/internal/engine/thresholds.go`, which logs at debug level and
 moves on, so a broken metric looks exactly like an idle one. The rules
 that follow from that, most learned the hard way in #406 and #407:

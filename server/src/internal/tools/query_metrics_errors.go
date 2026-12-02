@@ -74,7 +74,7 @@ func metricNamesError(bad []string, probe string, cols []string) string {
 	bad, omitted := distinctCapped(bad, maxReportedMetrics)
 	quoted := make([]string, len(bad))
 	bares := make([]string, len(bad))
-	var derived []string
+	var derived []derivedMetric
 	var malformed []string
 	prefixed, baresExist := false, omitted == 0
 	for i, m := range bad {
@@ -90,8 +90,8 @@ func metricNamesError(bad []string, probe string, cols []string) string {
 		if !containsName(cols, bares[i]) {
 			baresExist = false
 		}
-		if name := derivedMetricName(m, probe, bares[i]); name != "" {
-			derived = append(derived, name)
+		if d, ok := derivedMetricName(m, probe, bares[i]); ok {
+			derived = append(derived, d)
 		}
 	}
 
@@ -122,17 +122,7 @@ func metricNamesError(bad []string, probe string, cols []string) string {
 		parts = append(parts, fmt.Sprintf("Invalid metric name %s: column names contain only letters, numbers, and underscores.",
 			strings.Join(malformed, ", ")))
 	}
-	switch len(derived) {
-	case 0:
-	case 1:
-		parts = append(parts, fmt.Sprintf("%s is an alert metric the alerter computes from probe rows, "+
-			"not a stored column, so query_metrics cannot return it; get_metric_baselines reports its baselines.",
-			derived[0]))
-	default:
-		parts = append(parts, fmt.Sprintf("%s are alert metrics the alerter computes from probe rows, "+
-			"not stored columns, so query_metrics cannot return them; get_metric_baselines reports their baselines.",
-			strings.Join(derived, ", ")))
-	}
+	parts = append(parts, derivedMetricsSentences(derived)...)
 	if len(cols) == 0 {
 		parts = append(parts, fmt.Sprintf("Probe '%s' has no numeric metric columns.", probe))
 	} else {
@@ -142,18 +132,70 @@ func metricNamesError(bad []string, probe string, cols []string) string {
 	return strings.Join(parts, " ")
 }
 
-// derivedMetricName returns the alert metric name, such as
-// pg_stat_replication.lag_bytes, that a requested metric names, or "".
-// The alerter computes these from probe rows; alert rules and
+// derivedMetric is an alert metric a requested metric names, with
+// where its value comes from.
+type derivedMetric struct {
+	name string
+	src  anomaly.MetricSource
+}
+
+// derivedMetricName returns the alert metric, such as
+// pg_stat_replication.lag_bytes, that a requested metric names. The
+// alerter computes these from probe rows; alert rules and
 // get_metric_baselines report them in the probe.metric form, which reads
 // as a probe and one of its columns.
-func derivedMetricName(metric, probe, bare string) string {
+func derivedMetricName(metric, probe, bare string) (derivedMetric, bool) {
 	for _, name := range []string{metric, probe + "." + bare} {
-		if _, ok := anomaly.Metric(name); ok {
-			return name
+		if src, ok := anomaly.Source(name); ok {
+			return derivedMetric{name: name, src: src}, true
 		}
 	}
-	return ""
+	return derivedMetric{}, false
+}
+
+// derivedMetricsSentences says, for the alert metrics among the
+// requested names, which probe columns to query instead, or that
+// query_metrics cannot return them.
+func derivedMetricsSentences(derived []derivedMetric) []string {
+	var queryable []derivedMetric
+	var none []string
+	stand := ""
+	for _, d := range derived {
+		if len(d.src.Query) == 0 {
+			none = append(none, d.name)
+			continue
+		}
+		queryable = append(queryable, d)
+		if d.src.Nearest {
+			stand = " (~ a stand-in, not the same value)"
+		}
+	}
+	var out []string
+	switch len(queryable) {
+	case 0:
+	case 1:
+		out = append(out, fmt.Sprintf("%s is an alert metric the alerter computes, not a stored column; "+
+			"query its source %s instead%s.", queryable[0].name, queryable[0].src, stand))
+	default:
+		sources := make([]string, len(queryable))
+		for i, d := range queryable {
+			sources[i] = d.name + " from " + d.src.String()
+		}
+		out = append(out, fmt.Sprintf("These are alert metrics the alerter computes, not stored columns; "+
+			"query their sources instead%s: %s.", stand, strings.Join(sources, "; ")))
+	}
+	switch len(none) {
+	case 0:
+	case 1:
+		out = append(out, fmt.Sprintf("%s is an alert metric the alerter computes from probe rows, "+
+			"not a stored column, so query_metrics cannot return it; use get_metric_baselines or get_alert_history.",
+			none[0]))
+	default:
+		out = append(out, fmt.Sprintf("%s are alert metrics the alerter computes from probe rows, "+
+			"not stored columns, so query_metrics cannot return them; use get_metric_baselines or get_alert_history.",
+			strings.Join(none, ", ")))
+	}
+	return out
 }
 
 // validNamesSentence names the valid values closest to the given names

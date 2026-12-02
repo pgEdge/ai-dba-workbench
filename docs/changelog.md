@@ -233,8 +233,9 @@ project adheres to
   `query_metrics_source` column or section gives the probe and columns
   to pass to `query_metrics` (for example `pg_stat_database:deadlocks`),
   a stand-in marked `~`, or `none` when `query_metrics` cannot return
-  the value. The `query_metrics` tool's `metrics` parameter says the
-  same, in the server and in the web client's analysis flows.
+  the value. The `query_metrics` tool's `metrics` parameter and its
+  unknown-metric error say the same, in the server and in the web
+  client's analysis flows.
 
 - Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
   configuration that the RPM and Debian packages install as

@@ -209,6 +209,7 @@ func NewReasoningProvider(cfg *config.Config) (ReasoningProvider, error) {
 	}
 
 	maxTokens := cfg.LLM.MaxTokens
+	temperature := cfg.LLM.Temperature.Request()
 
 	switch cfg.LLM.ReasoningProvider {
 	case "openai":
@@ -216,7 +217,7 @@ func NewReasoningProvider(cfg *config.Config) (ReasoningProvider, error) {
 		if apiKey == "" && cfg.LLM.OpenAI.BaseURL == "" {
 			return nil, fmt.Errorf("openai: %w", ErrAPIKeyMissing)
 		}
-		return newLibReasoning("openai", apiKey, cfg.LLM.OpenAI.ReasoningModel, cfg.LLM.OpenAI.BaseURL, maxTokens,
+		return newLibReasoning("openai", apiKey, cfg.LLM.OpenAI.ReasoningModel, cfg.LLM.OpenAI.BaseURL, maxTokens, temperature,
 			cfg.LLM.OpenAI.RequestSettings)
 
 	case "anthropic":
@@ -224,7 +225,7 @@ func NewReasoningProvider(cfg *config.Config) (ReasoningProvider, error) {
 		if apiKey == "" {
 			return nil, fmt.Errorf("anthropic: %w", ErrAPIKeyMissing)
 		}
-		return newLibReasoning("anthropic", apiKey, cfg.LLM.Anthropic.ReasoningModel, cfg.LLM.Anthropic.BaseURL, maxTokens,
+		return newLibReasoning("anthropic", apiKey, cfg.LLM.Anthropic.ReasoningModel, cfg.LLM.Anthropic.BaseURL, maxTokens, temperature,
 			cfg.LLM.Anthropic.RequestSettings)
 
 	case "gemini":
@@ -232,7 +233,7 @@ func NewReasoningProvider(cfg *config.Config) (ReasoningProvider, error) {
 		if apiKey == "" {
 			return nil, fmt.Errorf("gemini: %w", ErrAPIKeyMissing)
 		}
-		return newLibReasoning("gemini", apiKey, cfg.LLM.Gemini.ReasoningModel, cfg.LLM.Gemini.BaseURL, maxTokens,
+		return newLibReasoning("gemini", apiKey, cfg.LLM.Gemini.ReasoningModel, cfg.LLM.Gemini.BaseURL, maxTokens, temperature,
 			cfg.LLM.Gemini.RequestSettings)
 
 	case "ollama":
@@ -240,7 +241,7 @@ func NewReasoningProvider(cfg *config.Config) (ReasoningProvider, error) {
 		if baseURL == "" {
 			baseURL = "http://localhost:11434"
 		}
-		return newLibReasoning("ollama", "", cfg.LLM.Ollama.ReasoningModel, baseURL, maxTokens,
+		return newLibReasoning("ollama", "", cfg.LLM.Ollama.ReasoningModel, baseURL, maxTokens, temperature,
 			cfg.LLM.Ollama.RequestSettings)
 
 	case "", "none", "disabled":

@@ -36,6 +36,13 @@ project adheres to
   counts back from `time_end`, and both bounds hold whatever the
   database session's time zone.
 
+- Add the alerter `llm.temperature` option, which sets the sampling
+  temperature for tier 3 classification and alert re-evaluation. The
+  default stays at `0.1`; `off` sends no temperature, for models that
+  reject one, such as `claude-sonnet-5`. The alerter refuses to start
+  when the value is outside `0` to `2`, or above `1` when
+  `llm.reasoning_provider` is `anthropic`.
+
 ### Changed
 
 - Reorganise the documentation by task. Configuration reference pages

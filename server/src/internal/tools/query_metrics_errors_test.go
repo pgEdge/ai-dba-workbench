@@ -189,6 +189,69 @@ func TestMetricNamesError(t *testing.T) {
 	}
 }
 
+func TestMetricNamesErrorDedupesAndCaps(t *testing.T) {
+	t.Run("repeated name counts once", func(t *testing.T) {
+		got := metricNamesError([]string{"lag_seconds", "lag_seconds", "lag_seconds"}, "pg_stat_replication", replicationCols)
+		if !strings.HasPrefix(got, "Metric 'lag_seconds' not found in probe 'pg_stat_replication'. Valid") {
+			t.Errorf("metricNamesError = %q, want the name reported once", got)
+		}
+	})
+	t.Run("names past the cap are counted", func(t *testing.T) {
+		bad := make([]string, 0, 3*(maxReportedMetrics+5))
+		for i := range maxReportedMetrics + 5 {
+			name := fmt.Sprintf("pg_stat_replication.missing_%d", i)
+			bad = append(bad, name, name, name)
+		}
+		got := metricNamesError(bad, "pg_stat_replication", replicationCols)
+		if n := strings.Count(got, "'pg_stat_replication.missing_"); n != maxReportedMetrics {
+			t.Errorf("metricNamesError names %d metrics, want %d: %q", n, maxReportedMetrics, got)
+		}
+		for _, w := range []string{"'pg_stat_replication.missing_9'", "5 more requested metrics were also not found.", "closest first: "} {
+			if !strings.Contains(got, w) {
+				t.Errorf("metricNamesError = %q\nwant it to contain %q", got, w)
+			}
+		}
+		if strings.Contains(got, "missing_10") {
+			t.Errorf("metricNamesError = %q, want names past the cap left out", got)
+		}
+	})
+	t.Run("prefix hint still lists columns when names were cut", func(t *testing.T) {
+		// Every reported name exists without its prefix; the one cut does not.
+		cols := make([]string, maxReportedMetrics)
+		bad := make([]string, 0, maxReportedMetrics+1)
+		for i := range cols {
+			cols[i] = fmt.Sprintf("col_%d", i)
+			bad = append(bad, "pg_stat_replication."+cols[i])
+		}
+		bad = append(bad, "pg_stat_replication.missing")
+		got := metricNamesError(bad, "pg_stat_replication", cols)
+		for _, w := range []string{"1 more requested metric was also not found.", "without a probe prefix", "Valid metrics for pg_stat_replication"} {
+			if !strings.Contains(got, w) {
+				t.Errorf("metricNamesError = %q\nwant it to contain %q", got, w)
+			}
+		}
+	})
+}
+
+func TestDistinctCapped(t *testing.T) {
+	tests := []struct {
+		names   []string
+		n       int
+		want    []string
+		omitted int
+	}{
+		{nil, 3, []string{}, 0},
+		{[]string{"a", "b", "a"}, 3, []string{"a", "b"}, 0},
+		{[]string{"a", "b", "c", "b", "d"}, 2, []string{"a", "b"}, 2},
+	}
+	for _, tt := range tests {
+		got, omitted := distinctCapped(tt.names, tt.n)
+		if !reflect.DeepEqual(got, tt.want) || omitted != tt.omitted {
+			t.Errorf("distinctCapped(%v, %d) = %v, %d; want %v, %d", tt.names, tt.n, got, omitted, tt.want, tt.omitted)
+		}
+	}
+}
+
 func TestProbeNotFoundMessage(t *testing.T) {
 	tests := []struct {
 		name  string

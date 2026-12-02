@@ -28,6 +28,11 @@ const (
 	validNamesClosest = 10
 )
 
+// maxReportedMetrics caps how many distinct unknown metric names one
+// error reports and ranks columns against; each ranking costs an edit
+// distance per column, and a request body can carry a great many names.
+const maxReportedMetrics = 10
+
 // maxEchoedNameLen bounds how much of a caller-supplied name an error
 // repeats back.
 const maxEchoedNameLen = 80
@@ -57,13 +62,15 @@ func invalidProbeNameMessage(probe string) string {
 
 // metricNamesError is the error for the requested metrics that the
 // probe does not have as columns, all of them at once so that one retry
-// can fix every name. cols are the probe's metric columns.
+// can fix every name. cols are the probe's metric columns. Repeated
+// names count once, and past maxReportedMetrics only the count is given.
 func metricNamesError(bad []string, probe string, cols []string) string {
+	bad, omitted := distinctCapped(bad, maxReportedMetrics)
 	quoted := make([]string, len(bad))
 	bares := make([]string, len(bad))
 	var derived []string
 	var malformed []string
-	prefixed, baresExist := false, true
+	prefixed, baresExist := false, omitted == 0
 	for i, m := range bad {
 		quoted[i] = "'" + echoName(m) + "'"
 		bares[i] = m
@@ -87,6 +94,13 @@ func metricNamesError(bad []string, probe string, cols []string) string {
 		noun = "Metrics"
 	}
 	parts := []string{fmt.Sprintf("%s %s not found in probe '%s'.", noun, strings.Join(quoted, ", "), probe)}
+	if omitted > 0 {
+		more := "metrics were"
+		if omitted == 1 {
+			more = "metric was"
+		}
+		parts = append(parts, fmt.Sprintf("%d more requested %s also not found.", omitted, more))
+	}
 	if prefixed {
 		example := strings.Join(bares, ",")
 		if !baresExist {
@@ -265,6 +279,26 @@ func editDistance(a, b string) int {
 		prev, cur = cur, prev
 	}
 	return prev[len(b)]
+}
+
+// distinctCapped returns the first n distinct names in order and how
+// many further distinct names there were.
+func distinctCapped(names []string, n int) ([]string, int) {
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, min(n, len(names)))
+	omitted := 0
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if len(out) < n {
+			out = append(out, name)
+		} else {
+			omitted++
+		}
+	}
+	return out, omitted
 }
 
 // containsName reports whether names holds name.

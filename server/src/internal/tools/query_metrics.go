@@ -366,8 +366,13 @@ window rather than raising buckets.
 			if withPeaks {
 				values, peakValues = splitPeakColumns(values, len(metricCols))
 			}
+			// A bucket's last sample can be NULL when its max is not, so
+			// a bucket with only a peak still holds data.
 			withData := 0
-			for _, row := range values {
+			for r, row := range values {
+				if peakValues != nil {
+					row = append(row[:len(row):len(row)], peakValues[r]...)
+				}
 				for _, v := range row {
 					if v != nil {
 						withData++

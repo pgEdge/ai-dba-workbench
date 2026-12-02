@@ -28,7 +28,11 @@ import type {
     ToolResult,
 } from '../../types/llm';
 import { LLM_CHAT_PATH, buildChatRequestInit } from '../../utils/llmChat';
-import { dropTruncatedToolUse, joinText } from '../../utils/llmTurn';
+import {
+    closeOpenFence,
+    dropTruncatedToolUse,
+    joinText,
+} from '../../utils/llmTurn';
 import type { LLMTurn } from '../../utils/llmTurn';
 import type { APIMessage, ToolDefinition } from './chatTypes';
 import { ChatLoopError, errorReplyContent } from './chatLoopError';
@@ -347,7 +351,8 @@ export async function runAgenticLoop(
                     : NO_REPLY_MESSAGE;
                 isError = true;
             } else if (cutOff) {
-                content = [...parts, REPLY_CUT_OFF_NOTE].join('\n\n');
+                content = `${closeOpenFence(parts.join('\n\n'))}\n\n`
+                    + REPLY_CUT_OFF_NOTE;
             } else {
                 content = parts.join('\n\n');
             }

@@ -53,3 +53,38 @@ export function dropTruncatedToolUse(data: LLMResponse): LLMTurn {
         truncatedCall: true,
     };
 }
+
+/**
+ * Return the line that closes a code fence the text leaves open, or ''
+ * when every fence is closed. Follows CommonMark: a fence is three or
+ * more backticks or tildes indented at most three spaces, and only a
+ * run of the same character at least as long closes it.
+ */
+export function openFenceCloser(text: string): string {
+    let open = '';
+    for (const line of text.split('\n')) {
+        const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+        if (!fence) {
+            continue;
+        }
+        if (!open) {
+            open = fence;
+        } else if (fence[0] === open[0] && fence.length >= open.length
+            && line.trim() === fence) {
+            open = '';
+        }
+    }
+    return open;
+}
+
+/**
+ * Close any code fence a cut-off reply left open, so text appended
+ * after it is not rendered as code.
+ */
+export function closeOpenFence(text: string): string {
+    const closer = openFenceCloser(text);
+    if (!closer) {
+        return text;
+    }
+    return `${text}${text.endsWith('\n') ? '' : '\n'}${closer}`;
+}

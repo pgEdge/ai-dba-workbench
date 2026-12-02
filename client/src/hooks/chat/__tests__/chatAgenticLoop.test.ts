@@ -1772,6 +1772,26 @@ describe('chatAgenticLoop', () => {
                 });
             });
 
+            it('closes an open sql fence before the cut-off note', async () => {
+                const cut = 'Run this:\n\n```sql\nSELECT relname\nFROM';
+                const mockFetch = createMockFetch([{
+                    content: [{ type: 'text', text: cut }],
+                    stop_reason: 'max_tokens',
+                }]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    `${cut}\n\`\`\`\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                // The model's own text goes back unchanged.
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: cut,
+                });
+            });
+
             it('notes mid-text cut-off after text from earlier turns', async () => {
                 const mockFetch = createMockFetch([
                     createToolUseResponse(

@@ -9,7 +9,12 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { dropTruncatedToolUse, joinText } from '../llmTurn';
+import {
+    closeOpenFence,
+    dropTruncatedToolUse,
+    joinText,
+    openFenceCloser,
+} from '../llmTurn';
 import type { LLMContentBlock, LLMResponse } from '../../types/llm';
 
 function call(id: string, input?: Record<string, unknown>): LLMContentBlock {
@@ -79,5 +84,30 @@ describe('dropTruncatedToolUse', () => {
         expect(dropTruncatedToolUse(data).data).toBe(data);
         expect(dropTruncatedToolUse({ stop_reason: 'max_tokens' }))
             .toEqual({ data: { stop_reason: 'max_tokens' }, truncatedCall: false });
+    });
+});
+
+describe('openFenceCloser and closeOpenFence', () => {
+    it.each([
+        ['no fence', 'plain text', '', 'plain text'],
+        ['a closed fence', '```sql\nSELECT 1\n```', '', '```sql\nSELECT 1\n```'],
+        ['an open backtick fence', '```sql\nSELECT', '```', '```sql\nSELECT\n```'],
+        ['an open tilde fence', '~~~\ncode', '~~~', '~~~\ncode\n~~~'],
+        ['an open fence ending in a newline', '```\ncode\n', '```', '```\ncode\n```'],
+        ['a longer fence a shorter run cannot close', '````\n```\ncode', '````',
+            '````\n```\ncode\n````'],
+        ['a longer closing run', '```\ncode\n`````', '', '```\ncode\n`````'],
+        ['a tilde run inside a backtick fence', '```\n~~~\ncode', '```',
+            '```\n~~~\ncode\n```'],
+        ['a run with trailing text', '```\ncode\n```sql', '```',
+            '```\ncode\n```sql\n```'],
+        ['an indented fence', '   ```\ncode', '```', '   ```\ncode\n```'],
+        ['code indented four spaces', '    ```\ncode', '', '    ```\ncode'],
+        ['inline backticks', 'use ``` here', '', 'use ``` here'],
+        ['a second fence left open', '```\na\n```\n~~~~\nb', '~~~~',
+            '```\na\n```\n~~~~\nb\n~~~~'],
+    ])('handles %s', (_, text, closer, closed) => {
+        expect(openFenceCloser(text)).toBe(closer);
+        expect(closeOpenFence(text)).toBe(closed);
     });
 });

@@ -346,6 +346,17 @@ project adheres to
   `/api/v1/metrics/query` returns each statement's newest reading once
   rather than one reading per database it was read through. (#762)
 
+- Bound the size of a `query_database` MCP tool result. A `SELECT *`
+  over wide rows returned more than 200,000 characters at the default
+  limit of 100 rows. Values longer than 200 characters are now
+  truncated, with a marker giving the full length; a query that
+  selects one column reads values of up to 20,000 characters. Output
+  stops before the row that would take it past 20,000 characters, and
+  a `Result` line after the database name states the rows shown,
+  whether more exist, the offset of the next page and how many values
+  were truncated. The analysis flows' copy of the tool now accepts
+  `limit` and `offset`.
+
 ### Security
 
 - Send SMTP credentials without TLS only when the address the alerter

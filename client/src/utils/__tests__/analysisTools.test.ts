@@ -181,3 +181,25 @@ describe('TOOL_GET_METRIC_BASELINES', () => {
         expect(TOOL_GET_METRIC_BASELINES.description).toContain('at most 100 rows');
     });
 });
+
+// ---------------------------------------------------------------------------
+// query_database result size
+// ---------------------------------------------------------------------------
+
+describe('TOOL_QUERY_DATABASE', () => {
+    const properties = TOOL_QUERY_DATABASE.inputSchema.properties as Record<
+        string, Record<string, unknown>
+    >;
+
+    it('bounds limit and offset as the server does', () => {
+        expect(properties.limit).toMatchObject({
+            type: 'integer', minimum: 1, maximum: 1000,
+        });
+        expect(properties.offset).toMatchObject({ type: 'integer', minimum: 0 });
+    });
+
+    it('tells the model how results are cut', () => {
+        expect(TOOL_QUERY_DATABASE.description).toContain('20,000 characters');
+        expect(TOOL_QUERY_DATABASE.description).toContain('select only the columns you need');
+    });
+});

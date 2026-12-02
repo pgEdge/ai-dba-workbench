@@ -279,33 +279,6 @@ func TestSafeToolQueryError(t *testing.T) {
 	}
 }
 
-func TestFormatPaginatedResults(t *testing.T) {
-	rows := &queryResult{Rows: [][]any{{1}, {2}}, ResultsTSV: "n\n1\n2"}
-	truncated := &queryResult{Rows: [][]any{{1}, {2}}, ResultsTSV: "n\n1\n2", WasTruncated: true}
-	cases := []struct {
-		name   string
-		qr     *queryResult
-		offset int
-		want   string
-	}{
-		{"first page", rows, 0, "Results (2 rows):"},
-		{"first page truncated", truncated, 0,
-			"Results (2 rows shown, more available - use offset=2 for next page or increase limit):"},
-		{"later page", rows, 4, "Results (rows 5-6):"},
-		{"later page truncated", truncated, 4, "Results (rows 5-6, more available - use offset=6 for next page):"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var sb strings.Builder
-			formatPaginatedResults(&sb, tc.qr, "SELECT 1", 2, tc.offset, " or increase limit")
-			got := sb.String()
-			if !strings.HasPrefix(got, "SQL Query:\nSELECT 1\n\n") || !strings.Contains(got, tc.want) {
-				t.Errorf("got %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestExecuteQueryIntegration(t *testing.T) {
 	pool, _, cleanup := newToolsTestPool(t)
 	t.Cleanup(cleanup)

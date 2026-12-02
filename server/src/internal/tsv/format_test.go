@@ -523,3 +523,33 @@ func TestFormatUUID(t *testing.T) {
 		})
 	}
 }
+
+func TestRawValueAndEscape(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   any
+		raw     string
+		escaped string
+	}{
+		{"nil", nil, "", ""},
+		{"plain", "abc", "abc", "abc"},
+		{"control characters", "a\tb\nc\rd", "a\tb\nc\rd", `a\tb\nc\rd`},
+		{"backslash untouched", `a\b`, `a\b`, `a\b`},
+		{"invalid pgtype", pgtype.Text{}, "", ""},
+		{"integer", 7, "7", "7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := RawValue(tt.input)
+			if raw != tt.raw {
+				t.Errorf("RawValue(%v) = %q, want %q", tt.input, raw, tt.raw)
+			}
+			if got := Escape(raw); got != tt.escaped {
+				t.Errorf("Escape(%q) = %q, want %q", raw, got, tt.escaped)
+			}
+			if got := FormatValue(tt.input); got != tt.escaped {
+				t.Errorf("FormatValue(%v) = %q, want %q", tt.input, got, tt.escaped)
+			}
+		})
+	}
+}

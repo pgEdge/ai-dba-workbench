@@ -117,6 +117,12 @@ describe('chatConstants', () => {
     });
 
     describe('CHAT_TOOLS', () => {
+        it('query_database describes its result cuts and paging', () => {
+            const tool = CHAT_TOOLS.find(t => t.name === 'query_database');
+            expect(tool?.description).toContain('20,000 characters');
+            expect(tool?.inputSchema.properties.offset).toMatchObject({ type: 'integer' });
+        });
+
         it('is an array with the expected number of tools', () => {
             expect(Array.isArray(CHAT_TOOLS)).toBe(true);
             expect(CHAT_TOOLS.length).toBe(12);

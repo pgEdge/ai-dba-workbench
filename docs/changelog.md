@@ -202,16 +202,16 @@ project adheres to
   and stored an ordinary privilege that a grant of `*` could never
   reach, since grants resolve `*` to the wildcard.
 
-- Convert group grants of an MCP privilege named `*`, which earlier
-  releases could register, into the `All MCP Privileges` grant when the
-  server upgrades its authentication store. Such a grant already gave
-  the group every MCP tool, but revoking `*` did not remove it; the
-  upgrade keeps the group's access, records an audit event for each
-  group it changes, and deletes the privilege unless a token scope
-  still names it, in which case it logs a warning naming each such
-  token on every start and deletes it once none does. Revoking `*` now also removes any such grant, and a token
-  scope naming the privilege no longer counts as `All MCP Privileges`
-  when the server decides what the token may grant.
+- Convert group grants of an MCP privilege named `*`, which earlier releases
+  could register, into the `All MCP Privileges` grant when the server upgrades
+  its authentication store. Such a grant already gave the group every MCP tool,
+  but revoking `*` did not remove it; the upgrade keeps the group's access,
+  records an audit event for each group it changes, and deletes the privilege
+  unless a token scope still names it, in which case it logs a warning naming
+  each such token on every start and deletes it once none does. Revoking `*`
+  now also removes any such grant, and a token scope naming the privilege no
+  longer counts as `All MCP Privileges` when the server decides what the token
+  may grant.
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

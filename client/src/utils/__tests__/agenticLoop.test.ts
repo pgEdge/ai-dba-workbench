@@ -1431,21 +1431,58 @@ describe('runAgenticLoop cut-off reports', () => {
             }],
         };
 
-        it('repairs the joined report, then adds the notice', async () => {
-            const fixed = '## Fix\n\n```sql\nSELECT good FROM t;\n```\nMore';
+        const fixed = '## Fix\n\n```sql\nSELECT good FROM t;\n```\nMore';
+
+        it('drops the notice when the repair of a cut-off report finishes',
+            async () => {
+                mockApiFetch
+                    .mockResolvedValueOnce(
+                        llm([text(sqlPartial)], 'max_tokens'))
+                    .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
+                    .mockResolvedValueOnce(
+                        llm([text(' still')], 'max_tokens'))
+                    .mockResolvedValueOnce(llm([text(fixed)]));
+                const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
+
+                const result = await runAgenticLoop(
+                    options({ validateSqlBlocks }));
+
+                expect(result).toBe(fixed);
+                expect(result).not.toContain(REPORT_CUT_OFF_NOTICE);
+                const repair = chatBodies()[3];
+                expect(repair.messages.at(-2).content[0].text)
+                    .toBe(`${sqlPartial}More still`);
+            });
+
+        it('keeps the notice when the repair of a cut-off report is cut off',
+            async () => {
+                mockApiFetch
+                    .mockResolvedValueOnce(
+                        llm([text(sqlPartial)], 'max_tokens'))
+                    .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
+                    .mockResolvedValueOnce(
+                        llm([text(' still')], 'max_tokens'))
+                    .mockResolvedValueOnce(llm([text('## Fix\n')], 'max_tokens'));
+                const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
+
+                const result = await runAgenticLoop(
+                    options({ validateSqlBlocks }));
+
+                expect(result).toBe(
+                    `${sqlPartial}More still${REPORT_CUT_OFF_NOTICE}`);
+                expect(chatBodies()).toHaveLength(4);
+            });
+
+        it('adds no notice when a finished report is repaired', async () => {
             mockApiFetch
-                .mockResolvedValueOnce(llm([text(sqlPartial)], 'max_tokens'))
-                .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
-                .mockResolvedValueOnce(llm([text(' still')], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text(sqlPartial)]))
                 .mockResolvedValueOnce(llm([text(fixed)]));
             const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
             const result = await runAgenticLoop(options({ validateSqlBlocks }));
 
-            expect(result).toBe(`${fixed}${REPORT_CUT_OFF_NOTICE}`);
-            const repair = chatBodies()[3];
-            expect(repair.messages.at(-2).content[0].text)
-                .toBe(`${sqlPartial}More still`);
+            expect(result).toBe(fixed);
+            expect(chatBodies()).toHaveLength(2);
         });
 
         it('keeps the report when the repair is itself cut off', async () => {

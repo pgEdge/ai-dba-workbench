@@ -368,7 +368,11 @@ export async function runAgenticLoop(
             const repaired = await repairInvalidSql(report, options);
             onActiveTools?.([]);
             // Never show a report the output budget cut off as finished.
-            return complete ? repaired : repaired + REPORT_CUT_OFF_NOTICE;
+            // The repair round only replaces the report with a reply that
+            // ended normally, so a replaced report is no longer cut off.
+            return complete || repaired !== report
+                ? repaired
+                : repaired + REPORT_CUT_OFF_NOTICE;
         }
 
         const turnText = joinText(data);

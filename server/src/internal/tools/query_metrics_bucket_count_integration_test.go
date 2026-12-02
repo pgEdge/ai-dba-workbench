@@ -171,6 +171,30 @@ func TestQueryMetricsBucketCountIntegration(t *testing.T) {
 			t.Errorf("last bucket row %q, want the 01:00:00 sample 0.5", lastRow)
 		}
 	})
+
+	// A 206-year window once overflowed the bucket count and reported
+	// no data; in 2 buckets the second holds the samples.
+	t.Run("a 206-year window finds the samples", func(t *testing.T) {
+		end := time.Date(2026, 1, 6, 0, 0, 0, 0, time.UTC)
+		text, isErr := toolText(t, tool, map[string]any{
+			"connection_id": float64(f.live),
+			"probe_name":    "pg_sys_load_avg_info",
+			"metrics":       "load_avg_one_minute",
+			"time_start":    "1820-01-06T00:00:00Z",
+			"time_end":      end.Format(time.RFC3339),
+			"buckets":       float64(2),
+		})
+		if isErr || strings.HasPrefix(text, "No metrics data found") {
+			t.Fatalf("query_metrics = %s", text)
+		}
+		times := seriesBucketTimes(t, text)
+		if len(times) != 2 {
+			t.Fatalf("got %d buckets, want 2", len(times))
+		}
+		if times[0].After(end) {
+			t.Errorf("first bucket %s is after the end %s", times[0], end)
+		}
+	})
 }
 
 // seriesBucketTimes returns the bucket times of a query_metrics series,

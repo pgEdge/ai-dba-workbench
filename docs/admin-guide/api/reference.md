@@ -572,7 +572,7 @@ request asked for, then clamps that count to one bucket per
 probe collection interval, because a bucket narrower than the
 interval cannot hold a sample of its own. The server rounds
 the bucket width up to a whole second, so a window that does
-not divide evenly takes fewer buckets than requested; a
+not divide evenly can take fewer buckets than requested; a
 one-hour window in 500 buckets gives 450 buckets of eight
 seconds. The buckets end at `time_end`, which they exclude, so
 no bucket opens at the end; `buckets` and `bucket_seconds`

@@ -3192,6 +3192,44 @@ func TestBucketWidth(t *testing.T) {
 	}
 }
 
+func TestBucketCountLongWindow(t *testing.T) {
+	// A window of a century or more overflowed the count's ceiling into
+	// a negative count and an aligned start after the end. Past about
+	// 292 years the span saturates at the longest Duration.
+	tests := []struct {
+		name       string
+		start, end time.Time
+		buckets    int
+	}{
+		{"206 years in 1 bucket",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1},
+		{"206 years in 2 buckets",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 2},
+		{"a saturated span in 1 bucket",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 1},
+		{"a saturated span in 2 buckets",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			width := BucketWidth(tt.start, tt.end, tt.buckets)
+			if width <= 0 || width%time.Second != 0 {
+				t.Errorf("width = %v, want a positive whole number of seconds", width)
+			}
+			if count := BucketCount(tt.start, tt.end, tt.buckets); count < 1 {
+				t.Errorf("count = %d, want at least one", count)
+			}
+			if first := AlignedWindowStart(tt.start, tt.end, tt.buckets); first.After(tt.end) {
+				t.Errorf("aligned start %s is after the end %s", first, tt.end)
+			}
+		})
+	}
+}
+
 // bucketCountCases are the windows and requested counts the bucket count
 // tests run over, shared by the unit and database tests so that both pin
 // the same widths and counts. A width that is not a whole number of

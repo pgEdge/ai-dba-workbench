@@ -239,7 +239,12 @@ project adheres to
   does not divide evenly gets fewer buckets than requested (450 of 8
   seconds for that hour), as do the `query_datastore` tool's `buckets`.
   A sample taken exactly at the window's end now belongs to the next
-  window.
+  window. When the width does not divide the window, the buckets are
+  counted back from its end, so every bucket is full and the last no
+  longer ends in a sliver of a few seconds that holds no sample and
+  ends a rate chart on a gap; the first bucket starts up to one width
+  before the requested start, includes the samples in those seconds,
+  and `time_start` and the tool's header report that earlier start.
 
 - Keep `query_metrics` MCP tool results small enough for an assistant
   to read. Seven days of `pg_stat_database` at the default 150 buckets

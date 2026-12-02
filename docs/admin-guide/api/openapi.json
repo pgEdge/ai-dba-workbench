@@ -13933,7 +13933,7 @@
           "time_start": {
             "type": "string",
             "format": "date-time",
-            "description": "Start of the resolved window"
+            "description": "Start of the first bucket: the resolved window start, or up to one bucket earlier when the bucket width does not divide the window, so that every bucket is full and the last ends at time_end"
           }
         },
         "required": [

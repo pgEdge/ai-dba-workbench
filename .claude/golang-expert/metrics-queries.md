@@ -2336,7 +2336,9 @@ whichever points came back, which on a young instance is what made every
 range render identically.
 
 - `time_start`/`time_end` are the resolved absolute window, so a preset
-  and a custom range are described identically.
+  and a custom range are described identically, except that
+  `time_start` is `AlignedWindowStart` (see below): the first bucket's
+  start, up to one width before the requested start.
 - `time_range` is the range parameter as received, defaulted to `1h`.
   The query layer never sees it, so `handleMetricsQuery` sets it on the
   returned struct after the query; a fake query function may leave it
@@ -2362,6 +2364,21 @@ range render identically.
   `BucketWidth` of it is never below the round width (or the span, if
   shorter) and `BucketCount` of it is that count;
   `TestQueryMetricsDefaultBucketCount` checks both.
+- `AlignedWindowStart(timeStart, timeEnd, buckets)` is `end -
+  BucketCount * BucketWidth`: the buckets are anchored to the window
+  *end*. Anchored to the start, a width that does not divide the span
+  left a last bucket of a few seconds (4,560 s in 150 is 147 x 31 s
+  plus 3 s) that rarely held a sample, so rate charts ended on a null.
+  Both builders reassign `timeStart` to it before `metricQueryClauses`,
+  so `$3` (the `date_bin` origin and `generate_series` start), the
+  `collected_at >= $3` bound and the lookback bound all move together;
+  samples in the extra seconds before the requested start are counted,
+  by design. The envelope's `time_start` and the `query_metrics` header
+  report it. The aligned window has the same width and count as the
+  requested one, so passing either to `BucketWidth`/`BucketCount` is
+  safe. Even windows (every preset at its default count) are
+  unchanged. `query_datastore` bins with `date_bin` from its own start
+  and has no `generate_series`, so it is not aligned.
 
 The latest-row mode (`handleLatestRows`, reached when `limit` or
 `order_by` is present) is a different response shape and is deliberately

@@ -560,7 +560,7 @@ The following table describes the fields of the envelope:
 | `probe_name` | The probe the series were read from. |
 | `connection_ids` | The connections the query covered. |
 | `time_range` | The range selection the caller asked for. |
-| `time_start` | The resolved window start, as RFC 3339. |
+| `time_start` | The start of the first bucket, as RFC 3339. |
 | `time_end` | The resolved window end, as RFC 3339. |
 | `bucket_seconds` | The bucket width the query binned by. |
 | `buckets` | The bucket count the query divided the window into. |
@@ -574,10 +574,18 @@ interval cannot hold a sample of its own. The server rounds
 the bucket width up to a whole second, so a window that does
 not divide evenly takes fewer buckets than requested; a
 one-hour window in 500 buckets gives 450 buckets of eight
-seconds. The buckets cover the window from `time_start` up to
-but excluding `time_end`, so no bucket opens at the end;
-`buckets` and `bucket_seconds` report the count and the width
-the query actually used.
+seconds. The buckets end at `time_end`, which they exclude, so
+no bucket opens at the end; `buckets` and `bucket_seconds`
+report the count and the width the query actually used.
+
+When the width does not divide the window, the server counts
+the buckets back from `time_end`, so every bucket is full and
+the last one ends exactly at `time_end`. The first bucket then
+starts up to one width before the requested start, includes
+any samples collected in those extra seconds, and `time_start`
+reports that earlier start. A window that divides evenly, such
+as the one-hour preset in 60 buckets, starts exactly at the
+requested start.
 
 Every point in a series carries a `time` and a `value`, and a
 point may also carry `filled`:

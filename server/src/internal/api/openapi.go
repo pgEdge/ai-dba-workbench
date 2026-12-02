@@ -1506,7 +1506,11 @@ func buildSchemas() map[string]*OpenAPISchema {
 						"\"1h\" or \"custom\"; \"1h\" when the parameter " +
 						"was omitted"},
 				"time_start": {Type: "string", Format: "date-time",
-					Description: "Start of the resolved window"},
+					Description: "Start of the first bucket: the resolved " +
+						"window start, or up to one bucket earlier when " +
+						"the bucket width does not divide the window, so " +
+						"that every bucket is full and the last ends at " +
+						"time_end"},
 				"time_end": {Type: "string", Format: "date-time",
 					Description: "End of the resolved window"},
 				"bucket_seconds": {Type: "integer",

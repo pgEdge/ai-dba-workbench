@@ -509,6 +509,24 @@ func BucketCount(timeStart, timeEnd time.Time, buckets int) int {
 	return int((span + width - 1) / width)
 }
 
+// AlignedWindowStart returns where the buckets of a metrics query start:
+// BucketCount buckets of BucketWidth's width counted back from timeEnd.
+// When the width does not divide the window, that is up to one width
+// before timeStart, so every bucket is full and the last one ends exactly
+// at timeEnd; anchored at timeStart instead, the last bucket would be a
+// sliver too short to hold a sample. An empty window returns timeStart.
+//
+// The aligned window gives the same width and count as the requested
+// one, so a caller may pass either to BucketWidth and BucketCount.
+func AlignedWindowStart(timeStart, timeEnd time.Time, buckets int) time.Time {
+	n := BucketCount(timeStart, timeEnd, buckets)
+	if n == 0 {
+		return timeStart
+	}
+	width := BucketWidth(timeStart, timeEnd, buckets)
+	return timeEnd.Add(-time.Duration(n) * width)
+}
+
 // ResolveTimeWindow converts a time range selection into an absolute
 // window. Any timeRange other than "custom" delegates to ParseTimeRange
 // and ignores startISO and endISO; "custom" requires both timestamps in
@@ -1047,6 +1065,7 @@ func buildMetricsQuery(
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
 	parts := metricQueryClauses(
 		probeName, connectionID, timeStart, timeEnd, bucketWidth, filters)
@@ -1466,6 +1485,7 @@ func BuildDerivedMetricsQuery(
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
 	// counters holds every metric derived from the sample-to-sample change
 	// of a cumulative counter column, whichever kind it is; they share the
@@ -2067,7 +2087,9 @@ type MetricsQueryResult struct {
 	// the HTTP boundary sets it.
 	TimeRange string `json:"time_range"`
 	// TimeStart and TimeEnd are the resolved absolute window, so a preset
-	// range and a custom one are described identically.
+	// range and a custom one are described identically. TimeStart is where
+	// the first bucket starts (see AlignedWindowStart), up to one bucket
+	// before the requested start when the width does not divide the span.
 	TimeStart time.Time `json:"time_start"`
 	TimeEnd   time.Time `json:"time_end"`
 	// BucketSeconds is the width of one bucket in whole seconds, exactly
@@ -2263,11 +2285,12 @@ func QueryTimeSeries(
 
 	// The reported width comes from the same helper, and the same
 	// (possibly clamped) bucket count, that built the SQL, so it is the
-	// width the buckets above actually have.
+	// width the buckets above actually have. The start is likewise the
+	// aligned one the buckets begin at.
 	return &MetricsQueryResult{
 		ProbeName:     probeName,
 		ConnectionIDs: connectionIDs,
-		TimeStart:     timeStart,
+		TimeStart:     AlignedWindowStart(timeStart, timeEnd, buckets),
 		TimeEnd:       timeEnd,
 		BucketSeconds: int(BucketWidth(timeStart, timeEnd, buckets).Seconds()),
 		Buckets:       BucketCount(timeStart, timeEnd, buckets),

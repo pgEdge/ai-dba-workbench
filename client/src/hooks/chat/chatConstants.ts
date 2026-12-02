@@ -172,7 +172,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
     {
         name: 'query_database',
         description:
-            'Execute a read-only SQL query on a monitored database connection',
+            'Execute a read-only SQL query on a monitored database connection. The Result line at the top states the rows shown and whether more exist. Values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -182,7 +182,11 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                 },
                 limit: {
                     type: 'integer',
-                    description: 'Max rows to return (default 100)',
+                    description: 'Max rows to return (default 100, max 1000)',
+                },
+                offset: {
+                    type: 'integer',
+                    description: 'Rows to skip, for paging (default 0)',
                 },
                 connection_id: {
                     type: 'integer',

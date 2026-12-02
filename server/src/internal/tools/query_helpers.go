@@ -268,39 +268,6 @@ func executeReadOnlyQuery(
 		defaultQueryErrorFormatter(errorPrefix), queryArgs...)
 }
 
-// formatPaginatedResults writes the results header with pagination
-// information into a string builder. The truncationHint is appended
-// to the truncation message (e.g. "or count_rows for total" vs
-// "or increase limit").
-func formatPaginatedResults(
-	sb *strings.Builder,
-	qr *queryResult,
-	sqlQuery string,
-	limit int,
-	offset int,
-	truncationHint string,
-) {
-	fmt.Fprintf(sb, "SQL Query:\n%s\n\n", sqlQuery)
-
-	if offset > 0 {
-		startRow := offset + 1
-		endRow := offset + len(qr.Rows)
-		if qr.WasTruncated {
-			fmt.Fprintf(sb, "Results (rows %d-%d, more available - use offset=%d for next page):\n%s",
-				startRow, endRow, offset+limit, qr.ResultsTSV)
-		} else {
-			fmt.Fprintf(sb, "Results (rows %d-%d):\n%s",
-				startRow, endRow, qr.ResultsTSV)
-		}
-	} else if qr.WasTruncated {
-		fmt.Fprintf(sb, "Results (%d rows shown, more available - use offset=%d for next page%s):\n%s",
-			len(qr.Rows), limit, truncationHint, qr.ResultsTSV)
-	} else {
-		fmt.Fprintf(sb, "Results (%d rows):\n%s",
-			len(qr.Rows), qr.ResultsTSV)
-	}
-}
-
 // safeToolQueryError sanitizes a query execution error for MCP tool
 // responses. For recognized PostgreSQL errors it returns the server
 // message; for known transient conditions it returns a descriptive

@@ -74,19 +74,18 @@ DO NOT use for:
 - SELECT queries run in READ-ONLY transactions for safety
 - This tool is read-only: write operations (INSERT, UPDATE, DELETE, DDL) are refused, whatever access you hold on the connection
 - A SELECT that calls a side-effecting function (for example pg_terminate_backend, pg_cancel_backend, pg_reload_conf, set_config or nextval) counts as a write operation and is refused
-- Results are limited to prevent excessive token usage
-- Results are returned in TSV (tab-separated values) format for efficiency
 </important>
 
-<rate_limit_awareness>
-To avoid rate limits (30,000 input tokens/minute):
-- ALWAYS use the 'limit' parameter - it defaults to 100 rows
-- Start with limit=10 for exploration queries, increase only if needed
-- Filter results in WHERE clauses rather than fetching everything
-- Use get_schema_info(schema_name="specific") to reduce metadata size
-- If rate limited, wait 60 seconds before retrying
-</rate_limit_awareness>`,
-			CompactDescription: `Execute SQL queries against a monitored database. Read-only: SELECT queries run in a read-only transaction and write operations are refused. Specify connection_id to target a database; use list_connections to discover IDs. Returns results in TSV format.`,
+<result_size>
+Results are TSV. The Result line at the top states the rows shown,
+whether more exist and the offset of the next page. Values over 200
+characters are truncated, marked with their full length; a query
+selecting one column reads values up to 20,000 characters. Output
+stops at 20,000 characters, so name the columns you need rather than
+SELECT *, and filter or aggregate in SQL rather than paging. Use
+count_rows for a total.
+</result_size>`,
+			CompactDescription: `Execute read-only SQL against a monitored database; write operations are refused. Use list_connections for connection_id values. Returns TSV after a Result line stating the rows shown and whether more exist; values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -104,7 +103,7 @@ To avoid rate limits (30,000 input tokens/minute):
 					},
 					"limit": map[string]any{
 						"type":        "integer",
-						"description": "Maximum number of rows to return (default: 100, max: 1000). Automatically appended to query if not already present. Use higher limits only when necessary to avoid excessive token usage.",
+						"description": "Maximum number of rows to return (default: 100, max: 1000). Output also stops at 20,000 characters, whichever comes first.",
 						"default":     100,
 						"minimum":     1,
 						"maximum":     1000,
@@ -159,7 +158,7 @@ To avoid rate limits (30,000 input tokens/minute):
 			}
 
 			limit, offset := parseLimitOffset(args)
-			sqlQuery, _, _ = injectLimitOffset(sqlQuery, limit, offset)
+			sqlQuery, _, ownOffset := injectLimitOffset(sqlQuery, limit, offset)
 
 			qr, errResp := executeReadOnlyQuery(ctx, resolved.Pool, sqlQuery, limit, "")
 			if errResp != nil {
@@ -167,17 +166,26 @@ To avoid rate limits (30,000 input tokens/minute):
 			}
 
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "Database: %s\n\n", database.SanitizeConnStr(connStr))
+			fmt.Fprintf(&sb, "Database: %s\n", database.SanitizeConnStr(connStr))
 
-			formatPaginatedResults(&sb, qr, sqlQuery, limit, offset, " or count_rows for total")
+			// A query with its own OFFSET ignores the offset argument, so
+			// its rows are numbered from 1.
+			start := offset
+			if ownOffset {
+				start = 0
+			}
+			page := buildQueryDatabasePage(qr.ColumnNames, qr.Rows)
+			formatQueryDatabaseResult(&sb, page, sqlQuery, start, qr.WasTruncated, ownOffset)
 
 			// Log execution metrics
 			logging.Info("query_database_executed",
 				"query_length", len(sqlQuery),
-				"rows_returned", len(qr.Rows),
+				"rows_returned", page.Shown,
+				"over_budget", page.OverBudget,
+				"truncated_values", page.CutValues,
 				"offset", offset,
 				"was_truncated", qr.WasTruncated,
-				"estimated_tokens", len(qr.ResultsTSV)/4,
+				"estimated_tokens", len(page.TSV)/4,
 			)
 
 			return mcp.NewToolSuccess(sb.String())

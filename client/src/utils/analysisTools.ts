@@ -110,13 +110,24 @@ export const TOOL_QUERY_METRICS: AnalysisTool = {
 
 export const TOOL_QUERY_DATABASE: AnalysisTool = {
     name: "query_database",
-    description: "Execute a read-only SQL query against a PostgreSQL connection",
+    description: "Execute a read-only SQL query against a PostgreSQL connection. The Result line at the top states the rows shown and whether more exist. Values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.",
     inputSchema: {
         type: "object",
         properties: {
             connection_id: { type: "integer", description: "Connection ID to query" },
             query: { type: "string", description: "SQL query to execute (read-only)" },
             database_name: DATABASE_NAME_PARAM,
+            limit: {
+                type: "integer",
+                description: "Maximum number of rows to return. Default: 100, max: 1000.",
+                minimum: 1,
+                maximum: 1000,
+            },
+            offset: {
+                type: "integer",
+                description: "Number of rows to skip, for paging. Default: 0.",
+                minimum: 0,
+            },
         },
         required: ["connection_id", "query"],
     },

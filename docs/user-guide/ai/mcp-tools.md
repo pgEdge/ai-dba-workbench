@@ -51,6 +51,19 @@ false. The `test_query` tool refuses such a query when an `ANALYZE` or other
 `EXPLAIN` option precedes it, and the `count_rows` tool refuses such a call in
 its `where` clause in every case.
 
+The `query_database` tool returns at most 100 rows by default (`limit`
+accepts up to 1000) as tab-separated values, and bounds the size of
+each result:
+
+- A value longer than 200 characters is truncated and marked with its
+  full length, as in `…[truncated, 1512 chars]`; when the query selects
+  a single column, the cap is 20,000 characters.
+- Output stops before the row that would take it past 20,000
+  characters; the first row is always shown.
+- A `Result` line after the database name states the rows shown,
+  whether more rows exist, the `offset` of the next page and how many
+  values were truncated.
+
 ## Datastore Tools
 
 These tools query the metrics datastore for historical data collected by the

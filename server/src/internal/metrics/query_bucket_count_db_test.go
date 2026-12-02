@@ -19,9 +19,9 @@ import (
 
 // TestMetricsQueryBucketRows_Integration runs the raw and derived query
 // builders over bucketCountCases and checks the rows PostgreSQL returns:
-// BucketCount of them, the first at the window start, each one
-// BucketWidth after the last, and the last starting before the window end
-// and reaching it, with no bucket at the end itself.
+// BucketCount of them, the first at AlignedWindowStart, each one
+// BucketWidth after the last, and the last a full width ending exactly
+// at the window end, with no bucket at the end itself.
 func TestMetricsQueryBucketRows_Integration(t *testing.T) {
 	pool, closePool := newLatestRowsTestPool(t)
 	defer closePool()
@@ -87,8 +87,11 @@ func TestMetricsQueryBucketRows_Integration(t *testing.T) {
 				if len(times) != tt.wantCount {
 					t.Fatalf("got %d rows, want %d", len(times), tt.wantCount)
 				}
-				if !times[0].Equal(start) {
-					t.Errorf("first bucket at %s, want the start %s", times[0], start)
+				// The buckets are counted back from the end, so an even
+				// window starts at its start and an uneven one up to a
+				// width before it.
+				if want := start.Add(-tt.wantLead); !times[0].Equal(want) {
+					t.Errorf("first bucket at %s, want %s", times[0], want)
 				}
 				for i := 1; i < len(times); i++ {
 					if gap := times[i].Sub(times[i-1]); gap != tt.wantWidth {
@@ -100,8 +103,8 @@ func TestMetricsQueryBucketRows_Integration(t *testing.T) {
 				if !last.Before(end) {
 					t.Errorf("last bucket at %s, want it before the end %s", last, end)
 				}
-				if last.Add(tt.wantWidth).Before(end) {
-					t.Errorf("last bucket [%s, %s) stops short of the end %s",
+				if !last.Add(tt.wantWidth).Equal(end) {
+					t.Errorf("last bucket [%s, %s) does not end at the end %s",
 						last, last.Add(tt.wantWidth), end)
 				}
 			})

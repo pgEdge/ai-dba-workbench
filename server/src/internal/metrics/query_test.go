@@ -3196,21 +3196,25 @@ func TestBucketWidth(t *testing.T) {
 // tests run over, shared by the unit and database tests so that both pin
 // the same widths and counts. A width that is not a whole number of
 // seconds is rounded up, so the count may fall below the request but
-// never exceeds it.
+// never exceeds it. wantLead is how far before the requested start the
+// buckets begin, so that the last one ends at the window end: zero when
+// the width divides the span, as it does for the dashboard presets.
 var bucketCountCases = []struct {
 	name      string
 	span      time.Duration
 	buckets   int
 	wantWidth time.Duration
 	wantCount int
+	wantLead  time.Duration
 }{
-	{"an hour in 500 buckets", time.Hour, 500, 8 * time.Second, 450},
-	{"an hour in 7 buckets", time.Hour, 7, 515 * time.Second, 7},
-	{"an hour in 1 bucket", time.Hour, 1, time.Hour, 1},
-	{"an hour in the default 60 buckets", time.Hour, 60, time.Minute, 60},
-	{"a week in the default 56 buckets", 7 * 24 * time.Hour, 56, 3 * time.Hour, 56},
-	{"a week in 500 buckets", 7 * 24 * time.Hour, 500, 1210 * time.Second, 500},
-	{"a minute floored at one second", time.Minute, 150, time.Second, 60},
+	{"an hour in 500 buckets", time.Hour, 500, 8 * time.Second, 450, 0},
+	{"an hour in 7 buckets", time.Hour, 7, 515 * time.Second, 7, 5 * time.Second},
+	{"an hour in 1 bucket", time.Hour, 1, time.Hour, 1, 0},
+	{"an hour in the default 60 buckets", time.Hour, 60, time.Minute, 60, 0},
+	{"a week in the default 56 buckets", 7 * 24 * time.Hour, 56, 3 * time.Hour, 56, 0},
+	{"a week in 500 buckets", 7 * 24 * time.Hour, 500, 1210 * time.Second, 500, 200 * time.Second},
+	{"a minute floored at one second", time.Minute, 150, time.Second, 60, 0},
+	{"76 minutes in 150 buckets", 4560 * time.Second, 150, 31 * time.Second, 148, 28 * time.Second},
 }
 
 func TestBucketWidthAndCount(t *testing.T) {
@@ -3232,12 +3236,53 @@ func TestBucketWidthAndCount(t *testing.T) {
 			if count > tt.buckets {
 				t.Errorf("count %d exceeds the %d requested", count, tt.buckets)
 			}
-			// The buckets reach the end, and the last one starts
-			// before it.
-			last := start.Add(time.Duration(count-1) * width)
-			if !last.Before(end) || last.Add(width).Before(end) {
-				t.Errorf("last bucket [%s, %s) does not hold the end %s",
-					last, last.Add(width), end)
+			// The buckets start up to one width early and the last one
+			// ends exactly at the end.
+			first := AlignedWindowStart(start, end, tt.buckets)
+			if want := start.Add(-tt.wantLead); !first.Equal(want) {
+				t.Errorf("aligned start = %s, want %s", first, want)
+			}
+			if lead := start.Sub(first); lead < 0 || lead >= width {
+				t.Errorf("aligned start is %v before the start, want [0, %v)",
+					lead, width)
+			}
+			if last := first.Add(time.Duration(count) * width); !last.Equal(end) {
+				t.Errorf("last bucket ends at %s, want the end %s", last, end)
+			}
+			// The aligned window has the same width and count, so a
+			// caller may pass either window.
+			if w := BucketWidth(first, end, tt.buckets); w != width {
+				t.Errorf("aligned window width = %v, want %v", w, width)
+			}
+			if n := BucketCount(first, end, tt.buckets); n != count {
+				t.Errorf("aligned window count = %d, want %d", n, count)
+			}
+		})
+	}
+}
+
+func TestAlignedWindowStartEdges(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		end     time.Time
+		buckets int
+		want    time.Time
+	}{
+		{"an empty window keeps its start", start, 10, start},
+		{"a reversed window keeps its start", start.Add(-time.Hour), 10, start},
+		{"a window shorter than the floored width is one full bucket",
+			start.Add(500 * time.Millisecond), 10,
+			start.Add(500*time.Millisecond - time.Second)},
+		{"one bucket over an uneven span is the span rounded up",
+			start.Add(time.Hour + 500*time.Millisecond), 1,
+			start.Add(-500 * time.Millisecond)},
+		{"a zero bucket count is one bucket", start.Add(time.Hour), 0, start},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AlignedWindowStart(start, tt.end, tt.buckets); !got.Equal(tt.want) {
+				t.Errorf("AlignedWindowStart = %s, want %s", got, tt.want)
 			}
 		})
 	}

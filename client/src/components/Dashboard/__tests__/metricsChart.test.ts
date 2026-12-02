@@ -244,6 +244,30 @@ describe('buildMetricChartData', () => {
         expect(result?.series[0].data.slice(-2)).toEqual([7, 9]);
     });
 
+    it('ends on the full last bucket of a window aligned to its end', () => {
+        // 4,560 s in 150 buckets is 148 of 31 s; the server counts them
+        // back from the end and reports a start 28 s early.
+        const result = buildMetricChartData(
+            [series('cpu', [
+                { time: '2026-09-16T08:59:32.000Z', value: 1 },
+                { time: '2026-09-16T10:15:29.000Z', value: 5 },
+            ])],
+            ['cpu'],
+            ['CPU'],
+            {
+                start: '2026-09-16T08:59:32.000Z',
+                end: '2026-09-16T10:16:00.000Z',
+                bucketSeconds: 31,
+                buckets: 148,
+            },
+        );
+        expect(result?.categories).toHaveLength(148);
+        expect(result?.categories?.[0]).toBe('2026-09-16T08:59:32.000Z');
+        expect(result?.categories?.[147]).toBe('2026-09-16T10:15:29.000Z');
+        expect(result?.series[0].data[0]).toBe(1);
+        expect(result?.series[0].data[147]).toBe(5);
+    });
+
     it('falls back to the bucket times when no window is reported', () => {
         const result = buildMetricChartData(
             [series('cpu', [

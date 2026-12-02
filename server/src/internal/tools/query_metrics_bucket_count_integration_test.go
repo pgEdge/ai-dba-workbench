@@ -64,13 +64,16 @@ func TestQueryMetricsBucketCountIntegration(t *testing.T) {
 		buckets   int // zero leaves the default
 		wantCount int
 		wantWidth time.Duration
+		// wantLead is how far before time_start the first bucket
+		// starts, so that the last one ends at time_end.
+		wantLead time.Duration
 	}{
-		{"500 over an hour", time.Hour, 500, 450, 8 * time.Second},
-		{"7 over an hour", time.Hour, 7, 7, 515 * time.Second},
-		{"1 over an hour", time.Hour, 1, 1, time.Hour},
-		{"default over an hour", time.Hour, 0, 60, time.Minute},
-		{"default over a week", 7 * 24 * time.Hour, 0, 56, 3 * time.Hour},
-		{"500 over a week", 7 * 24 * time.Hour, 500, 500, 1210 * time.Second},
+		{"500 over an hour", time.Hour, 500, 450, 8 * time.Second, 0},
+		{"7 over an hour", time.Hour, 7, 7, 515 * time.Second, 5 * time.Second},
+		{"1 over an hour", time.Hour, 1, 1, time.Hour, 0},
+		{"default over an hour", time.Hour, 0, 60, time.Minute, 0},
+		{"default over a week", 7 * 24 * time.Hour, 0, 56, 3 * time.Hour, 0},
+		{"500 over a week", 7 * 24 * time.Hour, 500, 500, 1210 * time.Second, 200 * time.Second},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -114,8 +117,13 @@ func TestQueryMetricsBucketCountIntegration(t *testing.T) {
 			if len(times) != count {
 				t.Fatalf("series has %d rows, header says %d", len(times), count)
 			}
-			if !times[0].Equal(start) {
-				t.Errorf("first bucket at %s, want the start %s", times[0], start)
+			first := start.Add(-tt.wantLead)
+			if !times[0].Equal(first) {
+				t.Errorf("first bucket at %s, want %s", times[0], first)
+			}
+			// The header's window starts where the buckets do.
+			if want := "| Time: " + first.Format(time.RFC3339) + " to "; !strings.Contains(text, want) {
+				t.Errorf("header does not contain %q:\n%s", want, text)
 			}
 			// The header's width is the width the SQL binned by.
 			for i := 1; i < len(times); i++ {
@@ -125,12 +133,44 @@ func TestQueryMetricsBucketCountIntegration(t *testing.T) {
 				}
 			}
 			last := times[len(times)-1]
-			if !last.Before(end) || last.Add(width).Before(end) {
+			if !last.Add(width).Equal(end) {
 				t.Errorf("last bucket [%s, %s) does not end the window at %s",
 					last, last.Add(width), end)
 			}
 		})
 	}
+
+	// 4,560 seconds in 150 buckets is 148 of 31 seconds. Counted from
+	// time_start the last would be 13:15:57 to 13:16:00 (here 01:00:27
+	// to 01:00:30), too short to hold a sample; counted back from
+	// time_end it is a full 31 seconds holding the 01:00:00 sample.
+	t.Run("uneven window ends in a full bucket with its sample", func(t *testing.T) {
+		end := start.Add(time.Hour + 30*time.Second)
+		text, isErr := toolText(t, tool, map[string]any{
+			"connection_id": float64(f.live),
+			"probe_name":    "pg_sys_load_avg_info",
+			"metrics":       "load_avg_one_minute",
+			"time_start":    end.Add(-4560 * time.Second).Format(time.RFC3339),
+			"time_end":      end.Format(time.RFC3339),
+			"buckets":       float64(150),
+		})
+		if isErr {
+			t.Fatalf("query_metrics error: %s", text)
+		}
+		times := seriesBucketTimes(t, text)
+		if len(times) != 148 {
+			t.Fatalf("got %d buckets, want 148", len(times))
+		}
+		last := times[len(times)-1]
+		if want := end.Add(-31 * time.Second); !last.Equal(want) {
+			t.Errorf("last bucket at %s, want %s", last, want)
+		}
+		_, body, _ := strings.Cut(text, "bucket_time\t")
+		rows := strings.Split(strings.TrimSpace(strings.Split(body, "\n\n")[0]), "\n")
+		if lastRow := rows[len(rows)-1]; !strings.HasSuffix(lastRow, "\t0.5") {
+			t.Errorf("last bucket row %q, want the 01:00:00 sample 0.5", lastRow)
+		}
+	})
 }
 
 // seriesBucketTimes returns the bucket times of a query_metrics series,

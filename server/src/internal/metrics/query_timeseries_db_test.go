@@ -1981,7 +1981,9 @@ func TestQueryTimeSeries_Envelope(t *testing.T) {
 	t.Run("a width rounded up reports the count it gives", func(t *testing.T) {
 		// An hour in seven buckets is 514.29 s; the width is rounded up
 		// to 515 s, which still takes seven buckets to cover the hour,
-		// and none of them opens at the window end.
+		// and none of them opens at the window end. They are counted
+		// back from the end, so they start 5 s before the window and the
+		// response reports that start.
 		window := windowSince(base, 60)
 		result, err := QueryTimeSeries(ctx, pool, timeSeriesTestProbe,
 			[]int{1}, window, MetricFilters{}, 7, "avg",
@@ -1993,14 +1995,22 @@ func TestQueryTimeSeries_Envelope(t *testing.T) {
 			t.Errorf("buckets = %d x %ds, want 7 x 515s",
 				result.Buckets, result.BucketSeconds)
 		}
+		start := window.Start.Add(-5 * time.Second)
+		if !result.TimeStart.Equal(start) || !result.TimeEnd.Equal(window.End) {
+			t.Errorf("window = %s..%s, want %s..%s",
+				result.TimeStart, result.TimeEnd, start, window.End)
+		}
 		for _, s := range result.Series {
 			if len(s.Data) != result.Buckets {
 				t.Errorf("%s has %d points, want %d", s.Metric,
 					len(s.Data), result.Buckets)
 				continue
 			}
-			if last := s.Data[len(s.Data)-1].Time; !last.Before(window.End) {
-				t.Errorf("%s ends at %s, want before %s", s.Metric, last, window.End)
+			if first := s.Data[0].Time; !first.Equal(start) {
+				t.Errorf("%s starts at %s, want %s", s.Metric, first, start)
+			}
+			if end := s.Data[len(s.Data)-1].Time.Add(515 * time.Second); !end.Equal(window.End) {
+				t.Errorf("%s's last bucket ends at %s, want %s", s.Metric, end, window.End)
 			}
 		}
 	})

@@ -74,11 +74,12 @@ Use this tool to:
   selected connection. Only specify explicitly for cross-connection analysis.
 - time_start: Start of time range (ISO 8601 format or relative: "1h", "24h", "7d")
 - time_end: End of time range (ISO 8601 or "now", default: now)
-- buckets: Number of time buckets, 1-500, covering [time_start, time_end).
+- buckets: Number of time buckets, 1-500, ending at time_end (exclusive).
   The width is rounded up to whole seconds, so the result can hold fewer
-  (1h in 500: 450 of 8s). Default: about 60 or fewer, of a round width
-  for the range (24h: 30 minutes; 7d: 3 hours) and never narrower than
-  the probe's collection interval
+  (1h in 500: 450 of 8s), and when it does not divide the range the
+  first bucket starts up to one width before time_start. Default: about
+  60 or fewer, of a round width for the range (24h: 30 minutes; 7d:
+  3 hours) and never narrower than the probe's collection interval
 - metrics: Comma-separated list of metric columns (default: all numeric columns).
   Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source.
 - series: true or false. Default: true when metrics is given or the probe
@@ -396,7 +397,7 @@ window rather than raising buckets.
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "Probe: %s | Connection: %d | Time: %s to %s | Buckets: %d x %s | Aggregation: %s\n",
 				probeName, connectionID,
-				formatUTC(timeStart),
+				formatUTC(metrics.AlignedWindowStart(timeStart, timeEnd, buckets)),
 				formatUTC(timeEnd),
 				len(times), shortDuration(width), aggregation)
 			sb.WriteString(metricsSummaryIntro(withData, len(times), width, aggregation,

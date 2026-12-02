@@ -135,7 +135,11 @@ query, as it refuses every write, whatever access you hold
 on the connection, and runs every other query in a
 read-only transaction. The `execute_explain` tool shows the
 plan of such a query but will not run it with
-`EXPLAIN ANALYZE`.
+`EXPLAIN ANALYZE`. These checks are guardrails against
+accidental writes rather than a security boundary; the
+privileges of the database role that the connection uses
+are what prevent writes, as described in
+[Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails).
 
 ## Running SQL from Replies
 

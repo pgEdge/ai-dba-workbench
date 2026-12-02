@@ -639,6 +639,17 @@ project adheres to
 
 ### Security
 
+- Refuse more functions that run SQL given to them as text in the
+  read-only checks that the server applies to the query endpoint and the
+  MCP query tools. The documentation now describes these checks as
+  guardrails against accidental writes rather than a security boundary,
+  and recommends restricting the privileges of the database role that
+  each monitored connection uses; see
+  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+  `SECURITY.md` now explains that a way round the read-only checks is
+  fixed as hardening, without a security advisory, unless it also gets
+  past correctly configured database privileges.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

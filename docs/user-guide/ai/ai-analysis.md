@@ -155,6 +155,11 @@ such as `t.nextval`, also counts as a write. A view or a user-defined function
 that calls one of these functions is not detected, so review queries against
 unfamiliar views and functions before running them.
 
+These checks are guardrails against accidental writes, not a security
+boundary. The privileges of the database role that the connection uses are
+what prevent a user with `read` access from writing, as described in
+[Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails).
+
 Confirmed statements run in order on a single database connection. The
 [SQL extraction](#sql-extraction) step removes `BEGIN`, `COMMIT`, and
 `ROLLBACK` statements before the block runs, so do not rely on them to group

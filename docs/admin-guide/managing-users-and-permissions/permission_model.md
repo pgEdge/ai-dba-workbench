@@ -105,6 +105,14 @@ specified access level. The Workbench supports two connection access levels:
 - The `read_write` access level allows both read and write operations against
   the connection.
 
+The Workbench enforces the `read` level with read-only checks on the SQL
+that a user runs, and those checks are guardrails rather than a security
+boundary. A `read` grant limits what the Workbench will attempt on the
+user's behalf; the grant does not limit what the database role behind the
+connection can do. The privileges of that role are the boundary, as
+described in
+[Read-Only Checks Are Guardrails](../monitored-database-privileges.md#read-only-checks-are-guardrails).
+
 A connection privilege that names a connection also restricts that
 connection, so that only its owner, the members of groups that hold a grant
 on the connection, and the members of groups that hold an `All Connections`

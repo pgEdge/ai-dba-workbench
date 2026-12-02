@@ -15,6 +15,37 @@ us.
 We acknowledge reports within five business days, tell you the outcome of
 our assessment, and tell you before we publish anything.
 
+## Read-Only Checks Are Not a Security Boundary
+
+Please read this before reporting a way to write to a monitored database
+through a read-only path. The Workbench server applies read-only checks to
+the SQL that a user with `read` access on a connection runs, and to the SQL
+that its MCP query tools, such as `query_database`, run for any caller. The
+checks run each statement in a read-only transaction, and refuse statements
+and side-effecting function calls that the server recognises in the
+statement text. They are guardrails against accidental writes and obvious
+misuse by the AI assistant or a read-only user, not a security boundary.
+A check of the statement text cannot see SQL that the database builds at
+runtime, such as a user-defined function that uses PL/pgSQL `EXECUTE`, so
+we expect more ways round the checks to exist.
+
+The security boundary is the monitored database itself: a role that holds
+only the privileges it needs, as described in
+[Restricting What the Monitoring Role Can Do](docs/admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+Such a role holds no write or DDL privileges, cannot execute functions such
+as those of `dblink` that act outside the current transaction, and is
+neither a superuser nor the owner of the objects it reads. An RBAC `read`
+grant on a connection limits what the Workbench will attempt on a user's
+behalf, not what the database role can do.
+
+We assess reports about the read-only checks as follows:
+
+- A way round the read-only checks is welcome as a report. We fix it as an
+  ordinary bug in a normal release and treat the fix as hardening, so it
+  does not receive a security advisory.
+- A way round correctly configured database privileges is a vulnerability,
+  and we handle it under this policy.
+
 ## Supported Versions
 
 Security fixes are provided for the latest release of each product. Where a

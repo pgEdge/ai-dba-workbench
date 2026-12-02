@@ -2875,6 +2875,13 @@ func allFinite(vals ...float64) bool {
 	return true
 }
 
+// ToFloat64 converts a scanned database value to float64 as the series
+// readers do (an interval as seconds). It returns false when the value
+// cannot be converted or is not finite.
+func ToFloat64(v any) (float64, bool) {
+	return toFloat64(v)
+}
+
 // toFloat64 converts a scanned database value to float64. It returns
 // false when the value cannot be converted or is not finite.
 func toFloat64(v any) (float64, bool) {

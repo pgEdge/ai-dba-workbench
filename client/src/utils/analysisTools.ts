@@ -94,7 +94,7 @@ export const TOOL_GET_METRIC_BASELINES: AnalysisTool = {
 
 export const TOOL_QUERY_METRICS: AnalysisTool = {
     name: "query_metrics",
-    description: "Query historical metric values with time-based aggregation",
+    description: "Query historical metric values with time-based aggregation. Each result starts with a summary per metric (min, max, avg, last, largest rise, and the bucket of each) that usually answers alone; the per-bucket series follows when metrics names the columns you need.",
     inputSchema: {
         type: "object",
         properties: {
@@ -102,7 +102,16 @@ export const TOOL_QUERY_METRICS: AnalysisTool = {
             connection_id: { type: "integer", description: "Connection ID" },
             time_start: { type: "string", description: "Start of time range" },
             metrics: { type: "string", description: "Comma-separated metric columns. Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source." },
-            buckets: { type: "integer", description: "Number of time buckets" },
+            buckets: {
+                type: "integer",
+                description: "Number of time buckets. Default: at most 60, scaled to the time range.",
+                minimum: 1,
+                maximum: 500,
+            },
+            series: {
+                type: "boolean",
+                description: "Return the value in each bucket after the summary. Default: true when metrics is given or the probe has at most 8 metrics.",
+            },
         },
         required: ["probe_name"],
     },

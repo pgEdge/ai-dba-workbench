@@ -251,8 +251,11 @@ a monitored server (`queryTimeout`, `listDatabasesTimeout`) stay fixed.
   `strconv.FormatFloat(v, 'f', -1, bitSize)` (plain decimal, shortest
   round-trip; NaN, `+Inf`, `-Inf` as before) and query_datastore still
   prints `1431655765` rather than `%v`'s `1.431655765e+09`; that applies
-  to every FormatValue caller (query_database, query_metrics, the API's
-  query results), so a float8 of 1e300 now prints all 301 digits. And an
+  to every FormatValue caller (query_database, the API's query results),
+  so a float8 of 1e300 now prints all 301 digits. query_metrics is the
+  exception: `roundedMetricValue` (`tools/query_metrics_summary.go`)
+  rounds floats and fractional numerics to six significant digits, still
+  without an exponent, before falling back to FormatValue. And an
   interval sum, computed as `sum(EXTRACT(EPOCH ...)::float8) * INTERVAL
   '1 second'`, carries the whole duration in the time field:
   `50:00:00.100003` where PostgreSQL's own `sum(interval)` printed

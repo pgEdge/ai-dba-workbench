@@ -325,13 +325,17 @@ export async function runAgenticLoop(
 
             // The earlier turns are already in the history, so only
             // this turn's text is added. Providers reject an empty text
-            // block, which would fail the user's next message.
+            // block, which would fail the user's next message. The
+            // cut-off note is for the user, not the model.
+            let historyText = content;
+            if (assistantText.trim()) {
+                historyText = assistantText;
+            } else if (parts.length > 0) {
+                historyText = parts.join('\n\n');
+            }
             currentMessages = [
                 ...currentMessages,
-                {
-                    role: 'assistant',
-                    content: assistantText.trim() ? assistantText : content,
-                },
+                { role: 'assistant', content: historyText },
             ];
 
             return { finalMessage, updatedApiMessages: currentMessages };

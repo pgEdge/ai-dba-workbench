@@ -1049,7 +1049,8 @@ shows one bubble per question and text beside tool calls would
 otherwise never be shown. It never stores an empty assistant text in
 the history: the provider rejects one, which fails the next message.
 With no text at all the reply is an `isError` message; with earlier
-text but a cut-off last turn it ends with `REPLY_CUT_OFF_NOTE`.
+text but a cut-off last turn it ends with `REPLY_CUT_OFF_NOTE`, which
+is shown only: the history keeps just the model's own text.
 
 `runAgenticLoop` returns `{ text, complete }`. A report still cut off
 at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with

@@ -1726,6 +1726,30 @@ describe('chatAgenticLoop', () => {
                 expect(result.finalMessage.isError).toBeUndefined();
             });
 
+            it('keeps the cut-off note out of the history sent to the model', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'The write-up.',
+                    ),
+                    thinkingOnly,
+                    thinkingOnly,
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+                const texts = nextRequestTexts(result.updatedApiMessages);
+
+                expect(result.finalMessage.content)
+                    .toContain(REPLY_CUT_OFF_NOTE);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'The write-up.',
+                });
+                expect(texts.some(t => t.includes(REPLY_CUT_OFF_NOTE)))
+                    .toBe(false);
+            });
+
             it('skips a trailing tool call cut off by max_tokens', async () => {
                 const mockFetch = createMockFetch([
                     cutOffCall('Checking.', true),

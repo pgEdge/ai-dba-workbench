@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 // The "Hide monitoring queries" toggle on the Top Queries panel can only
@@ -28,21 +30,28 @@ import (
 // adds. Every untagged statement the collector issues therefore shows up
 // in that panel as though it were the user's own workload, which is how
 // the capability checks of issue #912 leaked. The scanner below walks
-// the collector's source and fails on any Query, QueryRow or Exec call
-// whose SQL it cannot trace back to one of those two functions, so that
-// a new untagged statement is caught here rather than by a user.
+// the collector's source and fails on any Query, QueryRow, Exec, Prepare
+// or Batch.Queue call whose SQL it cannot trace back to one of those two
+// functions, so that a new untagged statement is caught here rather than
+// by a user.
 
-// sqlCallMethods are the pgx methods whose second argument is SQL.
-var sqlCallMethods = map[string]bool{
-	"Query":    true,
-	"QueryRow": true,
-	"Exec":     true,
+// sqlCallMethods maps the pgx methods that take SQL to the position of
+// their SQL argument.
+var sqlCallMethods = map[string]int{
+	"Query":    1,
+	"QueryRow": 1,
+	"Exec":     1,
+	"Prepare":  2, // Prepare(ctx, name, sql)
+	"Queue":    0, // Batch.Queue(sql, args...)
 }
 
-// markerFuncs are the functions whose result carries a marker.
-var markerFuncs = map[string]bool{
-	"Tag":       true, // sqlmarker.Tag
-	"WrapQuery": true, // probes.WrapQuery
+// markerFuncs maps each function whose result carries a marker to the
+// package that must qualify it. probes.WrapQuery is also accepted
+// unqualified, since the probes package calls it that way; an
+// unqualified Tag is some other function.
+var markerFuncs = map[string]string{
+	"Tag":       "sqlmarker",
+	"WrapQuery": "probes",
 }
 
 // untaggedSQLExemptFiles lists the source files, relative to
@@ -171,6 +180,14 @@ func use(c conn, param string) {
 	s := sqlmarker.Tag("SELECT 1")
 	s = s
 	c.Query(ctx, s)                                // bad: self-reassignment
+	c.QueryRow(ctx, other.Tag("SELECT 1"))         // bad: not sqlmarker.Tag
+	c.QueryRow(ctx, Tag("SELECT 1"))               // bad: unqualified Tag
+	c.QueryRow(ctx, sqlmarker.Tag("-- c\nSELECT 1")) // bad: Tag is a no-op
+	var b pgx.Batch
+	b.Queue(sqlmarker.Tag("SELECT 1"))             // ok: batched
+	b.Queue("SELECT 1")                            // bad: batched literal
+	c.Prepare(ctx, "s", sqlmarker.Tag("SELECT 1")) // ok: prepared
+	c.Prepare(ctx, "s", "SELECT 1")                // bad: prepared literal
 	c.Other(ctx, "SELECT 1")                       // ignored: not SQL
 	c.Exec("only one argument")                    // ignored: no SQL arg
 }
@@ -354,14 +371,18 @@ func (p *sqlScanPackage) untaggedCalls() []string {
 	for _, name := range names {
 		ast.Inspect(p.files[name], func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) < 2 {
+			if !ok {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || !sqlCallMethods[sel.Sel.Name] {
+			if !ok {
 				return true
 			}
-			if !p.isTagged(call.Args[1], map[any]bool{}) {
+			arg, ok := sqlCallMethods[sel.Sel.Name]
+			if !ok || len(call.Args) <= arg {
+				return true
+			}
+			if !p.isTagged(call.Args[arg], map[any]bool{}) {
 				pos := p.fset.Position(call.Pos())
 				out = append(out, name+":"+strconv.Itoa(pos.Line)+
 					" ("+sel.Sel.Name+")")
@@ -383,9 +404,11 @@ func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[any]bool) bool {
 	case *ast.CallExpr:
 		switch fn := e.Fun.(type) {
 		case *ast.SelectorExpr:
-			return markerFuncs[fn.Sel.Name]
+			pkg, ok := fn.X.(*ast.Ident)
+			return ok && markerFuncs[fn.Sel.Name] == pkg.Name &&
+				tagsLiteral(fn.Sel.Name, e)
 		case *ast.Ident:
-			if markerFuncs[fn.Name] {
+			if fn.Name == "WrapQuery" {
 				return true
 			}
 			return p.builderIsTagged(fn.Name, seen)
@@ -395,6 +418,22 @@ func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[any]bool) bool {
 		return p.identIsTagged(e, seen)
 	}
 	return false
+}
+
+// tagsLiteral reports whether a marker call whose SQL is a string
+// literal really marks it: sqlmarker.Tag returns SQL that does not start
+// with a keyword unchanged, so the scanner checks its output rather than
+// trusting the name. Any other argument is taken on trust.
+func tagsLiteral(fn string, call *ast.CallExpr) bool {
+	if fn != "Tag" || len(call.Args) != 1 {
+		return true
+	}
+	lit, ok := call.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return true
+	}
+	sql, err := strconv.Unquote(lit.Value)
+	return err == nil && strings.Contains(sqlmarker.Tag(sql), sqlmarker.Marker)
 }
 
 // identIsTagged resolves a local variable through its declaring

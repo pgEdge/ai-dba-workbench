@@ -1750,6 +1750,71 @@ describe('chatAgenticLoop', () => {
                     .toBe(false);
             });
 
+            it('notes a reply the output limit stopped mid-text', async () => {
+                const mockFetch = createMockFetch([{
+                    content: [{ type: 'text', text: 'The cause is the' }],
+                    stop_reason: 'max_tokens',
+                }]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                // The text is kept, not retried away.
+                expect(llmCallCount(mockFetch)).toBe(1);
+                expect(result.finalMessage.content).toBe(
+                    `The cause is the\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                expect(result.finalMessage.isError).toBeUndefined();
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'The cause is the',
+                });
+            });
+
+            it('notes mid-text cut-off after text from earlier turns', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'Found the outlier.',
+                    ),
+                    {
+                        content: [{ type: 'text', text: 'It started at' }],
+                        stop_reason: 'max_tokens',
+                    },
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    'Found the outlier.\n\nIt started at\n\n'
+                        + REPLY_CUT_OFF_NOTE,
+                );
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'It started at',
+                });
+            });
+
+            it('adds no note to a reply that ended normally', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'Found the outlier.',
+                    ),
+                    createTextResponse('It started at 14:00.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    'Found the outlier.\n\nIt started at 14:00.',
+                );
+                expect(result.finalMessage.content)
+                    .not.toContain(REPLY_CUT_OFF_NOTE);
+            });
+
             it('skips a trailing tool call cut off by max_tokens', async () => {
                 const mockFetch = createMockFetch([
                     cutOffCall('Checking.', true),

@@ -294,7 +294,9 @@ export async function runAgenticLoop(
 
         if (toolUses.length === 0) {
             const assistantText = joinText(data);
-            const cutOff = isCutOff(turn);
+            // Text the limit stopped mid-sentence is noted too, though
+            // it is not retried: a retry would discard it.
+            const cutOff = data.stop_reason === 'max_tokens';
             const parts = assistantText.trim()
                 ? [...interimTexts, assistantText]
                 : interimTexts;

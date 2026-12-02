@@ -1048,9 +1048,10 @@ reply joins the text of every turn with blank lines, because the chat
 shows one bubble per question and text beside tool calls would
 otherwise never be shown. It never stores an empty assistant text in
 the history: the provider rejects one, which fails the next message.
-With no text at all the reply is an `isError` message; with earlier
-text but a cut-off last turn it ends with `REPLY_CUT_OFF_NOTE`, which
-is shown only: the history keeps just the model's own text.
+With no text at all the reply is an `isError` message; otherwise any
+last turn that stopped on `max_tokens`, including one cut mid-text
+(noted but not retried), ends the reply with `REPLY_CUT_OFF_NOTE`,
+which is shown only: the history keeps just the model's own text.
 
 `runAgenticLoop` returns `{ text, complete }`. A report still cut off
 at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with

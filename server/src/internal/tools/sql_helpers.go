@@ -47,7 +47,8 @@ var queryDatabaseKeywords = []string{"SELECT", "SHOW", "VALUES", "TABLE", "EXPLA
 // known side-effecting function: a read-only transaction stops none of
 // those (issue #646). The call is looked for under both readings of a
 // plain '...' literal, because the tool does not know the server's
-// standard_conforming_strings setting.
+// standard_conforming_strings setting. This is a guardrail, not a
+// security boundary; see package sqllex.
 func queryDatabaseGuardError(sql string) string {
 	c := sqllex.ClassifyReadStatement(sql, queryDatabaseKeywords...)
 	switch c.Refusal {

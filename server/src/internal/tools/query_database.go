@@ -40,7 +40,11 @@ const queryDatabaseModifyingWithError = "query_database is read-only: a WITH que
 
 // QueryDatabaseTool creates the query_database tool. The tool is
 // read-only: write statements are refused before any connection is
-// resolved, and reads run in a read-only transaction.
+// resolved, and reads run in a read-only transaction. Both are
+// guardrails, not a security boundary: SQL built at runtime, such as a
+// user-defined function using PL/pgSQL EXECUTE, cannot be caught from
+// the statement text, so the monitored role's privileges are the real
+// control (see package sqllex).
 func QueryDatabaseTool(dbClient *database.Client, resolver *ConnectionResolver) Tool {
 	return Tool{
 		Definition: mcp.Tool{

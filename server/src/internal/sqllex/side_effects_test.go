@@ -12,8 +12,12 @@ package sqllex
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -167,6 +171,37 @@ func TestCallsSideEffectingFunction(t *testing.T) {
 		{"spock 3.3 readonly", "SELECT set_cluster_readonly()", true},
 		{"spock 3.3 prune", "SELECT prune_conflict_tracking()", true},
 
+		// tablefunc runs the SQL it is given, so a write can ride in
+		// on dblink_exec inside a string (GHSA-xr2f-26wx-pwqv).
+		{"dblink_exec run by crosstab",
+			"SELECT * FROM crosstab($q$SELECT 'r'::text, 'c'::text, x FROM dblink_exec('dbname=x', 'INSERT INTO canary VALUES (1)') x$q$) AS ct(r text, c1 text)", true},
+		{"crosstab with a categories query",
+			"SELECT * FROM crosstab('SELECT 1', 'SELECT 1') AS ct(r int, c1 int)", true},
+		{"crosstab2", "SELECT * FROM crosstab2('SELECT 1')", true},
+		{"crosstab3 upper case", "SELECT * FROM CROSSTAB3('SELECT 1')", true},
+		{"crosstab4", "SELECT * FROM crosstab4('SELECT 1')", true},
+		{"quoted crosstab3", `SELECT * FROM public."crosstab3"('SELECT 1')`, true},
+		{"schema qualified crosstab", "SELECT * FROM tablefunc.crosstab('SELECT 1') AS ct(r int)", true},
+		{"unicode escaped crosstab", `SELECT * FROM U&"cross\0074ab"('SELECT 1') AS ct(r int)`, true},
+		{"user wrapper around crosstab",
+			"SELECT * FROM crosstab_float_3_cols('SELECT 1')", true},
+		{"crosstab in attribute notation", "SELECT ('SELECT 1').crosstab", true},
+		{"crosstab2 in attribute notation", `SELECT ('SELECT 1')."crosstab2"`, true},
+		{"dblink_exec injected through the connectby table name",
+			"SELECT * FROM connectby($q$(SELECT 'a'::text AS k, 'b'::text AS p FROM dblink_exec('dbname=x', 'INSERT INTO canary VALUES (1)') x) s$q$, 'k', 'p', 'b', 0) AS t(k text, p text, lvl int)", true},
+		{"quoted schema qualified connectby",
+			`SELECT * FROM "public"."connectby"('t', 'k', 'p', 'b', 0) AS t(k text, p text, lvl int)`, true},
+		{"unicode escaped connectby", `SELECT * FROM U&"conn\0065ctby"('t', 'k', 'p', 'b', 0) AS t(k text, p text, lvl int)`, true},
+		{"connectby in attribute notation", "SELECT ('t').connectby", true},
+		// normal_rand is the one tablefunc function that runs no SQL.
+		{"tablefunc normal_rand", "SELECT * FROM normal_rand(10, 0, 1)", false},
+		{"crosstab in a string", "SELECT 'crosstab(1)'", false},
+		{"crosstab-named alias", "SELECT * FROM generate_series(1, 2) AS crosstab_rows(x)", false},
+		{"tablefunc result type", "SELECT NULL::tablefunc_crosstab_2", false},
+		// A qualified column whose name starts crosstab is read as a
+		// field-selected call: a refusal accepted to catch wrappers.
+		{"qualified column named like a wrapper", "SELECT r.crosstab_total FROM report r", true},
+
 		// Field selection: PostgreSQL reads arg.func as func(arg).
 		{"field selection", "SELECT (0).pg_terminate_backend", true},
 		{"field selection upper case", "SELECT (0).PG_TERMINATE_BACKEND", true},
@@ -314,6 +349,12 @@ func TestIsSideEffectingFunctionName(t *testing.T) {
 		{"pg_logical_slot_peek_changes", true},
 		{"pg_stat_reset_single_table_counters", true},
 		{"dblink_connect_u", true},
+		{"crosstab", true},
+		{"crosstab4", true},
+		{"crosstab_float_3_cols", true},
+		{"connectby", true},
+		{"normal_rand", false},
+		{"tablefunc_crosstab_2", false},
 		{"pg_stat_statements_reset", true},
 		{"pg_background_detach", true},
 		{"pg_background_some_future_function", true},
@@ -529,6 +570,165 @@ func TestFieldSelection_NoCatalogNameMatches(t *testing.T) {
 			t.Errorf("catalog name %q is taken for a field-selected call", name)
 		}
 	}
+}
+
+// TestTablefunc_WritesThroughReadOnlyTransaction pins
+// GHSA-xr2f-26wx-pwqv against a real server: tablefunc's crosstab and
+// connectby run the SQL they are given, so a dblink_exec inside a
+// string commits a write through its own session even from a read-only
+// transaction. Each statement must both write and be classified as a
+// write. It skips when tablefunc or dblink cannot be installed, or
+// dblink cannot connect back to the test server.
+func TestTablefunc_WritesThroughReadOnlyTransaction(t *testing.T) {
+	conn := connectSideEffectTestDB(t)
+	ctx := context.Background()
+
+	var available int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_available_extensions
+		WHERE name IN ('tablefunc', 'dblink')`).Scan(&available); err != nil {
+		t.Fatalf("failed to list available extensions: %v", err)
+	}
+	if available != 2 {
+		t.Skip("tablefunc or dblink is not available on the test server")
+	}
+
+	schema := fmt.Sprintf("ghsa_tablefunc_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("failed to create schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+	})
+	tf := installTestExtension(t, conn, "tablefunc", schema)
+	dbl := installTestExtension(t, conn, "dblink", schema)
+	if _, err := conn.Exec(ctx, "CREATE TABLE "+schema+".canary (v int)"); err != nil {
+		t.Fatalf("failed to create canary table: %v", err)
+	}
+
+	// Every listed tablefunc name must exist, or it could never match.
+	checked := 0
+	for _, family := range sideEffectingFunctionFamilies {
+		if !strings.HasPrefix(family.family, "tablefunc") {
+			continue
+		}
+		for _, name := range family.names {
+			checked++
+			var exists bool
+			if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_proc
+				WHERE proname = $1 AND pronamespace = $2::regnamespace)`,
+				name, tf).Scan(&exists); err != nil {
+				t.Fatalf("failed to look up %q: %v", name, err)
+			}
+			if !exists {
+				t.Errorf("tablefunc function %q is not in pg_proc", name)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no tablefunc family is listed")
+	}
+
+	connStr := dblinkConnString(conn.Config())
+	if _, err := conn.Exec(ctx,
+		"SELECT * FROM "+dbl+".dblink($1, 'SELECT 1') AS t(a int)", connStr); err != nil {
+		t.Skipf("dblink cannot connect back to the test server: %v", err)
+	}
+
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	write := fmt.Sprintf("%s.dblink_exec(%s, %s)", dbl, quote(connStr),
+		quote("INSERT INTO "+schema+".canary VALUES (1)"))
+	source := fmt.Sprintf("$q$SELECT 'r'::text, 'c'::text, x FROM %s x$q$", write)
+	// The subtests are named rather than titled with the statement,
+	// which holds the connection string and any password.
+	statements := []struct{ name, stmt string }{
+		{"crosstab", fmt.Sprintf(
+			"SELECT * FROM %s.crosstab(%s) AS ct(r text, c1 text)", tf, source)},
+		{"quoted crosstab2", fmt.Sprintf(
+			`SELECT * FROM %s."crosstab2"(%s)`, tf, source)},
+		{"crosstab3 in attribute notation", fmt.Sprintf(
+			"SELECT (%s::text).crosstab3", source)},
+		{"connectby table name", fmt.Sprintf(
+			"SELECT * FROM %s.connectby($q$(SELECT 'a'::text AS k, "+
+				"'b'::text AS p FROM %s x) s$q$, 'k', 'p', 'b', 0) "+
+				"AS t(k text, p text, lvl int)", tf, write)},
+	}
+
+	for _, tt := range statements {
+		stmt := tt.stmt
+		t.Run(tt.name, func(t *testing.T) {
+			if !CallsSideEffectingFunctionUnderAnyReading(stmt) {
+				t.Error("no side-effecting call found")
+			}
+			before := countCanaryRows(t, conn, schema)
+			tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+			if err != nil {
+				t.Fatalf("failed to begin: %v", err)
+			}
+			// Field selection finds the function through search_path.
+			_, err = tx.Exec(ctx, "SET LOCAL search_path = "+tf+", "+dbl)
+			if err == nil {
+				_, err = tx.Conn().PgConn().Exec(ctx, stmt).ReadAll()
+			}
+			_ = tx.Rollback(ctx)
+			if err != nil {
+				t.Fatalf("PostgreSQL rejected the statement: %v", err)
+			}
+			if after := countCanaryRows(t, conn, schema); after <= before {
+				t.Errorf("expected a write through dblink, rows %d -> %d",
+					before, after)
+			}
+		})
+	}
+}
+
+// installTestExtension returns the schema holding extension name,
+// creating it in schema when it is not installed, and skips the test
+// when it cannot be created.
+func installTestExtension(t *testing.T, conn *pgx.Conn, name, schema string) string {
+	t.Helper()
+	ctx := context.Background()
+	var existing string
+	err := conn.QueryRow(ctx, `SELECT n.nspname FROM pg_extension e
+		JOIN pg_namespace n ON n.oid = e.extnamespace
+		WHERE e.extname = $1`, name).Scan(&existing)
+	if err == nil {
+		return pgx.Identifier{existing}.Sanitize()
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("failed to look up extension %s: %v", name, err)
+	}
+	if _, err := conn.Exec(ctx,
+		"CREATE EXTENSION "+name+" SCHEMA "+schema); err != nil {
+		t.Skipf("cannot install %s: %v", name, err)
+	}
+	return schema
+}
+
+// dblinkConnString builds a libpq keyword/value string that reaches the
+// same server and database as cfg.
+func dblinkConnString(cfg *pgx.ConnConfig) string {
+	quote := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	parts := []string{
+		fmt.Sprintf("host='%s'", quote.Replace(cfg.Host)),
+		fmt.Sprintf("port=%d", cfg.Port),
+		fmt.Sprintf("user='%s'", quote.Replace(cfg.User)),
+		fmt.Sprintf("dbname='%s'", quote.Replace(cfg.Database)),
+	}
+	if cfg.Password != "" {
+		parts = append(parts, fmt.Sprintf("password='%s'", quote.Replace(cfg.Password)))
+	}
+	return strings.Join(parts, " ")
+}
+
+// countCanaryRows counts the rows of the canary table in schema.
+func countCanaryRows(t *testing.T, conn *pgx.Conn, schema string) int {
+	t.Helper()
+	var n int
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count(*) FROM "+schema+".canary").Scan(&n); err != nil {
+		t.Fatalf("failed to count canary rows: %v", err)
+	}
+	return n
 }
 
 // connectSideEffectTestDB connects to the test database, skipping the

@@ -64,11 +64,17 @@ do not copy either into another package.
   because `SELECT 1 AS with FROM t, pg_terminate_backend(1)` is a
   column label followed by a call. The
   function lists come from the
-  PostgreSQL, Spock, pg_cron, pglogical and pg_background
+  PostgreSQL, Spock, pg_cron, pglogical, pg_background and tablefunc
   documentation. A database test checks the "core" family against
   `pg_proc`, skipping names in `coreFunctionMinVersion` that are newer
   than the server under test; add an entry there for any core name
-  added after PostgreSQL 14.
+  added after PostgreSQL 14. Any function that runs SQL given as text
+  must be listed, because `dblink_exec` inside the string commits
+  through its own session: `query_to_xml`, `ts_stat` and the like
+  (core), and tablefunc's `crosstab*` and `connectby*` (prefixes, so
+  user C wrappers such as `crosstab_float_3_cols` match).
+  `TestTablefunc_WritesThroughReadOnlyTransaction` proves the write
+  and the classification when tablefunc and dblink can be installed.
 
 ## Prefixing EXPLAIN
 
@@ -116,4 +122,7 @@ side-effect check.
 
 A user-defined function, view, operator or cast that calls one of
 these functions internally is not detected; only the database knows
-what it does.
+what it does. The checks are guardrails, not a security boundary (SQL
+built at runtime by PL/pgSQL `EXECUTE` is invisible to them); the
+monitored role's privileges are the real control, and code comments
+on the read-only entry points say so.

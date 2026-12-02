@@ -38,6 +38,13 @@ import (
 // that calls one of these functions internally. Those are reached
 // through a name that is not on any list, and only the database knows
 // what they do.
+//
+// These checks are guardrails, not a security boundary. SQL built at
+// runtime, such as a user-defined function that runs its argument with
+// PL/pgSQL EXECUTE, cannot be caught by any check on the statement
+// text. The real control is the monitored connection's role: one with
+// no write privileges, and with EXECUTE revoked on dblink, tablefunc
+// and the server-side file functions.
 
 // sideEffectingFunctionFamilies holds the exact names, lower case, of
 // the functions that make a query a write, grouped by the family each
@@ -102,6 +109,14 @@ var sideEffectingFunctionFamilies = []struct {
 	{"functions that run a query given as text", true, []string{
 		"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
 		"cursor_to_xml", "cursor_to_xmlschema", "ts_stat", "ts_rewrite",
+	}},
+	// tablefunc's crosstab functions run the query passed to them, and
+	// connectby pastes its table and column arguments into a query it
+	// runs, so either can call dblink_exec from inside a string. The
+	// extension has shipped these names unchanged as version 1.0 since
+	// PostgreSQL 9.1. See also the crosstab and connectby prefixes.
+	{"tablefunc, which runs a query given as text", false, []string{
+		"crosstab", "crosstab2", "crosstab3", "crosstab4", "connectby",
 	}},
 	{"contrib modules", false, []string{
 		"pg_stat_statements_reset",
@@ -174,6 +189,11 @@ var sideEffectingFunctionPrefixes = []string{
 	"pg_stat_reset",          // statistics resets
 	"dblink",                 // dblink, which can run SQL anywhere
 	"pg_background_",         // pg_background, which runs SQL in a worker
+	// tablefunc: the documentation has users declare their own C
+	// wrappers around crosstab, such as crosstab_float_3_cols, which
+	// run the query given to them just as crosstab does.
+	"crosstab",
+	"connectby",
 }
 
 // sideEffectingSchemas are the schemas in which every function call is
@@ -310,6 +330,10 @@ func CallsSideEffectingFunctionUnderAnyReading(sql string) bool {
 // It fails closed, reporting a call, when it cannot decode a U&"..."
 // identifier or when the statement uses UESCAPE, which changes the
 // escape character of such an identifier.
+//
+// A false result is not proof that sql only reads: this is a guardrail,
+// and the monitored role's privileges are the security boundary (see
+// the note at the top of this file).
 func CallsSideEffectingFunction(sql string, reading StringReading) bool {
 	tokens, ok := tokenizeForCalls(sql, reading)
 	if !ok {

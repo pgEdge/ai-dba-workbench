@@ -392,6 +392,11 @@ const maxExplainDepth = 8
 // classified under both readings, and split into statements under each
 // so that a semicolon only one reading treats as code is respected too;
 // it is read-only only when every statement is read-only under both.
+//
+// This classification is a guardrail, not a security boundary: SQL
+// built at runtime, such as a user-defined function using PL/pgSQL
+// EXECUTE, cannot be caught from the statement text, so the monitored
+// role's privileges are the real control (see package sqllex).
 func isReadOnlyStatement(sql string) bool {
 	for _, reading := range sqllex.StringReadings {
 		pieces := splitStatementsAs(sql, reading)

@@ -59,6 +59,12 @@ func TestBuildMetricsPeakQuery(t *testing.T) {
 	if peak != want {
 		t.Errorf("peak query =\n%s\nwant\n%s", peak, want)
 	}
+	// The peaks cover the same half-open window as the bucket values.
+	for _, bound := range []string{"collected_at < $4", "g.bucket_time < $4::timestamptz"} {
+		if !strings.Contains(peak, bound) {
+			t.Errorf("peak query lacks %q:\n%s", bound, peak)
+		}
+	}
 
 	t.Run("refuses an unvalidated aggregation", func(t *testing.T) {
 		_, _, err := BuildMetricsPeakQuery("pg_stat_database", cols, types,

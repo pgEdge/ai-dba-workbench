@@ -105,6 +105,12 @@ time-based aggregation into buckets.
 | `table_name` | string | No | - | A filter by table name. |
 | `aggregation` | string | No | "avg" | The aggregation method: avg, sum, min, max, last. |
 
+The buckets cover the time range from `time_start` up to
+but excluding `time_end`. The tool rounds the bucket width
+up to a whole second, so a range that does not divide
+evenly returns fewer buckets than requested; 500 buckets
+over one hour return 450 buckets of eight seconds.
+
 When `buckets` is omitted, the tool uses at most 60
 buckets of a round width for the time range, such as 30
 minutes for 24 hours or 3 hours for 7 days, and never a

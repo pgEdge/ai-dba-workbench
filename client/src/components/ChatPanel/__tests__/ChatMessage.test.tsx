@@ -375,6 +375,100 @@ describe('ChatMessage', () => {
         });
     });
 
+    describe('long unbroken tokens', () => {
+        const longToken = 'a'.repeat(120);
+
+        it('lets paragraphs break long words', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: `See ${longToken} and \`code_${longToken}\`.`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const paragraph = screen.getByText(/^See /);
+            expect(paragraph.tagName).toBe('P');
+            expect(
+                window.getComputedStyle(paragraph)
+                    .getPropertyValue('word-break'),
+            ).toBe('break-word');
+            // Inline code inherits the paragraph's setting.
+            const code = screen.getByText(`code_${longToken}`);
+            expect(code.parentElement).toBe(paragraph);
+        });
+
+        it.each([
+            ['unordered', `- ${longToken}`, 'UL'],
+            ['ordered', `1. ${longToken}`, 'OL'],
+        ])('lets %s list items break long words', (_kind, content, tag) => {
+            const message: ChatMessageData = { role: 'assistant', content };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const list = screen.getByText(longToken).closest('ul, ol');
+            expect(list?.tagName).toBe(tag);
+            expect(
+                window.getComputedStyle(list as Element)
+                    .getPropertyValue('word-break'),
+            ).toBe('break-word');
+        });
+
+        it.each([
+            ['h1', '#', 'H5'],
+            ['h2', '##', 'H6'],
+            ['h3', '###', 'H6'],
+        ])('lets %s headings break long words', (_kind, marker, tag) => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: `${marker} ${longToken}`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const heading = screen.getByText(longToken);
+            expect(heading.tagName).toBe(tag);
+            expect(
+                window.getComputedStyle(heading)
+                    .getPropertyValue('word-break'),
+            ).toBe('break-word');
+        });
+
+        it.each([
+            ['error', { role: 'assistant', isError: true }],
+            ['system', { role: 'system' }],
+        ] as const)('lets %s bubbles break long words', (_kind, extra) => {
+            const message: ChatMessageData = {
+                ...extra,
+                content: `Request failed: https://example.com/${longToken}`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const text = screen.getByText(/^Request failed: /);
+            expect(
+                window.getComputedStyle(text)
+                    .getPropertyValue('word-break'),
+            ).toBe('break-word');
+        });
+
+        it('keeps a table nested in a list scrolling', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [
+                    `- item`,
+                    '',
+                    `  | col_${longToken} |`,
+                    '  |---|',
+                    '  | 1 |',
+                ].join('\n'),
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const wrapper = screen.getByTestId('chat-table-container');
+            expect(wrapper.closest('ul')).not.toBeNull();
+            expect(
+                window.getComputedStyle(wrapper)
+                    .getPropertyValue('word-break'),
+            ).toBe('normal');
+        });
+    });
+
     // Regression coverage for issue #185. Wide markdown tables produced by
     // MCP tools (get_alert_history, get_alert_rules, query_datastore, ...)
     // used to overflow the narrow chat bubble and clip the right-side

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
+	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
 
@@ -60,15 +62,38 @@ func parseLimitOffset(args map[string]any) (limit int, offset int) {
 	return limit, offset
 }
 
+// isShowStatement reports whether sqlQuery is a SHOW, which returns
+// rows but is a syntax error with a LIMIT or OFFSET clause, so callers
+// page it with readCapWithOffset and skipRows instead.
+func isShowStatement(sqlQuery string) bool {
+	return sqllex.FirstKeyword(sqlQuery) == "SHOW"
+}
+
+// readCapWithOffset is the row cap for a statement paged in Go: the
+// offset rows to skip plus the limit, saturating rather than
+// overflowing.
+func readCapWithOffset(limit, offset int) int {
+	if offset > math.MaxInt-limit {
+		return math.MaxInt
+	}
+	return limit + offset
+}
+
+// skipRows drops the first offset rows of rows.
+func skipRows(rows [][]any, offset int) [][]any {
+	if offset >= len(rows) {
+		return nil
+	}
+	return rows[offset:]
+}
+
 // injectLimitOffset appends LIMIT and OFFSET clauses to sqlQuery when
-// the query is a SELECT-like statement and does not already contain
-// them. Non-SELECT queries (INSERT, UPDATE, DELETE, DDL, etc.) are
-// returned unchanged because LIMIT/OFFSET is not valid SQL for those
-// statement types. The injected LIMIT is limit+1 so the caller can
-// detect whether additional rows exist.
+// the query is a SELECT-like statement other than SHOW and does not
+// already contain them. Other statements are returned unchanged,
+// because LIMIT/OFFSET is not valid SQL for them. The injected LIMIT is
+// limit+1 so the caller can detect whether additional rows exist.
 func injectLimitOffset(sqlQuery string, limit, offset int) (modified string, hadLimit, hadOffset bool) {
-	// Only inject LIMIT/OFFSET for SELECT-like statements.
-	if !isSelectQuery(sqlQuery) {
+	if !isSelectQuery(sqlQuery) || isShowStatement(sqlQuery) {
 		return sqlQuery, false, false
 	}
 

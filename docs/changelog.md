@@ -440,6 +440,13 @@ project adheres to
   were truncated. The analysis flows' copy of the tool now accepts
   `limit` and `offset`.
 
+- Make `SHOW` statements work in the `query_database` MCP tool. The
+  tool appended `LIMIT` and `OFFSET` to them, which is a syntax error
+  for `SHOW`, so `SHOW work_mem` failed with
+  `syntax error at or near "LIMIT"`. The tool now runs them unchanged
+  and applies `limit` and `offset` to the rows they return, so
+  `SHOW ALL` pages as a `SELECT` does.
+
 ### Security
 
 - Send SMTP credentials without TLS only when the address the alerter

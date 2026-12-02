@@ -416,3 +416,109 @@ func TestQueryDatabase_ResultSizeIntegration(t *testing.T) {
 		})
 	}
 }
+
+// TestQueryDatabase_ShowIntegration checks that SHOW, which is a syntax
+// error with a LIMIT, runs and is paged on the rows it returns, while a
+// SELECT is still paged by the LIMIT and OFFSET added to its SQL.
+func TestQueryDatabase_ShowIntegration(t *testing.T) {
+	client, _ := newQueryDatabaseTestClient(t, true)
+
+	// showAllName returns the setting name on result row n (from 1) of
+	// SHOW ALL, read from a page that starts there.
+	showAllName := func(t *testing.T, n int) string {
+		t.Helper()
+		resp, text := runQueryDatabase(t, client, map[string]any{
+			"query": "SHOW ALL", "limit": 1, "offset": n - 1,
+		})
+		if resp.IsError {
+			t.Fatalf("SHOW ALL offset %d: %q", n-1, text)
+		}
+		_, rows, ok := strings.Cut(text, "Results:\nname\tsetting\tdescription\n")
+		if !ok {
+			t.Fatalf("SHOW ALL offset %d lacks the header: %q", n-1, text)
+		}
+		name, _, _ := strings.Cut(rows, "\t")
+		return name
+	}
+
+	tests := []struct {
+		name     string
+		args     map[string]any
+		wantHead string
+		want     []string
+	}{
+		{
+			name:     "show a setting",
+			args:     map[string]any{"query": "SHOW work_mem"},
+			wantHead: "Result: row 1; no more rows.",
+			want:     []string{"SQL Query:\nSHOW work_mem\n", "Results:\nwork_mem\n"},
+		},
+		{
+			name:     "show a setting after a comment and with a semicolon",
+			args:     map[string]any{"query": "-- memory\nSHOW work_mem;"},
+			wantHead: "Result: row 1; no more rows.",
+			want:     []string{"Results:\nwork_mem\n"},
+		},
+		{
+			name:     "show all first page",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5},
+			wantHead: "Result: rows 1-5; more rows exist. Next page: offset=5.",
+			want:     []string{"Results:\nname\tsetting\tdescription\n"},
+		},
+		{
+			name:     "show all second page",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5, "offset": 5},
+			wantHead: "Result: rows 6-10; more rows exist. Next page: offset=10.",
+		},
+		{
+			name:     "show all past the end",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5, "offset": 100000},
+			wantHead: "Result: 0 rows.",
+		},
+		{
+			name:     "select still paged in SQL",
+			args:     map[string]any{"query": "SELECT g FROM generate_series(1, 20) g", "limit": 5, "offset": 5},
+			wantHead: "Result: rows 6-10; more rows exist. Next page: offset=10.",
+			want:     []string{"SQL Query:\nSELECT g FROM generate_series(1, 20) g\nLIMIT 6\nOFFSET 5\n", "Results:\ng\n6\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, text := runQueryDatabase(t, client, tt.args)
+			if resp.IsError {
+				t.Fatalf("unexpected error: %q", text)
+			}
+			lines := strings.SplitN(text, "\n", 3)
+			if len(lines) < 2 || !strings.HasPrefix(lines[1], tt.wantHead) {
+				t.Fatalf("result = %q, want summary prefix %q", text, tt.wantHead)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("result lacks %q: %q", w, text)
+				}
+			}
+			if q := tt.args["query"].(string); isShowStatement(q) && strings.Contains(text, "LIMIT") {
+				t.Errorf("a LIMIT was added to %q: %q", q, text)
+			}
+		})
+	}
+
+	t.Run("show all pages line up", func(t *testing.T) {
+		resp, text := runQueryDatabase(t, client, map[string]any{"query": "SHOW ALL", "limit": 6})
+		if resp.IsError {
+			t.Fatalf("unexpected error: %q", text)
+		}
+		_, rows, _ := strings.Cut(text, "Results:\nname\tsetting\tdescription\n")
+		lines := strings.Split(rows, "\n")
+		if len(lines) < 6 {
+			t.Fatalf("want 6 rows, got %q", rows)
+		}
+		sixth, _, _ := strings.Cut(lines[5], "\t")
+		if got := showAllName(t, 6); got != sixth {
+			t.Errorf("row 6 read at offset 5 = %q, want %q", got, sixth)
+		}
+		if first := showAllName(t, 1); first == sixth {
+			t.Errorf("offset did not move the page: both rows are %q", first)
+		}
+	})
+}

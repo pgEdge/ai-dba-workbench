@@ -78,7 +78,9 @@ already knows the session's string reading; it fails closed.
 - `tools.isSelectQuery` (`sql_helpers.go`): returns false for such a
   statement, so `query_database`, which is read-only for every
   caller (#663), refuses it before resolving a connection, and
-  `injectLimitOffset` injects no `LIMIT`.
+  `injectLimitOffset` injects no `LIMIT`. Nor does it for `SHOW`,
+  which rejects one (`isShowStatement`); `query_database` pages `SHOW`
+  in Go (`readCapWithOffset`, `skipRows`).
 - `execute_explain`: refuses `analyze` for such a query.
 - `test_query`: refuses when the statement, or any statement in it,
   does not start with a keyword EXPLAIN only plans (`explainOnlyPlans`),

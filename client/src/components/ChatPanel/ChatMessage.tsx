@@ -401,8 +401,8 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
                 node?: { position?: unknown };
                 [key: string]: unknown;
             }) => {
-                // react-markdown v10 passes no `inline` prop. A fenced
-                // block's text always ends in '\n', which inline code
+                // react-markdown v10 passes no `inline` prop. A non-empty
+                // fenced block's text ends in '\n', which inline code
                 // cannot contain, so test before stripping it.
                 const language = extractLanguage(className);
                 const rawCode = String(children);

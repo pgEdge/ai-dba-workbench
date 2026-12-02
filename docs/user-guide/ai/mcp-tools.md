@@ -22,6 +22,12 @@ curl -X POST http://localhost:8080/mcp/v1 \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
+The response lists only the tools the token may call. Group privileges
+decide which tools the token's owner may use beyond those open to every
+user, and a token with an MCP scope is limited further to the tools in
+that scope; a superuser and a holder of the `*` privilege see every
+tool unless the token's scope narrows them.
+
 ## Monitored Database Tools
 
 These tools operate on monitored database connections. Each tool accepts

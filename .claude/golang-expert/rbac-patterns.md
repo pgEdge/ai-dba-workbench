@@ -707,9 +707,14 @@ with `GetMCPPrivilege` first refuses the wildcard (finding C9). Branch on
 individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
 `groupHoldsMCPWildcard` and says the privilege is held through `*`
 (`TestRevokeMCPPrivilegeHeldThroughWildcard`).
-The MCP JSON-RPC `tools/list` uses the
-unfiltered `List()`, so only the REST bridge (`/api/v1/mcp/tools`,
-the chat's source) hides a tool the caller cannot run.
+Both tool listings go through
+`ListForContext`: the REST bridge (`/api/v1/mcp/tools`, the chat's
+source) and the MCP JSON-RPC `tools/list`, which passes the request
+context because `mcp.ToolProvider` has no unfiltered `List()`. Keep it
+that way, so a new transport cannot list unfiltered by accident.
+`TestToolsListMatchesCallPrivileges` (`internal/mcp`) checks, per
+principal, that `tools/list` names exactly the tools `tools/call`
+admits. The MCP `resources/list` still uses the unfiltered `List()`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing

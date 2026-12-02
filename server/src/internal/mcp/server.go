@@ -31,9 +31,12 @@ const (
 // ProtocolVersion is re-exported from the shared MCP package
 const ProtocolVersion = mcp.ProtocolVersion
 
-// ToolProvider is an interface for listing and executing tools
+// ToolProvider is an interface for listing and executing tools.
+// ListForContext takes the same context as Execute so that tools/list
+// offers only the tools the caller may run; there is deliberately no
+// unfiltered List here.
 type ToolProvider interface {
-	List() []Tool
+	ListForContext(ctx context.Context) []Tool
 	Execute(ctx context.Context, name string, args map[string]any) (ToolResponse, error)
 }
 
@@ -208,8 +211,20 @@ func (s *Server) initializeResult(requestedVersion string) InitializeResult {
 	}
 }
 
+// listTools returns the tools the caller in ctx may run, never nil, so
+// that an empty list encodes as [] rather than null.
+func (s *Server) listTools(ctx context.Context) []Tool {
+	tools := s.tools.ListForContext(ctx)
+	if tools == nil {
+		return []Tool{}
+	}
+	return tools
+}
+
 func (s *Server) handleToolsList(req JSONRPCRequest) {
-	tools := s.tools.List()
+	// stdio carries no credentials, and handleToolCall runs every call
+	// with a background context, so list under the same one.
+	tools := s.listTools(context.Background())
 
 	result := map[string]any{
 		"tools": tools,

@@ -22,7 +22,7 @@ type mockToolProvider struct {
 	executeFunc func(ctx context.Context, name string, args map[string]any) (ToolResponse, error)
 }
 
-func (m *mockToolProvider) List() []Tool {
+func (m *mockToolProvider) ListForContext(context.Context) []Tool {
 	return m.tools
 }
 
@@ -151,7 +151,7 @@ func TestMockToolProvider(t *testing.T) {
 		},
 	}
 
-	tools := provider.List()
+	tools := provider.ListForContext(context.Background())
 	if len(tools) != 2 {
 		t.Errorf("expected 2 tools, got %d", len(tools))
 	}

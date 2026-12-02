@@ -108,6 +108,13 @@ project adheres to
   from a group that holds `*` now says the group holds it through the
   wildcard, rather than that the group does not hold it.
 
+- List only the tools the caller may run from the MCP endpoint's
+  `tools/list`, as `GET /api/v1/mcp/tools` already did. It listed every
+  tool to every authenticated user and token, so an MCP client offered
+  its model tools that `tools/call` then refused. The filter honours
+  group grants, the `*` wildcard, superuser status and API token MCP
+  scopes.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

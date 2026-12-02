@@ -10,6 +10,7 @@
 package tools
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +166,15 @@ func TestFormatOptionalFloat(t *testing.T) {
 			input: ptrFloat(100),
 			want:  "100",
 		},
+		{name: "byte count stays exact", input: ptrFloat(148897792), want: "148897792"},
+		{name: "byte threshold stays exact", input: ptrFloat(104857600), want: "104857600"},
+		{name: "fraction", input: ptrFloat(0.5), want: "0.5"},
+		{name: "tiny value has no exponent", input: ptrFloat(1e-7), want: "0.0000001"},
+		{name: "no spurious digits", input: ptrFloat(99.999999), want: "99.999999"},
+		{name: "huge value has no exponent", input: ptrFloat(1e21), want: "1000000000000000000000"},
+		{name: "NaN", input: ptrFloat(math.NaN()), want: "NaN"},
+		{name: "positive infinity", input: ptrFloat(math.Inf(1)), want: "+Inf"},
+		{name: "negative infinity", input: ptrFloat(math.Inf(-1)), want: "-Inf"},
 	}
 
 	for _, tt := range tests {

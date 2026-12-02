@@ -317,6 +317,27 @@ func TestGetAlertRulesTool_Coverage(t *testing.T) {
 	})
 }
 
+// TestGetAlertRulesTool_PlainThreshold checks that a byte-sized threshold
+// prints as an exact integer rather than %v's 1.048576e+08.
+func TestGetAlertRulesTool_PlainThreshold(t *testing.T) {
+	pool := newCoverageToolsPool(t)
+	if _, err := pool.Exec(context.Background(), `
+        INSERT INTO alert_rules (name, category, metric_name,
+            default_operator, default_threshold, default_severity)
+        VALUES ('Replication lag', 'replication', 'pg_stat_replication.lag_bytes',
+            '>', 104857600, 'warning'),
+               ('Cache hit ratio', 'performance', 'cache_hit_ratio',
+            '<', 0.5, 'warning')`); err != nil {
+		t.Fatalf("failed to seed alert rules: %v", err)
+	}
+	runToolCases(t, GetAlertRulesTool(pool, testRBACChecker(t), nil), []toolCase{
+		{name: "byte threshold", args: map[string]any{"category": "replication"},
+			want: "\t>\t104857600\twarning\t"},
+		{name: "fractional threshold", args: map[string]any{"category": "performance"},
+			want: "\t<\t0.5\twarning\t"},
+	})
+}
+
 // TestGetAlertRulesTool_QueryFailure uses the base schema, which has no
 // alert_rules table.
 func TestGetAlertRulesTool_QueryFailure(t *testing.T) {

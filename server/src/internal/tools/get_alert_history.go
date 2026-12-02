@@ -646,12 +646,13 @@ func alertPageSummary(shown, offset, total int) string {
 		first, last, max(total, last))
 }
 
-// formatOptionalFloat formats an optional float64 pointer for TSV output
+// formatOptionalFloat formats an optional float64 pointer for TSV output,
+// in plain decimal rather than %v's 1.48897792e+08 for a byte count.
 func formatOptionalFloat(f *float64) string {
 	if f == nil {
 		return ""
 	}
-	return fmt.Sprintf("%v", *f)
+	return tsv.FormatValue(*f)
 }
 
 // formatOptionalTime formats an optional time pointer for TSV output

@@ -363,12 +363,14 @@ func TestReadConnectionInfoSessionStates(t *testing.T) {
 	datastore, cleanup := newConnectionInfoTestPool(t)
 	defer cleanup()
 
-	store, _ := readTestAuthStore(t)
+	store, readerID := readTestAuthStore(t)
 	registry := NewContextAwareRegistry(nil, readTestConfig(), store, datastore)
 
 	const tokenHash = "connection-info-token-hash"
 	ctx := context.WithValue(context.Background(), auth.TokenHashContextKey,
 		tokenHash)
+	ctx = context.WithValue(ctx, auth.UsernameContextKey, "reader")
+	ctx = context.WithValue(ctx, auth.UserIDContextKey, readerID)
 
 	t.Run("no session selected", func(t *testing.T) {
 		content, err := registry.Read(ctx, URIConnectionInfo)
@@ -396,8 +398,11 @@ func TestReadConnectionInfoSessionStates(t *testing.T) {
 		if info.Connected {
 			t.Error("Expected connected to be false for a missing connection")
 		}
-		if !strings.Contains(info.Message, "Error retrieving connection details") {
+		if info.Message != connectionNoLongerAccessibleMessage {
 			t.Errorf("Unexpected message: %s", info.Message)
+		}
+		if session, err := store.GetConnectionSession(tokenHash); err != nil || session != nil {
+			t.Errorf("Expected the selection to be cleared, got %+v (%v)", session, err)
 		}
 	})
 
@@ -460,6 +465,28 @@ func TestReadConnectionInfoSessionStates(t *testing.T) {
 		if info.DatabaseName == nil || *info.DatabaseName != "appdb" {
 			t.Errorf("Expected the connection's own database, got %v",
 				info.DatabaseName)
+		}
+
+		// A failed details lookup is reported without the datastore's
+		// error text. Dropping a column the full row needs, but the
+		// access check does not, makes only that lookup fail.
+		pool, err := pgxpool.New(context.Background(),
+			os.Getenv("TEST_AI_WORKBENCH_SERVER"))
+		if err != nil {
+			t.Fatalf("pgxpool.New: %v", err)
+		}
+		defer pool.Close()
+		if _, err := pool.Exec(context.Background(),
+			"ALTER TABLE connections DROP COLUMN membership_source"); err != nil {
+			t.Fatalf("drop column: %v", err)
+		}
+		content, err = registry.Read(ctx, URIConnectionInfo)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		info = decodeConnectionInfo(t, content)
+		if info.Connected || info.Message != "Error retrieving connection details" {
+			t.Errorf("Expected the fixed lookup error, got %+v", info)
 		}
 	})
 }

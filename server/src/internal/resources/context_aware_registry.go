@@ -36,7 +36,16 @@ type ContextAwareRegistry struct {
 	datastore       *database.Datastore      // Datastore for monitored connection info
 	rbacChecker     *auth.RBACChecker        // RBAC checker for privilege-based access control
 	clientResolver  *database.ClientResolver // Resolver for per-token database clients
+
+	// connectionDenied is called with the selected connection's ID when
+	// the caller can no longer access it; see SetConnectionDenied.
+	connectionDenied func(context.Context, int)
 }
+
+// connectionNoLongerAccessibleMessage is the connection_info message for
+// a selected connection the caller can no longer access.
+const connectionNoLongerAccessibleMessage = "The selected connection is no longer accessible. " +
+	"Please select a permitted connection."
 
 // customResource represents a user-defined resource
 type customResource struct {
@@ -95,12 +104,13 @@ func NewContextAwareRegistry(clientManager *database.ClientManager, cfg *config.
 	}
 }
 
-// SetConnectionDenied sets the hook the registry's client resolver
-// calls when a token's selected connection is no longer accessible, so
-// that read_resource audits the refusal as the tools do. Call it while
-// the registry is being built, before it serves any request; it does
-// nothing when the registry resolves no sessions.
+// SetConnectionDenied sets the hook the registry calls when a token's
+// selected connection is no longer accessible, both from its client
+// resolver and from the connection_info resource, so that resource
+// reads audit the refusal as the tools do. Call it while the registry
+// is being built, before it serves any request.
 func (r *ContextAwareRegistry) SetConnectionDenied(denied func(context.Context, int)) {
+	r.connectionDenied = denied
 	if r.clientResolver == nil || r.clientResolver.Sessions == nil {
 		return
 	}
@@ -318,14 +328,30 @@ func (r *ContextAwareRegistry) readConnectionInfo(ctx context.Context) (mcp.Reso
 		return BuildConnectionInfoResponse(NewNoConnectionInfo())
 	}
 
-	// Get connection details from datastore
-	conn, _, err := r.datastore.GetConnectionWithPassword(ctx, session.ConnectionID)
-	if err != nil {
-		info := &ConnectionInfo{
-			Connected: false,
-			Message:   fmt.Sprintf("Error retrieving connection details: %v", err),
+	// Access may have been withdrawn since the connection was selected,
+	// so check it again, and clear the selection as the client resolver
+	// does when it is gone.
+	if canAccess, _ := r.rbacChecker.CanAccessConnection(ctx, session.ConnectionID); !canAccess {
+		if r.connectionDenied != nil {
+			r.connectionDenied(ctx, session.ConnectionID)
 		}
-		return BuildConnectionInfoResponse(info)
+		if err := r.authStore.ClearConnectionSession(tokenHash); err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: Failed to clear connection session: %v\n", err)
+		}
+		return BuildConnectionInfoResponse(&ConnectionInfo{
+			Connected: false,
+			Message:   connectionNoLongerAccessibleMessage,
+		})
+	}
+
+	conn, err := r.datastore.GetConnection(ctx, session.ConnectionID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to get connection %d for connection_info: %v\n",
+			session.ConnectionID, err)
+		return BuildConnectionInfoResponse(&ConnectionInfo{
+			Connected: false,
+			Message:   "Error retrieving connection details",
+		})
 	}
 
 	// Determine the actual database name (session override or connection default)

@@ -427,5 +427,10 @@ tool. The following resources are available:
 | `pg://system_info` | PostgreSQL server information including version and platform. |
 | `pg://connection_info` | Current database connection details. |
 
+The `pg://connection_info` resource checks access to the selected
+connection on every read. When the caller can no longer access it, the
+resource reports that the connection is no longer accessible and clears
+the selection.
+
 Administrators can disable resources in the server configuration.
 

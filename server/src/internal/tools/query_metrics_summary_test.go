@@ -241,3 +241,26 @@ func TestHasIntervalMetric(t *testing.T) {
 		t.Error("hasIntervalMetric without an interval column = true")
 	}
 }
+
+func TestSplitPeakColumns(t *testing.T) {
+	rows := [][]any{{1, 2, 10, 20}, {nil, nil, nil, nil}}
+	values, peaks := splitPeakColumns(rows, 2)
+	wantValues := [][]any{{1, 2}, {nil, nil}}
+	wantPeaks := [][]any{{10, 20}, {nil, nil}}
+	for i := range rows {
+		for j := 0; j < 2; j++ {
+			if values[i][j] != wantValues[i][j] || peaks[i][j] != wantPeaks[i][j] {
+				t.Errorf("row %d col %d: value %v peak %v, want %v and %v",
+					i, j, values[i][j], peaks[i][j], wantValues[i][j], wantPeaks[i][j])
+			}
+		}
+		if len(values[i]) != 2 || len(peaks[i]) != 2 {
+			t.Errorf("row %d: %d values and %d peaks, want 2 each", i, len(values[i]), len(peaks[i]))
+		}
+		// An append to a bucket's values must not overwrite its peaks.
+		_ = append(values[i], "x")
+		if peaks[i][0] != wantPeaks[i][0] {
+			t.Errorf("row %d: append to values overwrote peak: %v", i, peaks[i][0])
+		}
+	}
+}

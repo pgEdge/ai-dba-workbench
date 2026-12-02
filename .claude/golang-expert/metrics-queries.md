@@ -916,6 +916,14 @@ list. A test may no longer force a query to fail at execution by passing a
 nonsense aggregation, as it once did: use a pre-resolved
 `MetricFilters.DatabaseColumn` naming a column the table does not have.
 
+`BuildMetricsPeakQuery` is `BuildMetricsQuery` with each column's `max`
+per bucket appended, aliased `"peak:<col>"` (the colon cannot occur in a
+metric column), so `query_metrics` reads its `peak`/`peak_at` from the
+same scan as the aggregated buckets and splits the row with
+`splitPeakColumns`. It does not run a second query. `BuildMetricsQuery`
+and the REST handler's SQL are unchanged by it. The tool uses the plain
+builder when the aggregation is already `max`.
+
 Integration fixtures create tables under their own names
 (`pg_stat_all_tables_ts_test` and so on), which are not registered probes,
 so each `setup*Fixture` calls `registerProbeKindsForTest(t, probe, entry)`

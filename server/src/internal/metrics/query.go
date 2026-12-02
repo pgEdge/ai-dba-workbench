@@ -486,7 +486,13 @@ func BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration {
 		width++
 	}
 	if rem := width % time.Second; rem > 0 {
-		width += time.Second - rem
+		// A span saturated at the longest Duration has no whole second
+		// above it, so round down rather than overflow.
+		if width > math.MaxInt64-(time.Second-rem) {
+			width -= rem
+		} else {
+			width += time.Second - rem
+		}
 	}
 	if width < MinBucketWidth {
 		width = MinBucketWidth
@@ -497,16 +503,21 @@ func BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration {
 // BucketCount returns the number of buckets of BucketWidth's width that
 // cover the window [timeStart, timeEnd), which is the number of rows a
 // metrics query returns. It is the requested count when the window
-// divides into that many whole seconds, and otherwise fewer, as the
-// rounded-up width reaches the end in fewer steps: an hour in 500 buckets
-// gives 450 of 8 seconds. An empty window has none.
+// divides into that many whole seconds, and otherwise can be fewer, as
+// the rounded-up width can reach the end in fewer steps: an hour in 500
+// buckets gives 450 of 8 seconds. An empty window has none.
 func BucketCount(timeStart, timeEnd time.Time, buckets int) int {
 	span := timeEnd.Sub(timeStart)
 	if span <= 0 {
 		return 0
 	}
 	width := BucketWidth(timeStart, timeEnd, buckets)
-	return int((span + width - 1) / width)
+	// span + width - 1 would overflow on a window of a century or more.
+	n := span / width
+	if span%width != 0 {
+		n++
+	}
+	return int(n)
 }
 
 // AlignedWindowStart returns where the buckets of a metrics query start:
@@ -524,7 +535,9 @@ func AlignedWindowStart(timeStart, timeEnd time.Time, buckets int) time.Time {
 		return timeStart
 	}
 	width := BucketWidth(timeStart, timeEnd, buckets)
-	return timeEnd.Add(-time.Duration(n) * width)
+	// n * width can pass the longest Duration, but (n-1) * width is
+	// shorter than the window.
+	return timeEnd.Add(-time.Duration(n-1) * width).Add(-width)
 }
 
 // ResolveTimeWindow converts a time range selection into an absolute

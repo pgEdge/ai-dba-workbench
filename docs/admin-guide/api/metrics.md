@@ -107,8 +107,8 @@ time-based aggregation into buckets.
 
 The buckets end at `time_end`, which they exclude. The
 tool rounds the bucket width up to a whole second, so a
-range that does not divide evenly returns fewer buckets
-than requested; 500 buckets over one hour return 450
+range that does not divide evenly can return fewer
+buckets than requested; 500 buckets over one hour return 450
 buckets of eight seconds.
 
 When the width does not divide the range, the tool counts

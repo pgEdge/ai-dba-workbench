@@ -243,6 +243,46 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("aggregation last keeps a peak whose last sample is NULL", func(t *testing.T) {
+		for _, sql := range []string{
+			`DROP TABLE IF EXISTS metrics.pg_stat_replication`,
+			`CREATE TABLE metrics.pg_stat_replication (connection_id integer NOT NULL,
+                collected_at timestamptz NOT NULL, replay_lag interval)`,
+			// A 45.25s lag at 10:10, then NULL once the replica catches up.
+			`INSERT INTO metrics.pg_stat_replication VALUES
+                ($1, '2026-01-05T10:10:00Z', interval '45.25 seconds'),
+                ($1, '2026-01-05T10:15:00Z', NULL)`,
+		} {
+			var err error
+			if strings.Contains(sql, "$1") {
+				_, err = f.pool.Exec(ctx, sql, f.live)
+			} else {
+				_, err = f.pool.Exec(ctx, sql)
+			}
+			if err != nil {
+				t.Fatalf("seed: %v\n%s", err, sql)
+			}
+		}
+		t.Cleanup(func() {
+			if _, err := f.pool.Exec(context.Background(), `DROP TABLE IF EXISTS metrics.pg_stat_replication`); err != nil {
+				t.Logf("drop pg_stat_replication: %v", err)
+			}
+		})
+		text, isErr := toolText(t, tool, day(map[string]any{
+			"probe_name": "pg_stat_replication", "aggregation": "last", "series": false}))
+		if isErr {
+			t.Fatalf("query_metrics error: %s", text)
+		}
+		for _, w := range []string{
+			"1 of 49 buckets hold data",
+			"replay_lag" + strings.Repeat("\t", 9) + "45.25\t" + at("10:00") + "\n",
+		} {
+			if !strings.Contains(text, w) {
+				t.Errorf("result lacks %q:\n%s", w, text)
+			}
+		}
+	})
+
 	t.Run("window without data", func(t *testing.T) {
 		text, isErr := toolText(t, tool, day(map[string]any{
 			"time_start": "2025-01-05T00:00:00Z", "time_end": "2025-01-06T00:00:00Z"}))

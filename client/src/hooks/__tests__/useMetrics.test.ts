@@ -916,7 +916,20 @@ describe('useMetrics with a custom time range', () => {
                 start: '2026-09-09T10:00:00Z',
                 end: '2026-09-16T10:00:00Z',
                 bucketSeconds: 4032,
+                buckets: 150,
             });
+        });
+
+        it('omits the bucket count when the envelope has none', async () => {
+            mockApiGet.mockResolvedValueOnce(envelope({ buckets: undefined }));
+
+            const { result } = renderHook(() => useMetrics(params));
+
+            await waitFor(() => {
+                expect(result.current.window).not.toBeNull();
+            });
+
+            expect(result.current.window).not.toHaveProperty('buckets');
         });
 
         it('reports no window when the envelope omits one', async () => {

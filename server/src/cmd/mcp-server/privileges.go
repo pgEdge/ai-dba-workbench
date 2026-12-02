@@ -10,6 +10,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -43,17 +44,13 @@ func grantMCPPrivilegeCommand(dataDir, groupName, identifier string) error {
 		return fmt.Errorf("group '%s' not found", groupName)
 	}
 
-	// Get privilege
-	priv, err := store.GetMCPPrivilege(identifier)
-	if err != nil {
-		return fmt.Errorf("failed to find privilege: %w", err)
-	}
-	if priv == nil {
-		return fmt.Errorf("privilege '%s' not found (register it first)", identifier)
-	}
-
-	// Grant privilege
-	if err := cliStore(store).GrantMCPPrivilege(group.ID, priv.ID); err != nil {
+	// The store resolves the identifier, including the "*" wildcard,
+	// exactly as the REST handler does.
+	if err := cliStore(store).GrantMCPPrivilegeByName(group.ID, identifier); err != nil {
+		if errors.Is(err, auth.ErrMCPPrivilegeNotFound) {
+			return fmt.Errorf("privilege '%s' not found; run -list-privileges "+
+				"to see registered identifiers, or use '*' for all", identifier)
+		}
 		return fmt.Errorf("failed to grant privilege: %w", err)
 	}
 
@@ -86,22 +83,42 @@ func revokeMCPPrivilegeCommand(dataDir, groupName, identifier string) error {
 		return fmt.Errorf("group '%s' not found", groupName)
 	}
 
-	// Get privilege
-	priv, err := store.GetMCPPrivilege(identifier)
-	if err != nil {
-		return fmt.Errorf("failed to find privilege: %w", err)
-	}
-	if priv == nil {
-		return fmt.Errorf("privilege '%s' not found", identifier)
-	}
-
-	// Revoke privilege
-	if err := cliStore(store).RevokeMCPPrivilege(group.ID, priv.ID); err != nil {
+	if err := cliStore(store).RevokeMCPPrivilegeByName(group.ID, identifier); err != nil {
+		if errors.Is(err, auth.ErrMCPPrivilegeGrantNotFound) {
+			// Granting '*' deletes the group's individual rows, so a group
+			// can still hold the privilege it has no row for.
+			if identifier != "*" && groupHoldsMCPWildcard(store, group.ID) {
+				return fmt.Errorf("group '%s' holds privilege '%s' through the "+
+					"'*' wildcard, not a grant of its own; -revoke-privilege "+
+					"-group '%s' -privilege '*' removes every MCP privilege, so "+
+					"grant the ones the group should keep first",
+					groupName, identifier, groupName)
+			}
+			return fmt.Errorf("group '%s' does not hold privilege '%s'; run "+
+				"-show-group-privileges -group '%s' to see its grants",
+				groupName, identifier, groupName)
+		}
 		return fmt.Errorf("failed to revoke privilege: %w", err)
 	}
 
 	fmt.Printf("Revoked privilege '%s' from group '%s'\n", identifier, groupName)
 	return nil
+}
+
+// groupHoldsMCPWildcard reports whether the group holds the '*' MCP
+// wildcard. It only chooses an error message, so a failed lookup reads
+// as no wildcard.
+func groupHoldsMCPWildcard(store *auth.AuthStore, groupID int64) bool {
+	privs, err := store.ListGroupMCPPrivileges(groupID)
+	if err != nil {
+		return false
+	}
+	for _, p := range privs {
+		if p.ID == auth.MCPPrivilegeIDWildcard && p.Identifier == "*" {
+			return true
+		}
+	}
+	return false
 }
 
 // grantConnectionPrivilegeCommand grants a connection privilege to a group
@@ -255,6 +272,10 @@ func showGroupPrivilegesCommand(dataDir, groupName string) error {
 	} else {
 		fmt.Println("\nMCP Privileges:")
 		for _, priv := range result.MCPPrivileges {
+			if priv.Identifier == "*" {
+				fmt.Println("  - * (all MCP privileges)")
+				continue
+			}
 			fmt.Printf("  - [%s] %s\n", priv.ItemType, priv.Identifier)
 		}
 	}

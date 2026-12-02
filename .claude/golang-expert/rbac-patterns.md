@@ -695,6 +695,18 @@ then); it builds the provider with and without a datastore, memory
 on and a knowledgebase file, so a tool behind a new path needs that
 path enabled there too. A deliberately ungated tool goes in
 `rbacExemptTools`, which the test reads through `tools.IsRBACExempt`.
+Group MCP grants and revokes go through `GrantMCPPrivilegeByName` /
+`RevokeMCPPrivilegeByName` in both the REST handler
+(`rbac_group_privilege_handlers.go`) and the CLI
+(`cmd/mcp-server/privileges.go`); only they map `*` to
+`MCPPrivilegeIDWildcard`, so a front end that resolves the identifier
+with `GetMCPPrivilege` first refuses the wildcard (finding C9). Branch on
+`ErrMCPPrivilegeNotFound` / `ErrMCPPrivilegeGrantNotFound` with
+`errors.Is`, not on the message. Pinned by
+`TestMCPPrivilegeCommandsIdentifiers`. A `*` grant deletes the group's
+individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
+`groupHoldsMCPWildcard` and says the privilege is held through `*`
+(`TestRevokeMCPPrivilegeHeldThroughWildcard`).
 The MCP JSON-RPC `tools/list` uses the
 unfiltered `List()`, so only the REST bridge (`/api/v1/mcp/tools`,
 the chat's source) hides a tool the caller cannot run.

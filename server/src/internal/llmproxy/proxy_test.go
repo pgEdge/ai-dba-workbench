@@ -779,14 +779,19 @@ func TestTracingHooks_DisabledNoPanic(t *testing.T) {
 }
 
 // TestTracingHooks_Enabled drives the logging bodies of the hooks with
-// tracing turned on. tracing.Initialize is sync.Once-gated, so if a
-// prior test already initialized the tracer this still exercises the
-// hook bodies (guarded by IsEnabled) without asserting file output.
+// tracing turned on. tracing.Initialize is sync.Once-gated, so the test
+// resets the tracer before and after itself: each run then writes to its
+// own trace file, including under go test -count=N.
 func TestTracingHooks_Enabled(t *testing.T) {
+	tracing.ResetForTesting()
+	t.Cleanup(tracing.ResetForTesting)
+
 	traceFile := t.TempDir() + "/trace.jsonl"
-	_ = tracing.Initialize(traceFile)
+	if err := tracing.Initialize(traceFile); err != nil {
+		t.Fatalf("failed to initialize tracer: %v", err)
+	}
 	if !tracing.IsEnabled() {
-		t.Skip("tracer already initialized disabled in this process; logging body covered elsewhere")
+		t.Fatal("expected tracing to be enabled after Initialize")
 	}
 
 	cfg := &Config{}

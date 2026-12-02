@@ -109,6 +109,26 @@ func Initialize(filePath string) error {
 	return initErr
 }
 
+// ResetForTesting closes any open trace file and returns the package to
+// its uninitialised state, so that the next Initialize call opens a fresh
+// tracer. Initialize is otherwise a no-op after its first call, which
+// leaves a test that closes the tracer unable to run twice in one process.
+//
+// It exists for tests only: production code initializes the tracer once at
+// startup and must never call it. It is not safe to call concurrently with
+// Initialize or the Log functions.
+func ResetForTesting() {
+	if globalTracer != nil && globalTracer.file != nil {
+		globalTracer.mu.Lock()
+		// The file may already have been closed through Close, in which
+		// case this returns an error that is of no interest here.
+		_ = globalTracer.file.Close()
+		globalTracer.mu.Unlock()
+	}
+	globalTracer = nil
+	tracerOnce = sync.Once{}
+}
+
 // IsEnabled returns true if tracing is enabled
 func IsEnabled() bool {
 	if globalTracer == nil {

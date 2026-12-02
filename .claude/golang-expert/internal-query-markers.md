@@ -65,12 +65,16 @@ comment).
 
 ## Where the Tagging Lives
 
-Every recurring statement the collector issues must carry a marker,
+Every recurring query the collector issues must carry a marker,
 and `TestCollectorSQLIsTagged` in
 `collector/src/sql_marker_coverage_test.go` enforces it. The test
 parses the collector's non-test source and fails on any `Query`,
-`QueryRow` or `Exec` call whose SQL argument it cannot trace back to
-`sqlmarker.Tag` or `WrapQuery`, following a local variable through its
+`QueryRow`, `Exec`, `Prepare` or `Batch.Queue` call whose SQL argument
+it cannot trace back to `sqlmarker.Tag` or `probes.WrapQuery` (matched
+by package qualifier, so another package's `Tag` does not count; where
+`Tag`'s argument is a string literal, the test runs `Tag` on it and
+requires the marker in the result, since `Tag` leaves SQL that does not
+start with a keyword unchanged), following a local variable through its
 declaring assignment, a package-level variable through its
 declaration, and a package-level builder function through every one of
 its `return` statements. A function parameter, a string concatenation
@@ -120,9 +124,18 @@ alerter has no source scanner.
 
 ## Still Untagged
 
-Two classes of Workbench traffic remain untagged and therefore still
+These classes of Workbench traffic remain untagged and therefore still
 appear in the Top Queries panel with the toggle on; do not describe the
 tagging as complete:
+
+- The collector's transaction control statements: pgx's `Begin` and
+  `Commit` send a bare `begin` and `commit`, which recur on every
+  datastore write (over 200 calls each in a 150-second run at 10-second
+  intervals). Tagging them means replacing `Begin` with an `Exec` of a
+  tagged `BEGIN`.
+- The collector's once-per-startup statements in the files that
+  `untaggedSQLExemptFiles` exempts, such as the `schema_version` reads
+  in `schema.go` and the ColdFront checks in `coldfront_check.go`.
 
 - The server's own traffic against the datastore (sessions, RBAC,
   conversations, timeline, and the API handlers generally). It needs a

@@ -11,12 +11,9 @@ package probes
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -330,21 +327,20 @@ func TestPgStatIOProbe_ExecuteWithoutEitherView(t *testing.T) {
 // probe as though on a standby whose WAL receiver is not running.
 // pg_is_in_recovery() is a function, which a temporary schema cannot
 // shadow, so a stub in an ordinary schema is put ahead of pg_catalog in
-// search_path.
+// search_path. The schema name is fixed: the database is private to
+// this test run and the test is not parallel.
 func TestPgStatReplicationProbe_ExecuteStandbyWithoutReceiver(t *testing.T) {
 	conn := shadowViews(t)
 	ctx := context.Background()
-	schema := fmt.Sprintf("standby_stub_%d", time.Now().UnixNano())
-	ident := pgx.Identifier{schema}.Sanitize()
-	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+ident+";"+
-		"CREATE FUNCTION "+ident+".pg_is_in_recovery() RETURNS boolean"+
-		" LANGUAGE sql AS 'SELECT true';"+
-		"SET search_path = "+ident+", pg_catalog"); err != nil {
+	if _, err := conn.Exec(ctx, `CREATE SCHEMA standby_stub;
+		CREATE FUNCTION standby_stub.pg_is_in_recovery() RETURNS boolean
+			LANGUAGE sql AS 'SELECT true';
+		SET search_path = standby_stub, pg_catalog`); err != nil {
 		t.Fatalf("failed to create the recovery stub: %v", err)
 	}
 	t.Cleanup(func() {
 		if _, err := conn.Exec(context.Background(),
-			"RESET search_path; DROP SCHEMA "+ident+" CASCADE"); err != nil {
+			"RESET search_path; DROP SCHEMA standby_stub CASCADE"); err != nil {
 			t.Errorf("failed to drop the recovery stub: %v", err)
 		}
 	})

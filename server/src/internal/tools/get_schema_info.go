@@ -12,12 +12,12 @@ package tools
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
-	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
 
 // GetSchemaInfoTool creates the get_schema_info tool
@@ -25,7 +25,7 @@ func GetSchemaInfoTool(dbClient *database.Client, resolver *ConnectionResolver) 
 	return Tool{
 		Definition: mcp.Tool{
 			Name: "get_schema_info",
-			Description: `PRIMARY TOOL for discovering the tables, views and columns inside ONE database.
+			Description: `Discover the tables, views and columns inside ONE database. Call it before writing SQL against a table whose columns you have not seen.
 
 <database_context>
 Specify connection_id to target a particular monitored server.
@@ -46,84 +46,37 @@ on a server, call query_database with
 "SELECT datname, datistemplate FROM pg_database ORDER BY datname".
 </not_for_listing_databases>
 
-<usecase>
-Use get_schema_info when you need to:
-- Discover what tables exist in the database
-- Understand table structure (columns, types, constraints)
-- Find tables with specific capabilities (e.g., vector columns)
-- Learn column names before writing queries
-- Check data types, nullable, and unique constraints
-- Understand primary/foreign key relationships for JOINs
-</usecase>
+<narrow_dont_page>
+Columns cost about 1,000 characters per table, so they are returned
+only when 10 or fewer tables match; when more match, the result lists
+tables (with column counts), 100 per page. The line after the scope
+header gives the matching total and the next offset. Narrow so one
+small call answers the question:
+- table_filter="order": tables whose name contains "order", any schema
+- schema_name="public", table_name="orders": one table's columns
+- vector_tables_only=true: tables with pgvector columns
+With no arguments on a database of more than 10 tables, the result is
+a per-schema summary.
+</narrow_dont_page>
 
-<why_use_this_first>
-ALWAYS call this tool FIRST when:
-- User asks to query data but doesn't specify table names
-- You need to write a SQL query and don't know the schema
-- User asks "what data is available?"
-- Before using similarity_search (to find vector-enabled tables)
-- You're unsure about column names or data types
-</why_use_this_first>
+<parameters>
+- schema_name: (optional) exact schema name.
+- table_name: (optional) exact table name; requires schema_name; always returns columns.
+- table_filter: (optional) case-insensitive part of the table name.
+- vector_tables_only: (optional) only tables with a vector column.
+- detail: (optional) auto (default), tables, or columns (at most 10 tables per page). compact=true is the same as detail=tables.
+- limit: (optional) tables per page (default and max: 100; 10 with columns).
+- offset: (optional) tables to skip (default: 0).
+</parameters>
 
-<key_features>
-Returns comprehensive information in TSV format (one row per column):
-- schema, table, type, table_desc, column, data_type, nullable, col_desc, is_pk, is_unique, fk_ref, is_indexed, identity, default, is_vector, vector_dims
-- All tables and views in the database
-- Column names, data types, nullable status
-- Primary key (is_pk) and unique constraint (is_unique) indicators
-- Foreign key references (fk_ref) in format "schema.table.column"
-- Index membership (is_indexed) for query optimization hints
-- Identity columns (identity): "a" for ALWAYS, "d" for BY DEFAULT, empty if not identity
-- Default values for columns (default)
-- Table and column descriptions from pg_description
-- Vector column detection (pgvector extension)
-- Schema organization
-</key_features>
-
-<filtering_options>
-- No parameters: Returns summary if >10 tables, TSV details otherwise
-- schema_name="public": Filter to specific schema only (always TSV details)
-- table_name="users" (with schema_name): Get columns for specific table only
-- vector_tables_only=true: Show only tables with pgvector columns (reduces output 10x)
-- compact=true: Return table names only (no column details)
-</filtering_options>
-
-<auto_summary_mode>
-When called without filters on databases with >10 tables, automatically returns
-a compact summary showing:
-- Total tables and schemas
-- Table names per schema (first 5 + count of remaining)
-- Vector-enabled tables highlighted
-- Suggested next calls for detailed info
-
-This prevents overwhelming token usage on large databases. Use schema_name
-filter to get full details for specific schemas.
-</auto_summary_mode>
-
-<examples>
-✓ "What tables are available?" → get_schema_info()
-✓ "Show me tables with vector columns" → get_schema_info(vector_tables_only=true)
-✓ "What's in the public schema?" → get_schema_info(schema_name="public")
-✓ "Show me the users table structure" → get_schema_info(schema_name="public", table_name="users")
-✓ Before writing: "SELECT * FROM users..." → get_schema_info() first to confirm 'users' table exists
-</examples>
-
-<important>
-Results are returned in TSV (tab-separated values) format for token efficiency.
-Use this tool for comprehensive schema exploration.
-</important>
-
-<rate_limit_awareness>
-To avoid rate limits when calling this tool:
-- Use schema_name="specific_schema" to filter output (reduces tokens by 90%)
-- Use table_name="specific_table" with schema_name for single table details (reduces tokens by 95%)
-- Use vector_tables_only=true when preparing for similarity_search (reduces output 10x)
-- Use compact=true for table names only (no column details)
-- Avoid calling without parameters in large databases (can return 10k+ tokens)
-- Call once and cache results in conversation rather than repeatedly
-- If exploring large schemas, filter by schema_name first
-</rate_limit_awareness>`,
-			CompactDescription: `Discover the schemas, tables, columns, types, and constraints inside one database: the connection's configured database unless database_name names another. It never lists the databases on a server; for that, run SELECT datname FROM pg_database with query_database. Specify connection_id to target a server; use list_connections to discover IDs. Use compact=true for a quick overview. Filter by schema_name and table_name to reduce output.`,
+<output>
+A count line, then TSV. Table listing: schema, table, type, columns,
+table_desc. Columns: schema, table, type, table_desc, column, data_type,
+nullable, col_desc, is_pk, is_unique, fk_ref (schema.table.column),
+is_indexed, identity (a=ALWAYS, d=BY DEFAULT), default, is_vector,
+vector_dims.
+</output>`,
+			CompactDescription: `Discover the schemas, tables, columns, types, and constraints inside one database: the connection's configured database unless database_name names another. It never lists the databases on a server; for that, run SELECT datname FROM pg_database with query_database. Specify connection_id to target a server; use list_connections to discover IDs. Columns are returned only when 10 or fewer tables match; otherwise tables are listed, 100 per page, with the total and next offset on the line after the scope header. Narrow with table_filter (part of a table name) or schema_name plus table_name rather than paging.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -137,54 +90,50 @@ To avoid rate limits when calling this tool:
 					},
 					"schema_name": map[string]any{
 						"type":        "string",
-						"description": "Optional: specific schema name to get info for. If not provided, returns all schemas.",
+						"description": "Exact schema to restrict the result to. If not provided, searches all schemas.",
 					},
 					"table_name": map[string]any{
 						"type":        "string",
-						"description": "Optional: specific table name to get columns for. Requires schema_name to also be provided.",
+						"description": "Exact table whose columns to return. Requires schema_name.",
+					},
+					"table_filter": map[string]any{
+						"type":        "string",
+						"description": "Case-insensitive part of a table name; returns only tables whose name contains it, in any schema unless schema_name is given.",
 					},
 					"vector_tables_only": map[string]any{
 						"type":        "boolean",
-						"description": "Optional: if true, only return tables with vector columns (for semantic search). Reduces output significantly.",
+						"description": "If true, only return tables with vector columns (for semantic search).",
 						"default":     false,
+					},
+					"detail": map[string]any{
+						"type":        "string",
+						"description": "auto (default): columns when 10 or fewer tables match, otherwise a table listing. tables: listing only. columns: columns, at most 10 tables per page.",
+						"enum":        schemaDetailValues,
 					},
 					"compact": map[string]any{
 						"type":        "boolean",
-						"description": "Optional: if true, return table names only (no column details). Use for quick overview.",
+						"description": "Same as detail=\"tables\": list tables without columns.",
 						"default":     false,
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of tables to return. Default and max: 100 when listing tables; 10 with columns.",
+						"minimum":     1,
+						"maximum":     schemaListMaxLimit,
+					},
+					"offset": map[string]any{
+						"type":        "integer",
+						"description": "Number of tables to skip, for paging. Default: 0.",
+						"minimum":     0,
+						"maximum":     math.MaxInt32,
 					},
 				},
 			},
 		},
 		Handler: func(args map[string]any) (mcp.ToolResponse, error) {
-			schemaName, ok := args["schema_name"].(string)
-			if !ok {
-				schemaName = "" // Default to empty string (all schemas)
-			}
-
-			tableName, ok := args["table_name"].(string)
-			if !ok {
-				tableName = ""
-			}
-
-			// Validate: table_name requires schema_name
-			if tableName != "" && schemaName == "" {
-				return mcp.NewToolError("table_name requires schema_name to be specified")
-			}
-
-			vectorTablesOnly := false
-			if vectorOnly, ok := args["vector_tables_only"].(bool); ok {
-				vectorTablesOnly = vectorOnly
-			}
-
-			compactMode := false
-			if compact, ok := args["compact"].(bool); ok {
-				compactMode = compact
-			}
-
-			// If table_name is specified, ignore compact mode (user wants column details)
-			if tableName != "" {
-				compactMode = false
+			a, errMsg := parseSchemaInfoArgs(args)
+			if errMsg != "" {
+				return mcp.NewToolError(errMsg)
 			}
 
 			// Extract context from args (injected by registry.Execute)
@@ -232,214 +181,47 @@ To avoid rate limits when calling this tool:
 				return mcp.NewToolError(mcp.DatabaseNotReadyError)
 			}
 
-			metadata := activeClient.GetMetadata()
-
-			// Threshold for auto-summary mode (when no filters applied)
-			const summaryThreshold = 10
-
-			// First pass: count tables per schema and check for vector columns
-			type schemaStats struct {
-				tableNames   []string
-				vectorTables []string
+			matched := matchSchemaTables(activeClient.GetMetadata(), a)
+			if len(matched) == 0 {
+				if a.tableFilter != "" {
+					return mcp.NewToolSuccess(scope.header() + emptyFilterResult(a))
+				}
+				return mcp.NewToolSuccess(emptySchemaResult(scope, a.schemaName, a.tableName, a.vectorOnly))
 			}
-			schemaMap := make(map[string]*schemaStats)
-			totalMatched := 0
-
-			for _, table := range metadata {
-				// Filter by schema if requested
-				if schemaName != "" && table.SchemaName != schemaName {
-					continue
-				}
-
-				// Filter by table if requested
-				if tableName != "" && table.TableName != tableName {
-					continue
-				}
-
-				// Check for vector columns
-				hasVectorColumn := false
-				for i := range table.Columns {
-					if table.Columns[i].IsVectorColumn {
-						hasVectorColumn = true
-						break
-					}
-				}
-
-				// Filter for vector tables only if requested
-				if vectorTablesOnly && !hasVectorColumn {
-					continue
-				}
-
-				totalMatched++
-
-				// Track stats per schema
-				if schemaMap[table.SchemaName] == nil {
-					schemaMap[table.SchemaName] = &schemaStats{}
-				}
-				schemaMap[table.SchemaName].tableNames = append(
-					schemaMap[table.SchemaName].tableNames, table.TableName)
-				if hasVectorColumn {
-					schemaMap[table.SchemaName].vectorTables = append(
-						schemaMap[table.SchemaName].vectorTables, table.TableName)
-				}
-			}
-
-			// Auto-summary mode: when no filters applied and many tables
-			autoSummary := schemaName == "" && tableName == "" && !vectorTablesOnly && !compactMode &&
-				totalMatched > summaryThreshold
 
 			var sb strings.Builder
+			sb.WriteString(scope.header())
+			sb.WriteString("\n")
 
-			if autoSummary {
-				// Smart summary mode for large databases
-				sb.WriteString("Database Schema Summary:\n")
-				sb.WriteString("========================\n\n")
-				fmt.Fprintf(&sb, "Found %d tables across %d schemas.\n\n",
-					totalMatched, len(schemaMap))
+			// A call without filters on a large database gets a
+			// per-schema overview rather than a page of tables.
+			if !a.filtered() && !a.paged && a.detail == schemaDetailAuto &&
+				len(matched) > schemaDetailThreshold {
+				writeSchemaSummary(&sb, matched)
+				return mcp.NewToolSuccess(sb.String())
+			}
 
-				// List schemas with their tables
-				for schema, stats := range schemaMap {
-					fmt.Fprintf(&sb, "Schema '%s': %d tables\n",
-						schema, len(stats.tableNames))
+			if a.offset >= len(matched) {
+				fmt.Fprintf(&sb, "No tables at offset %d: %d tables match, so use an offset below %d.\n",
+					a.offset, len(matched), len(matched))
+				return mcp.NewToolSuccess(sb.String())
+			}
 
-					// Show first few table names as preview
-					previewCount := 5
-					if len(stats.tableNames) < previewCount {
-						previewCount = len(stats.tableNames)
-					}
-					preview := stats.tableNames[:previewCount]
-					fmt.Fprintf(&sb, "  Tables: %s", strings.Join(preview, ", "))
-					if len(stats.tableNames) > previewCount {
-						fmt.Fprintf(&sb, ", ... (+%d more)",
-							len(stats.tableNames)-previewCount)
-					}
-					sb.WriteString("\n")
+			columns := showColumns(a, len(matched))
+			page := matched[a.offset:min(a.offset+schemaPageLimit(a, columns), len(matched))]
 
-					// Note vector-enabled tables if any
-					if len(stats.vectorTables) > 0 {
-						fmt.Fprintf(&sb, "  Vector-enabled: %s\n",
-							strings.Join(stats.vectorTables, ", "))
-					}
-					sb.WriteString("\n")
-				}
-
-				sb.WriteString("<next_steps>\n")
-				sb.WriteString("To reduce token usage and get detailed info:\n\n")
-				sb.WriteString("1. Get details for a specific schema:\n")
-				for schema := range schemaMap {
-					fmt.Fprintf(&sb, "   → get_schema_info(schema_name=%q)\n", schema)
-				}
-				sb.WriteString("\n2. Get only vector-enabled tables:\n")
-				sb.WriteString("   → get_schema_info(vector_tables_only=true)\n\n")
-				sb.WriteString("3. Get compact view (names only):\n")
-				sb.WriteString("   → get_schema_info(compact=true)\n")
-				sb.WriteString("</next_steps>\n")
+			sb.WriteString(schemaCountLine(len(matched), len(page), a.offset, columns))
+			sb.WriteString("\n")
+			if !columns && len(matched) > schemaDetailThreshold {
+				sb.WriteString(schemaListingHint)
+				sb.WriteString("\n")
+			}
+			if columns {
+				writeSchemaColumns(&sb, page)
 			} else {
-				// Standard output modes: TSV format
-				if compactMode {
-					// Compact mode: table names only (no column details)
-					sb.WriteString("schema\ttable\ttype\ttable_desc\n")
-
-					for _, table := range metadata {
-						// Filter by schema if requested
-						if schemaName != "" && table.SchemaName != schemaName {
-							continue
-						}
-
-						// Filter by table if requested
-						if tableName != "" && table.TableName != tableName {
-							continue
-						}
-
-						// Filter for vector tables only if requested
-						if vectorTablesOnly {
-							hasVectorColumn := false
-							for i := range table.Columns {
-								if table.Columns[i].IsVectorColumn {
-									hasVectorColumn = true
-									break
-								}
-							}
-							if !hasVectorColumn {
-								continue
-							}
-						}
-
-						sb.WriteString(tsv.BuildRow(
-							table.SchemaName,
-							table.TableName,
-							table.TableType,
-							table.Description,
-						))
-						sb.WriteString("\n")
-					}
-				} else {
-					// Full mode: one row per column with all details
-					sb.WriteString("schema\ttable\ttype\ttable_desc\tcolumn\tdata_type\tnullable\tcol_desc\tis_pk\tis_unique\tfk_ref\tis_indexed\tidentity\tdefault\tis_vector\tvector_dims\n")
-
-					for _, table := range metadata {
-						// Filter by schema if requested
-						if schemaName != "" && table.SchemaName != schemaName {
-							continue
-						}
-
-						// Filter by table if requested
-						if tableName != "" && table.TableName != tableName {
-							continue
-						}
-
-						// Filter for vector tables only if requested
-						if vectorTablesOnly {
-							hasVectorColumn := false
-							for i := range table.Columns {
-								if table.Columns[i].IsVectorColumn {
-									hasVectorColumn = true
-									break
-								}
-							}
-							if !hasVectorColumn {
-								continue
-							}
-						}
-
-						// Output one row per column
-						for i := range table.Columns {
-							col := &table.Columns[i]
-							sb.WriteString(tsv.BuildRow(
-								table.SchemaName,
-								table.TableName,
-								table.TableType,
-								table.Description,
-								col.ColumnName,
-								col.DataType,
-								col.IsNullable,
-								col.Description,
-								fmt.Sprintf("%t", col.IsPrimaryKey),
-								fmt.Sprintf("%t", col.IsUnique),
-								col.ForeignKeyRef,
-								fmt.Sprintf("%t", col.IsIndexed),
-								col.IsIdentity,
-								col.DefaultValue,
-								fmt.Sprintf("%t", col.IsVectorColumn),
-								fmt.Sprintf("%d", col.VectorDimensions),
-							))
-							sb.WriteString("\n")
-						}
-					}
-				}
+				writeSchemaListing(&sb, page)
 			}
-
-			matchedTables := totalMatched
-
-			// Handle empty results with contextual guidance
-			if matchedTables == 0 {
-				return mcp.NewToolSuccess(emptySchemaResult(scope, schemaName, tableName, vectorTablesOnly))
-			}
-
-			// Prepend database context to the response
-			result := scope.header() + "\n" + sb.String()
-
-			return mcp.NewToolSuccess(result)
+			return mcp.NewToolSuccess(sb.String())
 		},
 	}
 }

@@ -145,6 +145,43 @@ describe('database_name parameters', () => {
 });
 
 // ---------------------------------------------------------------------------
+// get_schema_info narrowing and paging
+// ---------------------------------------------------------------------------
+
+describe('TOOL_GET_SCHEMA_INFO', () => {
+    const properties = TOOL_GET_SCHEMA_INFO.inputSchema.properties as Record<
+        string, Record<string, unknown>
+    >;
+
+    it('still requires only connection_id', () => {
+        expect(TOOL_GET_SCHEMA_INFO.inputSchema.required).toEqual(['connection_id']);
+    });
+
+    it('declares the name filters the server accepts', () => {
+        expect(properties.table_name).toMatchObject({ type: 'string' });
+        expect(properties.table_filter).toMatchObject({ type: 'string' });
+        expect(properties.detail).toMatchObject({
+            type: 'string',
+            enum: ['auto', 'tables', 'columns'],
+        });
+    });
+
+    it('bounds limit and offset as the server does', () => {
+        expect(properties.limit).toMatchObject({
+            type: 'integer', minimum: 1, maximum: 100,
+        });
+        expect(properties.offset).toMatchObject({
+            type: 'integer', minimum: 0, maximum: 2147483647,
+        });
+    });
+
+    it('tells the model to narrow rather than page', () => {
+        expect(TOOL_GET_SCHEMA_INFO.description).toContain('10 or fewer tables');
+        expect(TOOL_GET_SCHEMA_INFO.description).toContain('table_filter');
+    });
+});
+
+// ---------------------------------------------------------------------------
 // get_metric_baselines paging and filtering
 // ---------------------------------------------------------------------------
 

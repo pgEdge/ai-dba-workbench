@@ -34,11 +34,30 @@ rather than ignoring it.
 | Tool | Description |
 |------|-------------|
 | `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
-| `get_schema_info` | Retrieves table and column information from a database. |
+| `get_schema_info` | Retrieves table and column information from a database; see the note below. |
 | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | `similarity_search` | Performs vector similarity search using pgvector. |
 | `count_rows` | Counts rows in a specified table. |
 | `test_query` | Validates SQL query correctness without executing the query. |
+
+The `get_schema_info` tool returns each matching table's columns when 10 or
+fewer tables match. When more tables match, the tool lists the tables
+instead, 100 per page, with each table's type, column count and description,
+and the line after the scope header states the number of matching tables
+and the offset of the next page. Called with no arguments on a database of
+more than 10 tables, the tool returns a summary of the tables in each
+schema. The tool accepts the following arguments:
+
+- `schema_name` restricts the result to one schema.
+- `table_name` returns the columns of one table and requires `schema_name`.
+- `table_filter` matches part of a table name, ignoring case, in any schema
+  unless `schema_name` is also given.
+- `vector_tables_only` restricts the result to tables with a pgvector column.
+- `detail` selects `auto` (the default), `tables` for the listing only, or
+  `columns` for column detail of up to 10 tables per page; `compact` set to
+  `true` is the same as `tables`.
+- `limit` sets the number of tables per page (at most 100, or 10 with
+  column detail), and `offset` skips tables for paging.
 
 A `SELECT` that calls a function with side effects, such as
 `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `set_config` or

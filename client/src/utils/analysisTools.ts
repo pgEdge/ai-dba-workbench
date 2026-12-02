@@ -124,13 +124,32 @@ export const TOOL_QUERY_DATABASE: AnalysisTool = {
 
 export const TOOL_GET_SCHEMA_INFO: AnalysisTool = {
     name: "get_schema_info",
-    description: "List the schemas, tables, views, columns and constraints inside one database: the connection's configured database unless database_name names another. The first line of the result names the database inspected. It never lists the databases on a server.",
+    description: "List the schemas, tables, views, columns and constraints inside one database: the connection's configured database unless database_name names another. The first line of the result names the database inspected. It never lists the databases on a server. Columns are returned only when 10 or fewer tables match; otherwise tables are listed, 100 per page. Narrow with table_filter or schema_name plus table_name rather than paging.",
     inputSchema: {
         type: "object",
         properties: {
             connection_id: { type: "integer", description: "Connection ID to query" },
             database_name: DATABASE_NAME_PARAM,
             schema_name: { type: "string", description: "Schema to restrict the result to (default: all schemas)" },
+            table_name: { type: "string", description: "Exact table whose columns to return. Requires schema_name." },
+            table_filter: { type: "string", description: "Case-insensitive part of a table name; returns only tables whose name contains it." },
+            detail: {
+                type: "string",
+                description: "auto (default): columns when 10 or fewer tables match, otherwise a table listing. tables: listing only. columns: columns, at most 10 tables per page.",
+                enum: ["auto", "tables", "columns"],
+            },
+            limit: {
+                type: "integer",
+                description: "Maximum number of tables to return. Default and max: 100 when listing tables; 10 with columns.",
+                minimum: 1,
+                maximum: 100,
+            },
+            offset: {
+                type: "integer",
+                description: "Number of tables to skip, for paging. Default: 0.",
+                minimum: 0,
+                maximum: 2147483647,
+            },
         },
         required: ["connection_id"],
     },

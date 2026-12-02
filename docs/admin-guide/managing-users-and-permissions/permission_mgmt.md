@@ -305,6 +305,9 @@ The command refuses an identifier that is not registered and names the
 Revoking one privilege from a group that holds `*` reports that the group
 holds it through the wildcard; revoking `*` removes every MCP privilege.
 
+The `*` identifier is reserved for `All MCP Privileges`, so the
+`-register-privilege` command refuses to register a privilege named `*`.
+
 You can revoke an MCP privilege at the command line with the
 `-revoke-privilege` command:
 

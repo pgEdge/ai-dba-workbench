@@ -761,6 +761,14 @@ checks listed == readable per principal for all three, reusing the
 `tools/list` fixture, which registers resource privileges from the
 same `registerMCPPrivileges` source.
 
+`RegisterMCPPrivilege`, the one
+writer of `mcp_privilege_identifiers` (CLI `-register-privilege` and
+startup `registerMCPPrivileges`), refuses `*` with
+`ErrMCPPrivilegeReserved`. A row named `*` from before that is not
+removed: `GetUserMCPPrivileges` maps it to `privileges["*"]`, so a group
+granted it passes `CanAccessMCPItem` as if wildcarded, yet revoking `*`
+by name deletes only the ID-0 grant.
+
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing
 beyond its own access is refused. `refuseSelfScopeMutation` was

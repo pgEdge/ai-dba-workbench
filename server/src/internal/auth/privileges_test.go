@@ -10,7 +10,9 @@
 package auth
 
 import (
+	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -175,6 +177,93 @@ func TestRegisterMCPPrivilegeInvalidType(t *testing.T) {
 	_, err := store.RegisterMCPPrivilege("test", "invalid", "Description", false)
 	if err == nil {
 		t.Error("Expected error for invalid item type")
+	}
+}
+
+// TestRegisterMCPPrivilegeReservedWildcard checks "*" is refused for
+// every item type and creates no row, while names that merely contain
+// "*" are still ordinary identifiers.
+func TestRegisterMCPPrivilegeReservedWildcard(t *testing.T) {
+	tests := []struct {
+		name       string
+		identifier string
+		itemType   string
+		reserved   bool
+	}{
+		{"wildcard tool", "*", MCPPrivilegeTypeTool, true},
+		{"wildcard resource", "*", MCPPrivilegeTypeResource, true},
+		{"wildcard prompt", "*", MCPPrivilegeTypePrompt, true},
+		{"wildcard invalid type", "*", "invalid", true},
+		{"double star", "**", MCPPrivilegeTypeTool, false},
+		{"star suffix", "tool_*", MCPPrivilegeTypeTool, false},
+		{"padded star", " * ", MCPPrivilegeTypeTool, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, cleanup := createTestAuthStoreForPrivileges(t)
+			defer cleanup()
+
+			id, err := store.RegisterMCPPrivilege(tt.identifier, tt.itemType, "desc", false)
+			if !tt.reserved {
+				if err != nil || id == 0 {
+					t.Fatalf("RegisterMCPPrivilege(%q) = %d, %v; want a new row", tt.identifier, id, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrMCPPrivilegeReserved) || id != 0 {
+				t.Fatalf("RegisterMCPPrivilege(%q) = %d, %v; want ErrMCPPrivilegeReserved", tt.identifier, id, err)
+			}
+			if !strings.Contains(err.Error(), "reserved for all MCP privileges") {
+				t.Errorf("error %q does not name the reservation", err)
+			}
+			priv, err := store.GetMCPPrivilege(tt.identifier)
+			if err != nil || priv != nil {
+				t.Errorf("GetMCPPrivilege(%q) = %v, %v; want no row", tt.identifier, priv, err)
+			}
+		})
+	}
+}
+
+// TestRegisterMCPPrivilegeWithLegacyWildcardRow checks a store that
+// already holds a row named "*", written before the name was reserved,
+// still registers other privileges, refuses to re-register "*" and
+// grants "*" by name as the wildcard sentinel rather than that row.
+func TestRegisterMCPPrivilegeWithLegacyWildcardRow(t *testing.T) {
+	store, cleanup := createTestAuthStoreForPrivileges(t)
+	defer cleanup()
+
+	if _, err := store.db.Exec(
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`,
+	); err != nil {
+		t.Fatalf("failed to insert legacy row: %v", err)
+	}
+
+	if _, err := store.RegisterMCPPrivilege("query_database", MCPPrivilegeTypeTool, "Query", false); err != nil {
+		t.Fatalf("register beside legacy row: %v", err)
+	}
+	if _, err := store.RegisterMCPPrivilege("*", MCPPrivilegeTypeTool, "", true); !errors.Is(err, ErrMCPPrivilegeReserved) {
+		t.Fatalf("re-register legacy row: err = %v, want ErrMCPPrivilegeReserved", err)
+	}
+	var isPublic bool
+	if err := store.db.QueryRow(
+		"SELECT is_public FROM mcp_privilege_identifiers WHERE identifier = '*'",
+	).Scan(&isPublic); err != nil || isPublic {
+		t.Errorf("legacy row is_public = %v, %v; want it left unchanged", isPublic, err)
+	}
+
+	groupID, err := store.CreateGroup("ops", "Operations")
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	if err := store.GrantMCPPrivilegeByName(groupID, "*"); err != nil {
+		t.Fatalf("grant wildcard: %v", err)
+	}
+	var privID int64
+	if err := store.db.QueryRow(
+		"SELECT privilege_identifier_id FROM group_mcp_privileges WHERE group_id = ?", groupID,
+	).Scan(&privID); err != nil || privID != MCPPrivilegeIDWildcard {
+		t.Errorf("granted id = %d, %v; want the wildcard sentinel", privID, err)
 	}
 }
 

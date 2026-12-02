@@ -341,3 +341,77 @@ func TestRegisterMCPPrivilegesIncludesDatastoreTools(t *testing.T) {
 		}
 	}
 }
+
+// TestRegisterPrivilegeCommandRefusesWildcard checks -register-privilege
+// refuses "*", which grants resolve to all MCP privileges, for every
+// item type, and leaves no row behind.
+func TestRegisterPrivilegeCommandRefusesWildcard(t *testing.T) {
+	tests := []struct {
+		name     string
+		itemType string
+		isPublic bool
+	}{
+		{"tool", "tool", false},
+		{"resource", "resource", false},
+		{"prompt", "prompt", false},
+		{"public tool", "tool", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir, store := newCLITestStore(t)
+			store.Close()
+
+			var err error
+			out := captureStdout(t, func() {
+				err = registerPrivilegeCommand(dataDir, "*", tt.itemType, "all", tt.isPublic)
+			})
+			expectCLIError(t, err, `privilege identifier "*" is reserved for all MCP privileges`)
+			if strings.Contains(out, "registered") {
+				t.Errorf("output reports a registration: %q", out)
+			}
+
+			store, err = openAuthStoreCLI(dataDir)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			defer store.Close()
+			if priv, err := store.GetMCPPrivilege("*"); err != nil || priv != nil {
+				t.Errorf("GetMCPPrivilege(*) = %v, %v; want no row", priv, err)
+			}
+		})
+	}
+}
+
+// TestRegisterMCPPrivilegesWithLegacyWildcardRow checks startup
+// registration completes on a store that already holds a row named
+// "*", written before the name was reserved.
+func TestRegisterMCPPrivilegesWithLegacyWildcardRow(t *testing.T) {
+	dataDir, store := newCLITestStore(t)
+	store.Close()
+
+	db, err := sql.Open("sqlite", filepath.Join(dataDir, "auth.db"))
+	if err != nil {
+		t.Fatalf("failed to open auth.db: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`,
+	); err != nil {
+		t.Fatalf("failed to insert legacy row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close auth.db: %v", err)
+	}
+
+	store, err = openAuthStoreCLI(dataDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	registerMCPPrivileges(store)
+
+	if priv, err := store.GetMCPPrivilege("query_database"); err != nil || priv == nil {
+		t.Fatalf("query_database not registered: %v", err)
+	}
+}

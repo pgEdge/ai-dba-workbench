@@ -197,6 +197,11 @@ project adheres to
   The chat also no longer runs a tool call that the output limit cut
   off, which showed as a failed tool.
 
+- Refuse to register an MCP privilege named `*`, which is reserved for
+  `All MCP Privileges`. The `-register-privilege` command accepted it
+  and stored an ordinary privilege that a grant of `*` could never
+  reach, since grants resolve `*` to the wildcard.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

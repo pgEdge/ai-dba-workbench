@@ -22,6 +22,12 @@ var ErrMCPPrivilegeNotFound = errors.New("privilege not found")
 // ErrMCPPrivilegeGrantNotFound reports that a revoke matched no grant.
 var ErrMCPPrivilegeGrantNotFound = errors.New("privilege grant not found")
 
+// ErrMCPPrivilegeReserved reports an attempt to register "*", which
+// grants and token scopes resolve to MCPPrivilegeIDWildcard rather than
+// to a row, so a row of that name could never be granted on its own.
+var ErrMCPPrivilegeReserved = errors.New(
+	`privilege identifier "*" is reserved for all MCP privileges`)
+
 // =============================================================================
 // MCP Privilege Registration
 // =============================================================================
@@ -30,6 +36,10 @@ var ErrMCPPrivilegeGrantNotFound = errors.New("privilege grant not found")
 // The isPublic parameter indicates whether the privilege should be accessible without
 // group membership. Public tools are accessible to any authenticated user.
 func (s *AuthStore) RegisterMCPPrivilege(identifier, itemType, description string, isPublic bool) (int64, error) {
+	if identifier == mcpWildcardIdentifier {
+		return 0, ErrMCPPrivilegeReserved
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

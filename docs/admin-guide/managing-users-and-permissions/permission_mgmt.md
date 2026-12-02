@@ -302,6 +302,8 @@ MCP grants, and `-revoke-privilege` accepts `*` in the same way:
 
 The command refuses an identifier that is not registered and names the
 `-list-privileges` command, which lists the identifiers you can grant.
+Revoking one privilege from a group that holds `*` reports that the group
+holds it through the wildcard; revoking `*` removes every MCP privilege.
 
 You can revoke an MCP privilege at the command line with the
 `-revoke-privilege` command:

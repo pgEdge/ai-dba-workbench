@@ -96,7 +96,9 @@ project adheres to
   reported "privilege '*' not found", so the wildcard could be granted
   only through the REST API; they now resolve the identifier through
   the same store call as the API. An unknown identifier is still
-  refused, with a pointer to `-list-privileges`.
+  refused, with a pointer to `-list-privileges`. Revoking one privilege
+  from a group that holds `*` now says the group holds it through the
+  wildcard, rather than that the group does not hold it.
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

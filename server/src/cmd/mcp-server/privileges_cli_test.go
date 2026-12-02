@@ -189,6 +189,50 @@ func TestGrantMCPWildcardReplacesIndividualGrants(t *testing.T) {
 	}
 }
 
+// TestRevokeMCPPrivilegeHeldThroughWildcard checks that revoking one
+// privilege from a group holding '*' says the group still holds it
+// through the wildcard, and leaves the wildcard in place.
+func TestRevokeMCPPrivilegeHeldThroughWildcard(t *testing.T) {
+	dataDir := newPrivilegeCLIStore(t)
+
+	var err error
+	captureStdout(t, func() { err = grantMCPPrivilegeCommand(dataDir, "ops", "describe_datastore") })
+	if err != nil {
+		t.Fatalf("grant describe_datastore: %v", err)
+	}
+	captureStdout(t, func() { err = grantMCPPrivilegeCommand(dataDir, "ops", "*") })
+	if err != nil {
+		t.Fatalf("grant wildcard: %v", err)
+	}
+
+	err = revokeMCPPrivilegeCommand(dataDir, "ops", "describe_datastore")
+	expectCLIError(t, err, "group 'ops' holds privilege 'describe_datastore' through the '*' wildcard")
+	expectCLIError(t, err, "-revoke-privilege -group 'ops' -privilege '*' removes every MCP privilege")
+
+	out := captureStdout(t, func() { err = showGroupPrivilegesCommand(dataDir, "ops") })
+	if err != nil || !strings.Contains(out, "* (all MCP privileges)") {
+		t.Fatalf("show after failed revoke: err=%v out=%q", err, out)
+	}
+}
+
+// TestGroupHoldsMCPWildcardLookupFailure checks a failed lookup reads as
+// no wildcard, so the revoke keeps its plain not-held message.
+func TestGroupHoldsMCPWildcardLookupFailure(t *testing.T) {
+	dataDir := newPrivilegeCLIStore(t)
+	store, err := openAuthStoreCLI(dataDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	group, err := store.GetGroupByName("ops")
+	if err != nil || group == nil {
+		t.Fatalf("get group: %v", err)
+	}
+	store.Close()
+	if groupHoldsMCPWildcard(store, group.ID) {
+		t.Error("groupHoldsMCPWildcard on a closed store = true, want false")
+	}
+}
+
 // TestMCPPrivilegeCommandsStoreFailure checks a store failure other than
 // a missing privilege or grant is reported as such.
 func TestMCPPrivilegeCommandsStoreFailure(t *testing.T) {

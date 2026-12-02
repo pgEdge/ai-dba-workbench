@@ -248,7 +248,7 @@ The following table describes the `query_datastore` parameters:
 | Parameter | Description |
 |-----------|-------------|
 | `source` | The source to query, as listed by `describe_datastore`; required. |
-| `columns` | The columns to return; defaults to every column of the source, or names the columns to aggregate with the `aggregate` shape. |
+| `columns` | The columns to return; defaults to every column of the source, with text and JSON values longer than 200 characters cut, or names the columns to aggregate with the `aggregate` shape. |
 | `connection_ids` | Limits the results to these connection IDs; defaults to every accessible connection, and naming an inaccessible connection returns an error. Applies only to metric sources and to sources scoped by connection or alert. |
 | `time_start` | The start of the time range, as a relative duration such as `1h` or `7d` counted back from `time_end`, `now`, or an RFC 3339 timestamp; metric sources default to one hour before `time_end`. |
 | `time_end` | The end of the time range, in the same forms as `time_start`; metric sources default to `now`. |
@@ -259,7 +259,7 @@ The following table describes the `query_datastore` parameters:
 | `buckets` | Divides the time range into between 1 and 500 time buckets; `aggregate` shape on a source with a time column only. |
 | `order_by` | An array of at most 20 ordering terms, each with a `column` and an optional `direction` of `asc` or `desc`. |
 | `page` | The page of results to return; defaults to 1. The product of `page` and `page_size` may be at most 100000. |
-| `page_size` | The rows per page; defaults to 100, with a maximum of 1000. |
+| `page_size` | The rows per page; defaults to 50, with a maximum of 200. A value from 201 to 1000 is lowered to 200, and the response says so. |
 | `explain` | When `true`, returns the query plan from `EXPLAIN` (never `EXPLAIN ANALYZE`) instead of rows. Available only to callers who can access every connection, because plan row estimates are computed over the whole table. |
 
 The time range applies only to sources with a time column, and the one-hour
@@ -277,11 +277,22 @@ A filter on a time column takes an RFC 3339 timestamp or `now` as the `value`.
 The server breaks ties in the ordering using the row's key columns, so pages
 are stable when many rows share the same ordering value.
 
-The tool returns results as tab-separated values; when more rows exist, the
-response names the page to request next. Each query runs in a read-only
-transaction with a statement timeout. When a query fails at run time, the tool
-returns a general message rather than the database error, and the server logs
-the detail.
+The tool returns results as tab-separated values. The line before the rows
+gives the row range, the total number of matching rows and, when more rows
+exist, the page to request next; an empty page past the end names the last
+page. The count stops at 100000 rows, so a larger total is reported as more
+than 100000, and the total is left out if counting fails.
+
+When `columns` is omitted, each text or JSON value longer than 200 characters
+is cut to its first 200 characters and marked with the number of characters
+left out; masking runs first, so a cut never exposes part of a masked value.
+Name the column in `columns` to return its values whole. The `aggregate`
+shape returns its `group_by` values whole, so that each group stays
+distinct.
+
+Each query runs in a read-only transaction with a statement timeout. When a
+query fails at run time, the tool returns a general message rather than the
+database error, and the server logs the detail.
 
 ### Querying Change-Tracked Probes
 

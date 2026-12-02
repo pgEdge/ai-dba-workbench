@@ -556,12 +556,12 @@ func TestQueryDatastoreShapesIntegration(t *testing.T) {
 				"page": float64(page), "order_by": []any{map[string]any{"column": "xact_commit"}}}
 		}
 		text, isErr := call(t, tool, user, args(1))
-		if isErr || !strings.Contains(text, "Results (rows 1-2, more available - use page=2 for the next page)") {
+		if isErr || !strings.Contains(text, "Results (rows 1-2 of 3, more available - use page=2 for the next page)") {
 			t.Fatalf("page 1: %s", text)
 		}
 		assertColumn(t, parseResultRows(t, text), "xact_commit", "10", "100")
 		text, _ = call(t, tool, user, args(2))
-		if !strings.Contains(text, "Results (rows 3-3):") {
+		if !strings.Contains(text, "Results (rows 3-3 of 3):") {
 			t.Fatalf("page 2: %s", text)
 		}
 		assertColumn(t, parseResultRows(t, text), "xact_commit", "150")

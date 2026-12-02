@@ -11,6 +11,7 @@ package tools
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -144,7 +145,9 @@ func TestParseDatastoreRequestRejections(t *testing.T) {
 		{"too many filters", map[string]any{"source": "alerts", "filters": repeatAny(21, map[string]any{"column": "id", "op": "is null"})}, "filters takes at most 20"},
 		{"too many order_by", map[string]any{"source": "alerts", "order_by": repeatAny(21, map[string]any{"column": "id"})}, "order_by takes at most 20"},
 		{"too many group_by", map[string]any{"source": "alerts", "group_by": repeatAny(21, "id")}, "group_by takes at most 20"},
-		{"page beyond row cap", map[string]any{"source": "alerts", "page": 101, "page_size": 1000}, "page * page_size must be at most 100000"},
+		{"page beyond row cap", map[string]any{"source": "alerts", "page": 501, "page_size": 200}, "page * page_size must be at most 100000"},
+		{"lowered page_size beyond row cap", map[string]any{"source": "alerts", "page": 501, "page_size": 1000}, "page * page_size must be at most 100000"},
+		{"page_size above the accepted maximum", map[string]any{"source": "alerts", "page_size": 1001}, "page_size must be an integer between 1 and 200"},
 		{"page cap alone", map[string]any{"source": "alerts", "page": 100001, "page_size": 1}, "page must be an integer between 1 and 100000"},
 		{"columns not array", map[string]any{"source": "alerts", "columns": "id"}, "columns must be an array"},
 		{"column not string", map[string]any{"source": "alerts", "columns": []any{1}}, "columns must be an array of strings"},
@@ -340,8 +343,8 @@ func TestBuildDatastoreQueryPageSizeCap(t *testing.T) {
 	_, _, err := buildDatastoreQuery(testMetricSource(), req, everyone, testNow)
 	wantErr(t, err, "page")
 
-	req.PageSize = 1000
-	req.Page = 101
+	req.PageSize = datastoreMaxPageSize
+	req.Page = 501
 	_, _, err = buildDatastoreQuery(testMetricSource(), req, everyone, testNow)
 	wantErr(t, err, "page * page_size")
 
@@ -611,8 +614,91 @@ func TestBuildDatastoreQueryMetricDefaultWindow(t *testing.T) {
 		t.Errorf("SQL =\n%s\nwant\n%s", sql, want)
 	}
 	if len(qargs) != 4 || qargs[0] != testNow.Add(-time.Hour) || qargs[1] != testNow ||
-		qargs[2] != int64(101) || qargs[3] != int64(0) {
+		qargs[2] != int64(datastoreDefaultPageSize+1) || qargs[3] != int64(0) {
 		t.Errorf("args = %v", qargs)
+	}
+}
+
+// TestBuildDatastoreCountQuery checks the count wraps the page statement
+// without its ORDER BY, LIMIT and OFFSET, stops one row past
+// datastoreMaxRows, and binds the same parameters before its own. The
+// latest shape keeps the ORDER BY inside its DISTINCT ON.
+func TestBuildDatastoreCountQuery(t *testing.T) {
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"rows", map[string]any{"source": "pg_stat_database", "page": float64(3)}},
+		{"latest", map[string]any{"source": "pg_stat_database", "shape": "latest"}},
+		{"aggregate", map[string]any{"source": "pg_stat_database", "shape": "aggregate",
+			"aggregation": "count", "group_by": []any{"datname"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := mustParse(t, tc.args)
+			page, pageArgs, err := buildDatastoreQuery(testMetricSource(), req, everyone, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sql, args, err := buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := len(pageArgs)
+			cut := strings.LastIndex(page, " ORDER BY ")
+			if cut < 0 || !strings.HasSuffix(page, fmt.Sprintf(" LIMIT $%d OFFSET $%d", n-1, n)) {
+				t.Fatalf("page SQL lacks a final ORDER BY, LIMIT and OFFSET: %s", page)
+			}
+			if want := "SELECT count(*) FROM (" + page[:cut] + fmt.Sprintf(" LIMIT $%d) AS counted", n-1); sql != want {
+				t.Errorf("SQL =\n%s\nwant\n%s", sql, want)
+			}
+			if tc.name == "latest" && !strings.Contains(sql, " ORDER BY ") {
+				t.Errorf("latest count lost its DISTINCT ON ordering: %s", sql)
+			}
+			if len(args) != n-1 || args[n-2] != int64(datastoreMaxRows+1) {
+				t.Fatalf("args = %v", args)
+			}
+			for i := range n - 2 {
+				if args[i] != pageArgs[i] {
+					t.Errorf("arg %d = %v, page has %v", i, args[i], pageArgs[i])
+				}
+			}
+		})
+	}
+
+	req := mustParse(t, map[string]any{"source": "pg_stat_database"})
+	req.PageSize = 0
+	_, _, err := buildDatastoreCountQuery(testMetricSource(), req, everyone, testNow)
+	wantErr(t, err, "page_size")
+}
+
+// TestParseDatastoreRequestLowersPageSize checks a page_size the former
+// maximum allowed still runs, lowered to the current maximum, and that
+// the request remembers what was asked for.
+func TestParseDatastoreRequestLowersPageSize(t *testing.T) {
+	cases := []struct {
+		name          string
+		size          float64
+		wantSize      int
+		wantRequested int
+	}{
+		{"default kept", 0, datastoreDefaultPageSize, 0},
+		{"maximum kept", datastoreMaxPageSize, datastoreMaxPageSize, 0},
+		{"just above", datastoreMaxPageSize + 1, datastoreMaxPageSize, datastoreMaxPageSize + 1},
+		{"former maximum", datastoreAcceptedPageSize, datastoreMaxPageSize, datastoreAcceptedPageSize},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"source": "alerts"}
+			if tc.size > 0 {
+				args["page_size"] = tc.size
+			}
+			req := mustParse(t, args)
+			if req.PageSize != tc.wantSize || req.RequestedPageSize != tc.wantRequested {
+				t.Errorf("page_size %d (requested %d), want %d (requested %d)",
+					req.PageSize, req.RequestedPageSize, tc.wantSize, tc.wantRequested)
+			}
+		})
 	}
 }
 

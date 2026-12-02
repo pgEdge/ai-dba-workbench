@@ -10,6 +10,7 @@
 package tools
 
 import (
+	"fmt"
 	"regexp"
 
 	"github.com/pgedge/ai-workbench/server/internal/sqllex"
@@ -35,30 +36,40 @@ func hasOffsetClause(sql string) bool {
 	return offsetClauseRe.MatchString(sql)
 }
 
-// isSelectQuery reports whether sql is a read-only, SELECT-like
-// statement that should run inside a read-only transaction and,
-// except for SHOW, can receive LIMIT/OFFSET injection. It recognizes SELECT,
-// WITH ... SELECT (CTEs), EXPLAIN, SHOW, VALUES, and TABLE as
-// SELECT-like. Leading whitespace, line comments (--), and block
-// comments (/* ... */) are stripped before the check.
-//
-// A SELECT-like statement that calls a known side-effecting function,
-// such as SELECT pg_terminate_backend(...), is not read-only: a
-// read-only transaction does not stop such functions, so the statement
-// is treated as a write (issue #646). The call is looked for under both
-// readings of a plain '...' literal, because the tool does not know the
-// server's standard_conforming_strings setting, and the check fails
-// closed on SQL it cannot tokenize. Such a statement also gets no
-// injected LIMIT, which would silently cap how many rows the function
-// acts on.
-func isSelectQuery(sql string) bool {
-	keyword := sqllex.FirstKeyword(sql)
-	switch keyword {
-	case "SELECT", "SHOW", "VALUES", "TABLE", "EXPLAIN", "WITH":
-		return !sqllex.CallsSideEffectingFunctionUnderAnyReading(sql)
-	default:
-		return false
+// queryDatabaseKeywords are the first keywords query_database runs.
+var queryDatabaseKeywords = []string{"SELECT", "SHOW", "VALUES", "TABLE", "EXPLAIN", "WITH"}
+
+// queryDatabaseGuardError returns the refusal for a statement
+// query_database must not run, or an empty string for one it may. A
+// statement must be a single statement (sqllex.ClassifyReadStatement)
+// starting with one of queryDatabaseKeywords after any leading comments,
+// a WITH statement must not modify data, and no statement may call a
+// known side-effecting function: a read-only transaction stops none of
+// those (issue #646). The call is looked for under both readings of a
+// plain '...' literal, because the tool does not know the server's
+// standard_conforming_strings setting.
+func queryDatabaseGuardError(sql string) string {
+	c := sqllex.ClassifyReadStatement(sql, queryDatabaseKeywords...)
+	switch c.Refusal {
+	case sqllex.RefusedMultipleStatements:
+		return queryDatabaseMultiStatementError
+	case sqllex.RefusedModifyingWith:
+		return fmt.Sprintf(queryDatabaseModifyingWithError, c.Keyword)
+	case sqllex.Accepted:
+		if !sqllex.CallsSideEffectingFunctionUnderAnyReading(sql) {
+			return ""
+		}
 	}
+	return queryDatabaseReadOnlyError
+}
+
+// isSelectQuery reports whether query_database may run sql (see
+// queryDatabaseGuardError), which is also when it can, except for SHOW,
+// receive LIMIT/OFFSET injection. A statement that calls a side-effecting
+// function gets no injected LIMIT, which would silently cap how many
+// rows the function acts on.
+func isSelectQuery(sql string) bool {
+	return queryDatabaseGuardError(sql) == ""
 }
 
 // explainOnlyPlans reports whether EXPLAIN in front of stmt only plans

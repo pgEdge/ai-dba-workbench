@@ -30,6 +30,18 @@ do not copy either into another package.
   `StripLeadingComments`, `HasOnlyComments` and `PlainExplainPrefix`.
   Both `api` and `tools` split and read first keywords through these;
   do not write another splitter or comment skipper.
+- `classify.go`: `ClassifyReadStatement(sql, allowed...)`, the one
+  statement guard for tools that run user SQL. It refuses, in order:
+  input that splits into more than one statement under either
+  `StringReading` (a trailing semicolon and comments after it do not
+  count); a first keyword (`FirstKeyword`, so leading comments are
+  skipped) outside the caller's upper-case `allowed` set, including no
+  keyword at all; and a `WITH` statement whose code, masked with
+  `MaskNonCode` under each reading, holds INSERT, UPDATE, DELETE, MERGE,
+  DROP, ALTER, TRUNCATE or CREATE as a whole word. It returns a
+  `Refusal` and the keyword, and leaves message wording and the
+  side-effect check to the caller. The word check is lexical, so an
+  unquoted column named `update` in a `WITH` query is refused too.
 - `side_effects.go`: `CallsSideEffectingFunction(sql, reading)` and
   `CallsSideEffectingFunctionUnderAnyReading(sql)`. Matching ignores
   case, `pg_catalog.` or other schema qualification, double-quoted and
@@ -75,21 +87,29 @@ already knows the session's string reading; it fails closed.
 - `api.isReadOnlyStatement` (`query_handlers.go`): a side-effecting
   call makes the statement a write, so it needs write access and the
   confirmation prompt.
-- `tools.isSelectQuery` (`sql_helpers.go`): returns false for such a
-  statement, so `query_database`, which is read-only for every
-  caller (#663), refuses it before resolving a connection, and
-  `injectLimitOffset` injects no `LIMIT`. Nor does it for `SHOW`,
-  which rejects one (`isShowStatement`); `query_database` pages `SHOW`
-  in Go (`readCapWithOffset`, `skipRows`).
-- `execute_explain`: refuses `analyze` for such a query.
+- `tools.queryDatabaseGuardError` (`sql_helpers.go`):
+  `ClassifyReadStatement` with SELECT, SHOW, VALUES, TABLE, EXPLAIN and
+  WITH, then the side-effect check under any reading; `isSelectQuery`
+  is "no refusal". `query_database`, which is read-only for every
+  caller (#663), refuses before resolving a connection, so the guard
+  does not depend on the pgx exec mode (the extended protocol's
+  one-command rule) or the read-only transaction, and
+  `injectLimitOffset` injects no `LIMIT` into a refused statement.
+  Nor does it for `SHOW`, which rejects one (`isShowStatement`);
+  `query_database` pages `SHOW` in Go (`readCapWithOffset`, `skipRows`).
+- `tools.explainGuardError` (`execute_explain.go`):
+  `ClassifyReadStatement` with SELECT, WITH, VALUES and TABLE; the
+  handler then refuses a side-effecting call only when `analyze` is
+  true, since plain EXPLAIN only plans.
 - `test_query`: refuses when the statement, or any statement in it,
   does not start with a keyword EXPLAIN only plans (`explainOnlyPlans`),
   as a second guard behind `PlainExplainPrefix`.
 - `count_rows` (`validateWhereClause`): refuses. `query_datastore`
   takes no SQL since #566, so it needs no check.
 
-Any new path that classifies user SQL by its first keyword must also
-call the side-effect check.
+Any new path that classifies user SQL by its first keyword must use
+`ClassifyReadStatement` or `SplitStatements`, and must also call the
+side-effect check.
 
 ## Limits
 

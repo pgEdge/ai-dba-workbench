@@ -19,11 +19,24 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
-// queryDatabaseReadOnlyError is returned for any statement that
-// isSelectQuery does not classify as a read.
+// queryDatabaseReadOnlyError is returned for a statement that does not
+// start with a keyword query_database runs, or that calls a
+// side-effecting function.
 const queryDatabaseReadOnlyError = "query_database is read-only: it does not run statements " +
 	"that modify the database or server state, such as INSERT, UPDATE, DELETE or DDL. " +
 	"Use a SELECT, WITH, SHOW, VALUES, TABLE or EXPLAIN statement instead."
+
+// queryDatabaseMultiStatementError is returned for input holding more
+// than one statement.
+const queryDatabaseMultiStatementError = "query_database runs exactly one statement per call. " +
+	"Send a single SELECT, WITH, SHOW, VALUES, TABLE or EXPLAIN statement " +
+	"(a trailing semicolon is allowed), and make a separate call for each further statement."
+
+// queryDatabaseModifyingWithError is returned, with the keyword found,
+// for a WITH statement that can modify data.
+const queryDatabaseModifyingWithError = "query_database is read-only: a WITH query containing %s " +
+	"is not allowed. Use a WITH query whose common table expressions and main statement " +
+	"only read, such as WITH t AS (SELECT ...) SELECT ... FROM t."
 
 // QueryDatabaseTool creates the query_database tool. The tool is
 // read-only: write statements are refused before any connection is
@@ -136,11 +149,11 @@ count_rows for a total.
 			}
 
 			// query_database is read-only by design (issue #663): refuse
-			// anything isSelectQuery does not classify as a read before
-			// resolving or opening a connection, whatever access the
-			// caller holds on the target.
-			if !isSelectQuery(sqlQuery) {
-				return mcp.NewToolError(queryDatabaseReadOnlyError)
+			// anything that is not a single read before resolving or
+			// opening a connection, whatever access the caller holds on
+			// the target, so no exec mode or server setting decides it.
+			if msg := queryDatabaseGuardError(sqlQuery); msg != "" {
+				return mcp.NewToolError(msg)
 			}
 
 			// The target is the explicit connection_id, resolved with its

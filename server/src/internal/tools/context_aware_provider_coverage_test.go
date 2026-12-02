@@ -89,7 +89,7 @@ func TestContextAwareProvider_Accessors(t *testing.T) {
 
 func TestContextAwareProvider_ListForContext(t *testing.T) {
 	provider := newExecuteProvider(t, &config.Config{})
-	all := provider.List()
+	all := provider.AllToolsUnfiltered()
 
 	if got := provider.ListForContext(superuserContext()); len(got) != len(all) {
 		t.Errorf("expected a superuser to see all %d tools, got %d", len(all), len(got))
@@ -104,6 +104,35 @@ func TestContextAwareProvider_ListForContext(t *testing.T) {
 		if !rbacExemptTools[tool.Name] {
 			t.Errorf("non-exempt tool %q visible to an unprivileged user", tool.Name)
 		}
+	}
+}
+
+// TestContextAwareProvider_CompactDescriptions checks the map the LLM
+// proxy is built with: every tool that has a compact description, keyed
+// by name, and no tool without one.
+func TestContextAwareProvider_CompactDescriptions(t *testing.T) {
+	provider := newExecuteProvider(t, &config.Config{})
+	descs := provider.CompactDescriptions()
+
+	withDesc := 0
+	for _, tool := range provider.AllToolsUnfiltered() {
+		got, ok := descs[tool.Name]
+		if tool.CompactDescription == "" {
+			if ok {
+				t.Errorf("tool %q has no compact description but is mapped to %q", tool.Name, got)
+			}
+			continue
+		}
+		withDesc++
+		if got != tool.CompactDescription {
+			t.Errorf("tool %q: compact description %q, want %q", tool.Name, got, tool.CompactDescription)
+		}
+	}
+	if withDesc == 0 {
+		t.Fatal("no registered tool has a compact description; the test checks nothing")
+	}
+	if len(descs) != withDesc {
+		t.Errorf("CompactDescriptions has %d entries, want %d", len(descs), withDesc)
 	}
 }
 

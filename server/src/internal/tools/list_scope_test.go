@@ -62,7 +62,7 @@ func TestListForContextHonoursMCPScope(t *testing.T) {
 		t.Fatalf("RegisterTools: %v", err)
 	}
 
-	all := provider.List()
+	all := provider.AllToolsUnfiltered()
 	if len(all) < 2 {
 		t.Skipf("Need at least two tools to test filtering, got %d", len(all))
 	}

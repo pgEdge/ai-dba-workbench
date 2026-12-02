@@ -42,7 +42,7 @@ func allProviderToolNames(t *testing.T, store *auth.AuthStore) map[string]bool {
 
 	names := map[string]bool{}
 	for _, p := range []*tools.ContextAwareProvider{newRegistrationProvider(store), full} {
-		for _, tool := range p.List() {
+		for _, tool := range p.AllToolsUnfiltered() {
 			names[tool.Name] = true
 		}
 	}

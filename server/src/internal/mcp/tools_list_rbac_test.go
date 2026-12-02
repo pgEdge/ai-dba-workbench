@@ -13,11 +13,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -32,10 +36,58 @@ import (
 
 const rbacTestPassword = "Password1234"
 
-// publicTools mirrors the memory tools registerMCPPrivileges marks
-// public, so the no-grant and scoped-token cases exercise that path.
-var publicTools = map[string]bool{
-	"store_memory": true, "recall_memories": true, "delete_memory": true,
+// privilegesSource is the file holding registerMCPPrivileges. It is in
+// package main, which a test cannot import, so the public tool set is
+// read from its source instead of being copied here and drifting.
+const privilegesSource = "../../cmd/mcp-server/privileges.go"
+
+// productionPublicTools returns the tools registerMCPPrivileges
+// registers as public: each {identifier, "tool", description, true}
+// entry of its privilege table.
+func productionPublicTools(t *testing.T) map[string]bool {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), privilegesSource, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", privilegesSource, err)
+	}
+	var fn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if d, ok := decl.(*ast.FuncDecl); ok && d.Name.Name == "registerMCPPrivileges" {
+			fn = d
+		}
+	}
+	if fn == nil {
+		t.Fatalf("registerMCPPrivileges not found in %s", privilegesSource)
+	}
+
+	public := map[string]bool{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || len(lit.Elts) != 4 {
+			return true
+		}
+		ident, isIdent := lit.Elts[0].(*ast.BasicLit)
+		kind, isKind := lit.Elts[1].(*ast.BasicLit)
+		flag, isFlag := lit.Elts[3].(*ast.Ident)
+		if !isIdent || !isKind || !isFlag || kind.Value != `"tool"` || flag.Name != "true" {
+			return true
+		}
+		name, err := strconv.Unquote(ident.Value)
+		if err != nil {
+			t.Fatalf("unquote %s: %v", ident.Value, err)
+		}
+		public[name] = true
+		return true
+	})
+	if len(public) == 0 {
+		t.Fatalf("no public tool found in registerMCPPrivileges; has its table changed shape?")
+	}
+	return public
+}
+
+// toolAccessDeniedText is the refusal the provider's RBAC gate returns.
+func toolAccessDeniedText(name string) string {
+	return fmt.Sprintf("Access denied: you do not have permission to use tool '%s'", name)
 }
 
 // recoveringProvider runs the real provider but turns a panic into a
@@ -60,6 +112,7 @@ type rbacFixture struct {
 	store   *auth.AuthStore
 	handler http.Handler
 	all     []string
+	public  map[string]bool
 }
 
 // newRBACFixture serves /mcp/v1 behind the real auth middleware with
@@ -87,14 +140,14 @@ func newRBACFixture(t *testing.T) *rbacFixture {
 	provider := tools.NewContextAwareProvider(clientManager, resourceReg, nil,
 		cfg, store, nil, database.NewTestDatastore(nil))
 
-	f := &rbacFixture{store: store}
-	for _, tool := range provider.List() {
+	f := &rbacFixture{store: store, public: productionPublicTools(t)}
+	for _, tool := range provider.AllToolsUnfiltered() {
 		f.all = append(f.all, tool.Name)
 		if tools.IsRBACExempt(tool.Name) {
 			continue
 		}
 		if _, err := store.RegisterMCPPrivilege(tool.Name, auth.MCPPrivilegeTypeTool,
-			tool.Name, publicTools[tool.Name]); err != nil {
+			tool.Name, f.public[tool.Name]); err != nil {
 			t.Fatalf("RegisterMCPPrivilege %q: %v", tool.Name, err)
 		}
 	}
@@ -215,7 +268,7 @@ func (f *rbacFixture) listedNames(t *testing.T, bearer string) []string {
 }
 
 // callRefused reports whether tools/call refuses name to bearer at the
-// RBAC gate.
+// RBAC gate, as opposed to any later failure of the tool itself.
 func (f *rbacFixture) callRefused(t *testing.T, bearer, name string) bool {
 	t.Helper()
 	var result mcp.ToolResponse
@@ -223,7 +276,7 @@ func (f *rbacFixture) callRefused(t *testing.T, bearer, name string) bool {
 		"name": name, "arguments": map[string]any{},
 	}, &result)
 	return result.IsError && len(result.Content) > 0 &&
-		strings.HasPrefix(result.Content[0].Text, "Access denied")
+		result.Content[0].Text == toolAccessDeniedText(name)
 }
 
 // TestToolsListMatchesCallPrivileges covers tools/list on /mcp/v1 for
@@ -234,12 +287,40 @@ func TestToolsListMatchesCallPrivileges(t *testing.T) {
 	if len(f.all) < 10 {
 		t.Fatalf("expected the full tool set, got %v", f.all)
 	}
-	publicPlusExempt := []string{"delete_memory", "recall_memories", "store_memory", "test_query"}
+	var publicPlusExempt []string
+	for _, name := range f.all {
+		if f.public[name] || tools.IsRBACExempt(name) {
+			publicPlusExempt = append(publicPlusExempt, name)
+		}
+	}
+	for name := range f.public {
+		if !slices.Contains(f.all, name) {
+			t.Fatalf("public tool %q is not registered by the provider", name)
+		}
+	}
+
+	t.Run("no Authorization header", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp/v1", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want %d; body %s", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+		for _, name := range f.all {
+			if strings.Contains(rec.Body.String(), name) {
+				t.Fatalf("unauthenticated response names tool %q: %s", name, rec.Body.String())
+			}
+		}
+	})
 
 	tests := []struct {
 		name   string
 		bearer func(t *testing.T) string
 		want   []string // nil means every tool
+		// refused must be neither listed nor admitted by tools/call.
+		refused []string
 	}{
 		{
 			name: "superuser session",
@@ -292,6 +373,17 @@ func TestToolsListMatchesCallPrivileges(t *testing.T) {
 			},
 			want: []string{"get_alert_history", "test_query"},
 		},
+		{
+			name: "scoped API token naming a tool its owner lacks",
+			bearer: func(t *testing.T) string {
+				f.userWithGrants(t, "narrowbot", false, []string{"list_connections"})
+				return f.apiToken(t, "narrowbot",
+					[]string{"list_connections", "query_database"})
+			},
+			// A scope narrows the owner's privileges; it never adds one.
+			want:    []string{"list_connections", "test_query"},
+			refused: []string{"query_database"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -306,6 +398,14 @@ func TestToolsListMatchesCallPrivileges(t *testing.T) {
 			listed := f.listedNames(t, bearer)
 			if !slices.Equal(slices.Sorted(slices.Values(listed)), want) {
 				t.Fatalf("tools/list = %v, want %v", listed, want)
+			}
+			for _, name := range tt.refused {
+				if slices.Contains(listed, name) {
+					t.Errorf("tool %q listed, want it withheld", name)
+				}
+				if !f.callRefused(t, bearer, name) {
+					t.Errorf("tool %q admitted by tools/call, want it refused", name)
+				}
 			}
 			for _, name := range f.all {
 				isListed := slices.Contains(listed, name)

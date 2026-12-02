@@ -710,11 +710,21 @@ individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
 Both tool listings go through
 `ListForContext`: the REST bridge (`/api/v1/mcp/tools`, the chat's
 source) and the MCP JSON-RPC `tools/list`, which passes the request
-context because `mcp.ToolProvider` has no unfiltered `List()`. Keep it
-that way, so a new transport cannot list unfiltered by accident.
+context because `mcp.ToolProvider` has no unfiltered `List()`, and
+neither does `api.ContextAwareToolProvider`. Keep it that way, so a
+new transport cannot list unfiltered by accident. The one unfiltered
+accessor left is `ContextAwareProvider.AllToolsUnfiltered`; production
+uses it only in `CompactDescriptions`, which `setupLLMHandlers`
+(`cmd/mcp-server/handlers.go`) consumes through the narrow
+`compactDescriptionSource` interface to build the LLM proxy's
+name-to-compact-description map. Anywhere else, use it in tests only.
 `TestToolsListMatchesCallPrivileges` (`internal/mcp`) checks, per
-principal, that `tools/list` names exactly the tools `tools/call`
-admits. The MCP `resources/list` still uses the unfiltered `List()`.
+principal (including no Authorization header, and a scoped token
+naming a tool its owner lacks), that `tools/list` names exactly the
+tools `tools/call` admits; it reads the public tool set from
+`registerMCPPrivileges`' source with `go/parser`, since package main
+cannot be imported. The MCP `resources/list` and `prompts/list` still
+use the unfiltered `List()`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing

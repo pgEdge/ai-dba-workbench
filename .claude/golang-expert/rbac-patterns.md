@@ -736,7 +736,14 @@ listing is the unexported `all()`. `prompts/get` has no privilege
 check (`prompts.Registry.Execute` takes no context, and the server
 registers no prompts), so `prompts/list` is deliberately unfiltered and
 matches it; a prompt gate must add a context to `Execute` and filter
-the list in the same change.
+the list in the same change. Production prompts belong in
+`newPromptRegistry` (`cmd/mcp-server/server.go`), the only provider
+`initMCPServer` installs. `TestProductionRegistersNoUngatedPrompts`
+(`cmd/mcp-server/prompts_guard_test.go`) fails while prompts stay
+ungated if that registry lists any prompt, if non-test source anywhere
+under `server/src` builds a `prompts.Prompt`, or if any
+`SetPromptProvider` call passes something other than
+`newPromptRegistry()`; relax it only in the change that adds the gate.
 `TestResourcesAndPromptsListMatchReadPrivileges` (`internal/mcp`)
 checks listed == readable per principal for all three, reusing the
 `tools/list` fixture, which registers resource privileges from the

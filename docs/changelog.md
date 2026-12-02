@@ -184,6 +184,19 @@ project adheres to
   `mean_asc` or `stddev_desc`); the line after the title states how
   many baselines match and which offset holds the next page.
 
+- Return a table listing from the `get_schema_info` MCP tool when more
+  than 10 tables match, rather than every column of every table, so a
+  call filtered by schema stays small. A schema of 200 tables returned
+  more than 200,000 characters in one result; it now returns tables
+  100 at a time, with each table's column count, in under 6,000
+  characters a page. Columns are returned when 10 or fewer tables
+  match, for a named table, or on request with `detail` set to
+  `columns` (10 tables a page). The tool accepts a new `table_filter`
+  argument that matches part of a table name in any schema, and
+  `limit` and `offset` arguments; the line after the scope header
+  states how many tables match and which offset holds the next page.
+  The listing produced by `compact` now includes the column count.
+
 - Register the `get_blackouts` MCP tool as a grantable privilege. The
   server never registered the tool, so it was refused to every user
   except a superuser, including members of a group granted the tool by

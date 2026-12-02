@@ -259,7 +259,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
     {
         name: 'get_schema_info',
         description:
-            'List the schemas, tables, views and columns inside one monitored database. It never lists the databases on a server; use query_database on pg_database for that',
+            'List the schemas, tables, views and columns inside one monitored database. It never lists the databases on a server; use query_database on pg_database for that. Columns are returned only when 10 or fewer tables match; narrow with table_filter or schema_name plus table_name',
         inputSchema: {
             type: 'object',
             properties: {
@@ -267,6 +267,16 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                     type: 'string',
                     description:
                         'Schema name to inspect (default: all schemas)',
+                },
+                table_name: {
+                    type: 'string',
+                    description:
+                        'Exact table whose columns to return. Requires schema_name',
+                },
+                table_filter: {
+                    type: 'string',
+                    description:
+                        'Case-insensitive part of a table name',
                 },
             },
             required: [],

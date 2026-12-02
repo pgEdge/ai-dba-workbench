@@ -75,7 +75,8 @@ Use this tool to:
 - time_start: Start of time range (ISO 8601 format or relative: "1h", "24h", "7d")
 - time_end: End of time range (ISO 8601 or "now", default: now)
 - buckets: Number of time buckets for aggregation (default: 150)
-- metrics: Comma-separated list of metric columns (default: all numeric columns)
+- metrics: Comma-separated list of metric columns (default: all numeric columns).
+  Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source.
 - database_name: Filter by database name (for database-scoped probes). For
   pg_stat_statements it keeps the statements that ran in that database;
   without it the figures cover every database on the server.
@@ -133,7 +134,7 @@ To manage response sizes:
 					},
 					"metrics": map[string]any{
 						"type":        "string",
-						"description": "Comma-separated list of metric columns to include. Default: all numeric columns",
+						"description": "Comma-separated list of metric columns to include. Default: all numeric columns. Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source.",
 					},
 					"database_name": map[string]any{
 						"type":        "string",

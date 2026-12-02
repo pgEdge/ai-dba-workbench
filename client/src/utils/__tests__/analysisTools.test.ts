@@ -240,3 +240,17 @@ describe('TOOL_QUERY_DATABASE', () => {
         expect(TOOL_QUERY_DATABASE.description).toContain('select only the columns you need');
     });
 });
+
+// ---------------------------------------------------------------------------
+// TOOL_QUERY_METRICS
+// ---------------------------------------------------------------------------
+
+describe('TOOL_QUERY_METRICS', () => {
+    it('points alert metric names at their query_metrics_source', () => {
+        const metrics = TOOL_QUERY_METRICS.inputSchema.properties.metrics as {
+            description: string;
+        };
+        expect(metrics.description).toContain('are not columns');
+        expect(metrics.description).toContain('query_metrics_source');
+    });
+});

@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // replicationCols are the metric columns of metrics.pg_stat_replication.
@@ -290,11 +291,55 @@ func TestInvalidProbeNameMessage(t *testing.T) {
 			`Invalid probe name "pg stat". Probe names must contain only letters, numbers, and underscores.`},
 		{"a.b.c",
 			`Invalid probe name "a.b.c". Probe names must contain only letters, numbers, and underscores.`},
+		{strings.Repeat("p", 100) + "." + strings.Repeat("m", 100),
+			`Invalid probe name "` + strings.Repeat("p", 80) + `...". Probe names must contain only letters, numbers, and underscores: ` +
+				`pass the probe and the column separately, e.g. probe_name="` + strings.Repeat("p", 80) + `...", metrics="` +
+				strings.Repeat("m", 80) + `...".`},
 	}
 	for _, tt := range tests {
 		if got := invalidProbeNameMessage(tt.probe); got != tt.want {
 			t.Errorf("invalidProbeNameMessage(%q) = %q, want %q", tt.probe, got, tt.want)
 		}
+	}
+}
+
+// TestLongNamesRankQuickly pins that a name far longer than any
+// identifier costs no more to rank than a short one and is not echoed
+// in full.
+func TestLongNamesRankQuickly(t *testing.T) {
+	long := strings.Repeat("x", 800000)
+	tests := []struct {
+		name string
+		msg  func() string
+	}{
+		{"metric", func() string {
+			return metricNamesError([]string{"pg_stat_database." + long}, "pg_stat_database", databaseCols)
+		}},
+		{"probe", func() string { return probeNotFoundMessage(long, probeNames) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			got := tt.msg()
+			if d := time.Since(start); d > 250*time.Millisecond {
+				t.Errorf("message took %v, want under 250ms", d)
+			}
+			if len(got) > 4096 {
+				t.Errorf("message is %d bytes, want it bounded", len(got))
+			}
+		})
+	}
+}
+
+func TestRankByClosenessLongName(t *testing.T) {
+	cols := []string{"tup_fetched", "tup_returned", "xact_commit"}
+	short := rankByCloseness("tup_fetch", cols)
+	if got := rankByCloseness("tup_fetch"+strings.Repeat("_", 1000), cols); !reflect.DeepEqual(got, short) {
+		t.Errorf("rankByCloseness(long) = %v, want %v", got, short)
+	}
+	long := "a" + strings.Repeat("b", maxRankedNameLen+10)
+	if got := rankByCloseness("x", []string{long}); !reflect.DeepEqual(got, []string{long}) {
+		t.Errorf("rankByCloseness kept %v, want the full valid name", got)
 	}
 }
 

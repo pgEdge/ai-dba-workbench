@@ -37,10 +37,15 @@ const maxReportedMetrics = 10
 // repeats back.
 const maxEchoedNameLen = 80
 
+// maxRankedNameLen bounds the bytes of a name that ranking compares.
+// PostgreSQL identifiers are at most 63 bytes, so a longer name can
+// never match and its tail only adds edit-distance cost.
+const maxRankedNameLen = 64
+
 // probeNotFoundMessage is the error for a probe_name that names no
 // probe, listing the valid probe names closest first.
 func probeNotFoundMessage(probe string, valid []string) string {
-	msg := fmt.Sprintf("Probe '%s' not found.", probe)
+	msg := fmt.Sprintf("Probe '%s' not found.", echoName(probe))
 	if len(valid) == 0 {
 		return msg + " Use list_probes to see available probes."
 	}
@@ -55,7 +60,8 @@ func invalidProbeNameMessage(probe string) string {
 	msg := fmt.Sprintf("Invalid probe name %q. Probe names must contain only letters, numbers, and underscores",
 		echoName(probe))
 	if p, m, ok := strings.Cut(probe, "."); ok && metrics.IsValidIdentifier(p) && metrics.IsValidIdentifier(m) {
-		return msg + fmt.Sprintf(": pass the probe and the column separately, e.g. probe_name=%q, metrics=%q.", p, m)
+		return msg + fmt.Sprintf(": pass the probe and the column separately, e.g. probe_name=%q, metrics=%q.",
+			echoName(p), echoName(m))
 	}
 	return msg + "."
 }
@@ -192,7 +198,7 @@ func closestNames(given, valid []string, n int) []string {
 // containing the other first, then the most shared underscore-separated
 // words, then the smallest suffixDistance, then name order.
 func rankByCloseness(given string, valid []string) []string {
-	g := strings.ToLower(given)
+	g := strings.ToLower(rankedPrefix(given))
 	gWords := nameWords(g)
 	type scored struct {
 		name     string
@@ -202,7 +208,7 @@ func rankByCloseness(given string, valid []string) []string {
 	}
 	all := make([]scored, 0, len(valid))
 	for _, v := range valid {
-		lv := strings.ToLower(v)
+		lv := strings.ToLower(rankedPrefix(v))
 		s := scored{name: v, distance: suffixDistance(g, lv)}
 		s.contains = len(g) >= 3 && len(lv) >= 3 && (strings.Contains(lv, g) || strings.Contains(g, lv))
 		vWords := nameWords(lv)
@@ -231,6 +237,14 @@ func rankByCloseness(given string, valid []string) []string {
 		out[i] = all[i].name
 	}
 	return out
+}
+
+// rankedPrefix is the part of name that ranking compares.
+func rankedPrefix(name string) string {
+	if len(name) > maxRankedNameLen {
+		return name[:maxRankedNameLen]
+	}
+	return name
 }
 
 // nameWords splits a name into its underscore- and dot-separated words.

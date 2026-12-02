@@ -581,12 +581,13 @@ Overview, the server analysis and alert reasoning. An explicit `0` is sent
 as-is; a negative value is treated as unset.
 
 Some models accept only their own default temperature; these models include
-`claude-sonnet-5`, the default model, and OpenAI's GPT-6 models. When a model
-rejects a configured `temperature`, the server resends the request without
-the setting and omits the setting from later requests. The model's own default
-then applies, so the `temperature` option has no effect, and the server does
-not log the change. Leave the option unset for these models to avoid the
-rejected first request.
+`claude-sonnet-5`, the default model, and OpenAI's GPT-6 models. With the
+Anthropic and OpenAI providers, when a model rejects a configured
+`temperature`, the server resends that request without it, so the model's own
+default applies and the option has no effect. The server does not keep the
+adjustment between requests, so every request pays for the rejected attempt,
+and the server does not log the change. Leave the option unset for these
+models.
 
 ### Using the `max_tokens` Property
 

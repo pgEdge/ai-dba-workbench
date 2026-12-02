@@ -564,6 +564,10 @@ func TestToFloat64(t *testing.T) {
 				t.Errorf("toFloat64(%v) = %v, want %v",
 					tt.input, result, tt.expected)
 			}
+			if r, o := ToFloat64(tt.input); r != result || o != ok {
+				t.Errorf("ToFloat64(%v) = %v, %v; toFloat64 gave %v, %v",
+					tt.input, r, o, result, ok)
+			}
 		})
 	}
 }

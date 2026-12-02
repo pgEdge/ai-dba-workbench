@@ -74,9 +74,13 @@ Use this tool to:
   selected connection. Only specify explicitly for cross-connection analysis.
 - time_start: Start of time range (ISO 8601 format or relative: "1h", "24h", "7d")
 - time_end: End of time range (ISO 8601 or "now", default: now)
-- buckets: Number of time buckets for aggregation (default: 150)
+- buckets: Number of time buckets, 1-500. Default: about 60 or fewer, of a
+  round width for the range (24h: 30 minutes; 7d: 3 hours) and never
+  narrower than the probe's collection interval
 - metrics: Comma-separated list of metric columns (default: all numeric columns).
   Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source.
+- series: true or false. Default: true when metrics is given or the probe
+  has at most 8 metrics, otherwise false and only the summary is returned
 - database_name: Filter by database name (for database-scoped probes). For
   pg_stat_statements it keeps the statements that ran in that database;
   without it the figures cover every database on the server.
@@ -86,9 +90,13 @@ Use this tool to:
 </parameters>
 
 <output>
-Returns TSV data with:
-- bucket_time: Start time of each bucket
-- One column per metric with aggregated values
+A header line with the window, bucket count and width, and how many buckets
+hold data; then a TSV summary, one row per metric: min, max and the bucket
+each occurred in, avg, last, and rise (the largest change between consecutive
+buckets, where a counter spikes) with its bucket. The summary usually answers
+"was there a spike, when and how big" alone. Then, when series is on, TSV
+with bucket_time and one column per metric. Values have 6 significant
+digits.
 </output>
 
 <examples>
@@ -98,12 +106,11 @@ Returns TSV data with:
 </examples>
 
 <rate_limit_awareness>
-To manage response sizes:
-- Use fewer buckets (50-150) for overview
-- Filter to specific metrics of interest
-- Use filters (database_name, table_name) to reduce data volume
+Start with the default call and read the summary. To see the shape around a
+peak, name the metrics you need and narrow time_start/time_end to that
+window rather than raising buckets.
 </rate_limit_awareness>`,
-			CompactDescription: `Query time-series metrics from the datastore with time bucketing and aggregation. Requires probe_name (from list_probes). Supports avg/sum/min/max/last aggregation over configurable time ranges and bucket counts. Filter by database_name, schema_name, or table_name.`,
+			CompactDescription: `Query time-series metrics from the datastore with time bucketing and aggregation. Requires probe_name (from list_probes). Returns a summary per metric (min, max, avg, last, largest rise, and when) that usually answers alone; the per-bucket series comes with it when metrics names the columns you need (or series is true). Supports avg/sum/min/max/last aggregation; filter by database_name, schema_name, or table_name.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -127,14 +134,17 @@ To manage response sizes:
 					},
 					"buckets": map[string]any{
 						"type":        "integer",
-						"description": "Number of time buckets for aggregation (1-500). Default: 150",
-						"default":     150,
+						"description": "Number of time buckets for aggregation (1-500). Default: at most 60, scaled to the time range and never narrower than the probe's interval",
 						"minimum":     1,
 						"maximum":     500,
 					},
 					"metrics": map[string]any{
 						"type":        "string",
 						"description": "Comma-separated list of metric columns to include. Default: all numeric columns. Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source.",
+					},
+					"series": map[string]any{
+						"type":        "boolean",
+						"description": "Return the value in each bucket after the summary. Default: true when metrics is given or the probe has at most 8 metrics",
 					},
 					"database_name": map[string]any{
 						"type":        "string",
@@ -210,8 +220,9 @@ To manage response sizes:
 				return mcp.NewToolError("Invalid time range: " + err.Error())
 			}
 
-			// Parse buckets (default: 150)
-			buckets := 150
+			// Parse buckets; zero means the default, chosen once the
+			// probe is known.
+			buckets := 0
 			if bucketsVal, ok := args["buckets"]; ok {
 				b, err := parseIntArg(args, "buckets")
 				if err == nil && b > 0 && b <= 500 {
@@ -219,6 +230,15 @@ To manage response sizes:
 				} else if bucketsVal != nil {
 					return mcp.NewToolError("Invalid 'buckets' parameter: must be between 1 and 500")
 				}
+			}
+
+			series, seriesSet := false, false
+			if v, ok := args["series"]; ok && v != nil {
+				b, isBool := v.(bool)
+				if !isBool {
+					return mcp.NewToolError("Invalid 'series' parameter: must be true or false")
+				}
+				series, seriesSet = b, true
 			}
 
 			// Parse aggregation function (default: avg)
@@ -254,7 +274,9 @@ To manage response sizes:
 			}
 
 			// Filter to requested metrics if specified
-			if metricsArg, ok := args["metrics"].(string); ok && metricsArg != "" {
+			metricsArg, isString := args["metrics"].(string)
+			namedMetrics := isString && metricsArg != ""
+			if namedMetrics {
 				requestedMetrics := strings.Split(metricsArg, ",")
 				filteredCols := []string{}
 				var unknown []string
@@ -304,76 +326,105 @@ To manage response sizes:
 			if tableName, fok := args["table_name"].(string); fok && tableName != "" {
 				filters.TableName = tableName
 			}
+			if !seriesSet {
+				series = namedMetrics || len(metricCols) <= queryMetricsSeriesMetrics
+			}
+			if buckets == 0 {
+				// A failed lookup only loses the floor at the probe's
+				// interval.
+				interval, ierr := queryMetricsProbeInterval(ctx, pool, probeName, []int{connectionID})
+				if ierr != nil {
+					interval = 0
+				}
+				buckets = queryMetricsDefaultBucketCount(timeEnd.Sub(timeStart), interval)
+			}
 			query, queryArgs, err := metrics.BuildMetricsQuery(probeName, metricCols, colTypes, connectionID, timeStart, timeEnd, buckets, aggregation, filters)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Failed to build query: %v", err))
 			}
 
-			// Execute query
 			rows, err := pool.Query(ctx, query, queryArgs...)
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Failed to query metrics: %v", err))
 			}
 			defer rows.Close()
 
-			// Build TSV output
+			// Each bucket's time, and its values with nil where the
+			// bucket holds none.
+			var times []time.Time
+			var values [][]any
+			for rows.Next() {
+				var bucketTime time.Time
+				row := make([]any, len(metricCols))
+				ptrs := make([]any, len(metricCols)+1)
+				ptrs[0] = &bucketTime
+				for i := range row {
+					ptrs[i+1] = &row[i]
+				}
+				if err := rows.Scan(ptrs...); err != nil {
+					return mcp.NewToolError(fmt.Sprintf("Failed to scan row: %v", err))
+				}
+				times = append(times, bucketTime)
+				values = append(values, row)
+			}
+			if err := rows.Err(); err != nil {
+				return mcp.NewToolError(fmt.Sprintf("Error iterating results: %v", err))
+			}
+
+			withData := 0
+			for _, row := range values {
+				for _, v := range row {
+					if v != nil {
+						withData++
+						break
+					}
+				}
+			}
+			if withData == 0 {
+				return mcp.NewToolSuccess(fmt.Sprintf("No metrics data found for probe '%s' in the specified time range.", probeName))
+			}
+
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "Probe: %s | Connection: %d | Time: %s to %s | Buckets: %d | Aggregation: %s\n\n",
+			fmt.Fprintf(&sb, "Probe: %s | Connection: %d | Time: %s to %s | Buckets: %d x %s | Aggregation: %s\n",
 				probeName, connectionID,
 				timeStart.Format(time.RFC3339),
 				timeEnd.Format(time.RFC3339),
-				buckets, aggregation)
+				len(times), shortDuration(metrics.BucketWidth(timeStart, timeEnd, buckets)), aggregation)
+			fmt.Fprintf(&sb, "%d of %d buckets hold data; values have %d significant digits. "+
+				"Summary per metric (rise: the largest change between consecutive buckets with data):\n",
+				withData, len(times), queryMetricsDigits)
+			writeMetricsSummary(&sb, metricCols, summarizeMetrics(times, values, len(metricCols)))
 
-			// Header
-			sb.WriteString("bucket_time")
+			if !series {
+				sb.WriteString("\n")
+				sb.WriteString(seriesOmittedNote(len(metricCols)))
+				return mcp.NewToolSuccess(sb.String())
+			}
+
+			sb.WriteString("\nbucket_time")
 			for _, col := range metricCols {
 				sb.WriteString("\t")
 				sb.WriteString(col)
 			}
 			sb.WriteString("\n")
-
-			// Data rows
-			rowCount := 0
-			for rows.Next() {
-				// Scan bucket time and all metrics
-				values := make([]any, len(metricCols)+1)
-				valuePtrs := make([]any, len(metricCols)+1)
-				var bucketTime time.Time
-				valuePtrs[0] = &bucketTime
-				for i := range metricCols {
-					var v any
-					values[i+1] = &v
-					valuePtrs[i+1] = &values[i+1]
-				}
-
-				if err := rows.Scan(valuePtrs...); err != nil {
-					return mcp.NewToolError(fmt.Sprintf("Failed to scan row: %v", err))
-				}
-
-				// Format row
-				sb.WriteString(bucketTime.Format(time.RFC3339))
-				for i := range metricCols {
+			for r, row := range values {
+				sb.WriteString(bucketTimeText(times[r]))
+				for _, v := range row {
 					sb.WriteString("\t")
-					sb.WriteString(formatMetricValue(values[i+1]))
+					sb.WriteString(roundedMetricValue(v))
 				}
 				sb.WriteString("\n")
-				rowCount++
 			}
-
-			if err := rows.Err(); err != nil {
-				return mcp.NewToolError(fmt.Sprintf("Error iterating results: %v", err))
-			}
-
-			if rowCount == 0 {
-				return mcp.NewToolSuccess(fmt.Sprintf("No metrics data found for probe '%s' in the specified time range.", probeName))
-			}
-
-			fmt.Fprintf(&sb, "\n(%d rows)\n", rowCount)
+			fmt.Fprintf(&sb, "\n(%d rows)\n", len(times))
 
 			return mcp.NewToolSuccess(sb.String())
 		},
 	}
 }
+
+// queryMetricsProbeInterval resolves a probe's collection interval; a
+// variable so that tests can stand in for probe_configs.
+var queryMetricsProbeInterval = metrics.ResolveProbeInterval
 
 // parseIntArg parses an integer argument from the args map
 func parseIntArg(args map[string]any, name string) (int, error) {

@@ -228,6 +228,20 @@ project adheres to
   kept failing or the step limit. The reply showed only the error; it
   now shows the earlier text followed by the error.
 
+- Keep `query_metrics` MCP tool results small enough for an assistant
+  to read. Seven days of `pg_stat_database` at the default 150 buckets
+  could exceed 70,000 characters, mostly averages printed to seventeen
+  significant digits. Each result now starts with a summary per metric
+  (minimum, maximum and their buckets, average, last value, and the
+  largest rise between buckets), which answers most questions about a
+  spike alone. When `buckets` is omitted the tool uses at most 60
+  buckets, scaled to the time range and no narrower than the probe's
+  collection interval. A probe with more than 8 metrics returns the
+  summary only unless `metrics` names the columns or `series` is true.
+  Values are rounded to six significant digits, and a range with no
+  data says so rather than listing empty buckets. The web client's
+  analysis flows describe the same behaviour.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

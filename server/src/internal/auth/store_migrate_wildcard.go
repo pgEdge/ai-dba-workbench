@@ -54,9 +54,8 @@ func (s *AuthStore) migrateV6ToV7() error {
 
 // convertLegacyWildcardGrants gives each group holding the legacy "*"
 // row the wildcard grant in its place, removing the group's individual
-// grants as a wildcard grant does. The row itself is deleted only when
-// no token scope still names it; what a scope naming it should become is
-// a separate decision, so those scope rows are left as they are.
+// grants as a wildcard grant does. The row itself is left for
+// pruneLegacyWildcardRow.
 func (s *AuthStore) convertLegacyWildcardGrants(tx *sql.Tx) error {
 	var legacyID int64
 	err := tx.QueryRow(
@@ -79,23 +78,74 @@ func (s *AuthStore) convertLegacyWildcardGrants(tx *sql.Tx) error {
 		}
 	}
 
+	return nil
+}
+
+// maxLoggedAnnotation bounds how much of a token's annotation, which
+// its creator chose, goes into a log line.
+const maxLoggedAnnotation = 128
+
+// pruneLegacyWildcardRow deletes the legacy row named "*" once nothing
+// names it, and runs on every open after the migrations. What a token
+// scope naming it should become is a separate decision, so while one
+// does the row is kept and each such token is logged, on every start,
+// for an admin to re-scope.
+func (s *AuthStore) pruneLegacyWildcardRow() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin legacy wildcard cleanup: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			//nolint:errcheck // The cleanup error is already being returned.
+			tx.Rollback()
+		}
+	}()
+
+	var legacyID int64
+	err = tx.QueryRow(
+		"SELECT id FROM mcp_privilege_identifiers WHERE identifier = ?",
+		mcpWildcardIdentifier).Scan(&legacyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to look up legacy wildcard privilege: %w", err)
+	}
+
+	var groupRefs int
+	if err := tx.QueryRow(
+		"SELECT COUNT(*) FROM group_mcp_privileges WHERE privilege_identifier_id = ?",
+		legacyID).Scan(&groupRefs); err != nil {
+		return fmt.Errorf("failed to count group grants of legacy wildcard privilege: %w", err)
+	}
 	tokens, err := legacyWildcardScopedTokens(tx, legacyID)
 	if err != nil {
 		return err
 	}
-	if len(tokens) > 0 {
-		log.Printf("[AUTH] WARNING: kept legacy MCP privilege row named \"*\" (id %d): %d token scope(s) still name it, and it admits nothing through them",
-			legacyID, len(tokens))
+	if groupRefs > 0 || len(tokens) > 0 {
+		log.Printf("[AUTH] WARNING: kept legacy MCP privilege row named \"*\" (id %d): %d group grant(s) and %d token scope(s) still name it, and it admits nothing through them",
+			legacyID, groupRefs, len(tokens))
 		for _, token := range tokens {
+			annotation := token.annotation
+			if len(annotation) > maxLoggedAnnotation {
+				annotation = annotation[:maxLoggedAnnotation]
+			}
 			log.Printf("[AUTH] WARNING: token %d (owner %q, annotation %q) has legacy MCP privilege %d in its scope; re-scope it",
-				token.id, token.owner, token.annotation, legacyID)
+				token.id, token.owner, annotation, legacyID)
 		}
 		return nil
 	}
+
 	if _, err := tx.Exec(
 		"DELETE FROM mcp_privilege_identifiers WHERE id = ?", legacyID); err != nil {
 		return fmt.Errorf("failed to delete legacy wildcard privilege: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit legacy wildcard cleanup: %w", err)
+	}
+	committed = true
 
 	return nil
 }

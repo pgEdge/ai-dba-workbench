@@ -1049,9 +1049,14 @@ func (s *AuthStore) initSchema() error {
 
 	// A store opened to re-chain an unkeyed log must not add keyed rows
 	// to it; the conversion runs on the next ordinary open instead.
-	if convertLegacyWildcard && !s.allowUnkeyedAuditRows {
-		if err := s.migrateV6ToV7(); err != nil {
-			return fmt.Errorf("failed to migrate from v6 to v7: %w", err)
+	if !s.allowUnkeyedAuditRows {
+		if convertLegacyWildcard {
+			if err := s.migrateV6ToV7(); err != nil {
+				return fmt.Errorf("failed to migrate from v6 to v7: %w", err)
+			}
+		}
+		if err := s.pruneLegacyWildcardRow(); err != nil {
+			return err
 		}
 	}
 

@@ -396,6 +396,9 @@ moved.
   that deletes itself mid-request, after the handler's permission check,
   is therefore refused by the later checks rather than read as
   unrestricted (6 October review on PR #528).
+- `RegisterMCPPrivilege` refuses `*`; the MCP wildcard is
+  `privilege_identifier_id` 0 only, on group and token paths alike, and
+  a non-zero row named `*` (left by an older release) confers nothing.
 - A connection scope may not combine connection 0 (all connections)
   with any other entry, nor name a connection twice
   (`ValidateScopedConnections`, store, HTTP and CLI alike); legacy rows

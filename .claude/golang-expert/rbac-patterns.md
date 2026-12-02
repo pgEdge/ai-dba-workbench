@@ -767,21 +767,27 @@ startup `registerMCPPrivileges`), refuses `*` with
 `ErrMCPPrivilegeReserved`. Schema v7 (`migrateV6ToV7`,
 `store_migrate_wildcard.go`) replaces each group grant of a legacy row
 named `*` with the ID-0 grant, removing the group's other MCP grants and
-auditing one `privilege.mcp.grant` per group, and deletes the row unless
-a `token_mcp_scope` row still names it (those rows are left for a later
-decision, and a WARN names each such token by id, owner and
-annotation). The wildcard is recognised only by ID 0 on every path:
-`GetTokenMCPScope`, `tokenMCPScopeNamesTx` and `IsMCPItemInTokenScope`
-skip a row named `*`, omitting it from listings as a deleted identifier
-is omitted, so the raw-row count keeps such a scope restricted and
-`actorMCPScope`, `holdsAllMCP` and `TokenHoldsEverything` do not read it
-as unrestricted (`TestLegacyWildcardTokenScopeEffectiveAccess`). It
-writes audit rows, so
+auditing one `privilege.mcp.grant` per group. It writes audit rows, so
 `initSchema` runs it after the audit gates and skips it on a re-chain
-open, leaving the database at v6 until the next ordinary open. Since
-then `GetUserMCPPrivileges` ignores a row named `*` (only the ID-0 grant
-sets `privileges["*"]`), and `RevokeMCPPrivilegeByName(g, "*")` removes
-a grant of it too, since `ListGroupMCPPrivileges` lists it as `*`.
+open, leaving the database at v6 until the next ordinary open. After it,
+on every ordinary open, `pruneLegacyWildcardRow` deletes the row once no
+group grant or `token_mcp_scope` row names it, and otherwise WARNs on
+each start, naming each such token by id, owner and annotation
+(truncated to `maxLoggedAnnotation`); those scope rows are left for a
+later decision. The wildcard is ID 0 only, on every reader:
+`GetUserMCPPrivileges`, `ListGroupMCPPrivileges`,
+`GetGroupEffectiveMCPPrivileges`, `GetTokenMCPScope`,
+`tokenMCPScopeNamesTx` and `IsMCPItemInTokenScope` skip a row named
+`*`, omitting it as a deleted identifier is omitted, so the raw-row
+count keeps such a token scope restricted (as `newStoredTokenScope`'s
+`hasMCPRows` does for the owner guard) and `actorMCPScope`,
+`holdsAllMCP` and `TokenHoldsEverything` do not read it as unrestricted;
+`GetEffectivePrivileges` skips it via `isLegacyWildcardRow`; and the
+audit renderers (`mcpPrivilegeAuditName`, `groupMCPPrivilegesTx`) name it
+`mcpLegacyWildcardName`. `RevokeMCPPrivilegeByName(g, "*")` also removes
+a grant of it and records `legacy_privilege_id`. Pinned by
+`TestLegacyWildcardTokenScopeEffectiveAccess` and the other tests in
+`store_migrate_wildcard_test.go`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing

@@ -145,6 +145,11 @@ func tokenMCPScopeIDsTx(tx *sql.Tx, tokenID int64) ([]int64, error) {
 // audit log, matching what GetTokenMCPScope returns to callers.
 const mcpWildcardIdentifier = "*"
 
+// mcpLegacyWildcardName is how the audit log renders a grant of a
+// legacy privilege row named "*", so that it cannot read as the
+// wildcard.
+const mcpLegacyWildcardName = "* (legacy row)"
+
 // tokenMCPScopeNamesTx reads a token's MCP privilege scope as privilege
 // identifiers, in identifier order. The wildcard sentinel is rendered
 // as "*", matching what GetTokenMCPScope returns.

@@ -234,9 +234,18 @@ func groupAuditName(tx *sql.Tx, groupID int64) string {
 	return name
 }
 
+// isLegacyWildcardRow reports whether priv is a registered row named
+// "*", left by a release that did not reserve the name. Only the
+// sentinel MCPPrivilegeIDWildcard is the wildcard; such a row confers
+// nothing.
+func isLegacyWildcardRow(priv *MCPPrivilege) bool {
+	return priv.Identifier == mcpWildcardIdentifier && priv.ID != MCPPrivilegeIDWildcard
+}
+
 // mcpPrivilegeAuditName renders a privilege identifier for the audit
 // details: "*" for the wildcard sentinel, the registered identifier
-// otherwise, and the empty string when the id is not registered.
+// otherwise, and the empty string when the id is not registered. A
+// legacy row named "*" is rendered as mcpLegacyWildcardName.
 func mcpPrivilegeAuditName(tx *sql.Tx, privilegeID int64) string {
 	if privilegeID == MCPPrivilegeIDWildcard {
 		return "*"
@@ -248,6 +257,9 @@ func mcpPrivilegeAuditName(tx *sql.Tx, privilegeID int64) string {
 		privilegeID).Scan(&identifier)
 	if err != nil {
 		return ""
+	}
+	if identifier == mcpWildcardIdentifier {
+		return mcpLegacyWildcardName
 	}
 
 	return identifier
@@ -499,9 +511,24 @@ func (s *AuthStore) revokeMCPPrivilegeByName(actor Actor, groupID int64,
 
 	var result sql.Result
 	privilegeID := MCPPrivilegeIDWildcard
+	details := map[string]any{"privilege_name": identifier}
 	if identifier == "*" {
-		// A grant of a legacy row named "*" is listed as "*" too, so
-		// it goes with the wildcard grant.
+		// A grant of a legacy row named "*" confers nothing and no
+		// listing shows it, so it goes with the wildcard grant, and
+		// the audit event names the row it removed.
+		var legacyID int64
+		scanErr := tx.QueryRow(
+			`SELECT gmp.privilege_identifier_id FROM group_mcp_privileges gmp
+             JOIN mcp_privilege_identifiers mpi ON mpi.id = gmp.privilege_identifier_id
+             WHERE gmp.group_id = ? AND mpi.identifier = ?`,
+			groupID, mcpWildcardIdentifier).Scan(&legacyID)
+		switch {
+		case scanErr == nil:
+			details["legacy_privilege_id"] = legacyID
+		case !errors.Is(scanErr, sql.ErrNoRows):
+			err = fmt.Errorf("failed to revoke MCP privilege: %w", scanErr)
+			return err
+		}
 		result, err = tx.Exec(
 			`DELETE FROM group_mcp_privileges
              WHERE group_id = ?
@@ -539,11 +566,9 @@ func (s *AuthStore) revokeMCPPrivilegeByName(actor Actor, groupID int64,
 		return err
 	}
 
+	details["privilege_id"] = privilegeID
 	if err = s.recordAudit(tx, newEvent(actor, auditActionPrivilegeMCPRevoke,
-		auditTargetGroup, &groupID, target.targetName, map[string]any{
-			"privilege_id":   privilegeID,
-			"privilege_name": identifier,
-		})); err != nil {
+		auditTargetGroup, &groupID, target.targetName, details)); err != nil {
 		return fmt.Errorf("failed to revoke MCP privilege: %w", err)
 	}
 
@@ -770,9 +795,9 @@ func (s *AuthStore) ListGroupMCPPrivileges(groupID int64) ([]*MCPPrivilege, erro
 		`SELECT mpi.id, mpi.identifier, mpi.item_type, mpi.description, mpi.is_public, mpi.created_at
          FROM mcp_privilege_identifiers mpi
          JOIN group_mcp_privileges gmp ON mpi.id = gmp.privilege_identifier_id
-         WHERE gmp.group_id = ?
+         WHERE gmp.group_id = ? AND mpi.identifier <> ?
          ORDER BY mpi.item_type, mpi.identifier`,
-		groupID,
+		groupID, mcpWildcardIdentifier,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list group MCP privileges: %w", err)
@@ -1464,10 +1489,11 @@ func (s *AuthStore) GetGroupEffectiveMCPPrivileges(groupID int64) ([]string, err
         FROM mcp_privilege_identifiers mpi
         JOIN group_mcp_privileges gmp ON mpi.id = gmp.privilege_identifier_id
         JOIN ancestor_groups ag ON gmp.group_id = ag.group_id
+        WHERE mpi.identifier <> ?
         ORDER BY mpi.identifier
     `
 
-	rows, err := s.db.Query(query, groupID)
+	rows, err := s.db.Query(query, groupID, mcpWildcardIdentifier)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get group effective MCP privileges: %w", err)
 	}

@@ -373,8 +373,6 @@ func TestMigrateV6ToV7Errors(t *testing.T) {
 		{"wildcard insert", false, refuse("INSERT", "group_mcp_privileges"), "grant wildcard to group"},
 		{"grant removal", false, refuse("DELETE", "group_mcp_privileges"), "remove individual MCP privileges"},
 		{"audit insert", false, refuse("INSERT", "audit_events"), "audit wildcard conversion"},
-		{"token scope listing", true, drop("token_mcp_scope"), "list token scopes naming legacy wildcard"},
-		{"identifier delete", true, refuse("DELETE", "mcp_privilege_identifiers"), "delete legacy wildcard"},
 		{"version clear", true, refuse("DELETE", "schema_version"), "clear schema version"},
 	}
 	for _, tt := range tests {
@@ -573,6 +571,9 @@ func TestLegacyWildcardTokenScopeEffectiveAccess(t *testing.T) {
 			if got := f.checker.TokenHoldsEverything(ctx); got != tt.holdsAll {
 				t.Errorf("TokenHoldsEverything (superuser promotion) = %v, want %v", got, tt.holdsAll)
 			}
+			if eff := f.checker.GetEffectivePrivileges(ctx); eff.MCPPrivileges["*"] && !tt.holdsAll {
+				t.Errorf("GetEffectivePrivileges reports * for %v", eff.MCPPrivileges)
+			}
 		})
 	}
 }
@@ -587,4 +588,300 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestPruneLegacyWildcardRowErrors covers the cleanup's failure paths.
+func TestPruneLegacyWildcardRowErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		sabotage func(*testing.T, *AuthStore)
+		want     string
+	}{
+		{"store closed", func(t *testing.T, s *AuthStore) { s.db.Close() }, "begin legacy wildcard cleanup"},
+		{"identifier lookup", func(t *testing.T, s *AuthStore) {
+			dropAuthTable(t, s.db, "mcp_privilege_identifiers")
+		}, "look up legacy wildcard"},
+		{"group count", func(t *testing.T, s *AuthStore) {
+			dropAuthTable(t, s.db, "group_mcp_privileges")
+		}, "count group grants of legacy wildcard"},
+		{"token listing", func(t *testing.T, s *AuthStore) {
+			dropAuthTable(t, s.db, "token_mcp_scope")
+		}, "list token scopes naming legacy wildcard"},
+		{"identifier delete", func(t *testing.T, s *AuthStore) {
+			execAll(t, s, `CREATE TRIGGER refuse_delete BEFORE DELETE ON mcp_privilege_identifiers
+                BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+		}, "delete legacy wildcard"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, cleanup := createTestAuthStoreForPrivileges(t)
+			defer cleanup()
+
+			execAll(t, store,
+				`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`)
+			tt.sabotage(t, store)
+
+			err := store.pruneLegacyWildcardRow()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestPruneLegacyWildcardRowOnEveryOpen checks a kept legacy row is
+// reported on each open, naming the token with a bounded annotation,
+// and is deleted on the first open after the last reference goes.
+func TestPruneLegacyWildcardRowOnEveryOpen(t *testing.T) {
+	f := newLegacyWildcardFixture(t, true)
+	long := strings.Repeat("a", 200)
+	store := openAuthStoreAt(t, f.dir)
+	execAll(t, store, "UPDATE tokens SET annotation = '"+long+"'")
+	store.Close()
+
+	logged := captureLog(t)
+	store = openAuthStoreAt(t, f.dir)
+	named := fmt.Sprintf("token %d (owner \"member\", annotation %q)", f.tokenID, long[:maxLoggedAnnotation])
+	if !strings.Contains(logged.String(), named) {
+		t.Errorf("second open did not log %q:\n%s", named, logged)
+	}
+	if strings.Contains(logged.String(), long) {
+		t.Error("log holds the whole annotation")
+	}
+	if n := queryInt(t, store, "SELECT COUNT(*) FROM mcp_privilege_identifiers WHERE identifier = '*'"); n != 1 {
+		t.Errorf("legacy row count = %d, want it kept", n)
+	}
+	execAll(t, store, "DELETE FROM token_mcp_scope WHERE privilege_identifier_id <> 0")
+	store.Close()
+
+	logged.Reset()
+	store = openAuthStoreAt(t, f.dir)
+	defer store.Close()
+	if n := queryInt(t, store, "SELECT COUNT(*) FROM mcp_privilege_identifiers WHERE identifier = '*'"); n != 0 {
+		t.Errorf("legacy row count = %d, want it deleted", n)
+	}
+	if strings.Contains(logged.String(), "legacy MCP privilege") {
+		t.Errorf("open after cleanup still warned:\n%s", logged)
+	}
+}
+
+// TestLegacyWildcardRowInGroupReaders checks every group reader treats
+// only the sentinel as the wildcard: the listings leave a legacy grant
+// out and the audit renderings name it as the legacy row.
+func TestLegacyWildcardRowInGroupReaders(t *testing.T) {
+	store, cleanup := createTestAuthStoreForPrivileges(t)
+	defer cleanup()
+
+	toolA, err := store.RegisterMCPPrivilege("tool_a", MCPPrivilegeTypeTool, "A", false)
+	if err != nil {
+		t.Fatalf("register tool_a: %v", err)
+	}
+	groupID, err := store.CreateGroup("ops", "")
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	child, err := store.CreateGroup("child", "")
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	if err := store.AddGroupToGroup(groupID, child); err != nil {
+		t.Fatalf("nest group: %v", err)
+	}
+	res, err := store.db.Exec(
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`)
+	if err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	legacyID, _ := res.LastInsertId()
+	for _, id := range []int64{toolA, legacyID} {
+		if err := store.GrantMCPPrivilege(groupID, id); err != nil {
+			t.Fatalf("grant %d: %v", id, err)
+		}
+	}
+
+	var granted string
+	if err := store.db.QueryRow(
+		`SELECT json_extract(details, '$.privilege_name') FROM audit_events
+         WHERE action = ? ORDER BY id DESC LIMIT 1`, auditActionPrivilegeMCPGrant).Scan(&granted); err != nil ||
+		granted != mcpLegacyWildcardName {
+		t.Errorf("grant audit name = %q, %v; want %q", granted, err, mcpLegacyWildcardName)
+	}
+
+	listed, err := store.ListGroupMCPPrivileges(groupID)
+	if err != nil || len(listed) != 1 || listed[0].Identifier != "tool_a" {
+		t.Errorf("ListGroupMCPPrivileges = %v, %v; want only tool_a", listed, err)
+	}
+	for _, g := range []int64{groupID, child} {
+		names, err := store.GetGroupEffectiveMCPPrivileges(g)
+		if err != nil || !equalStrings(names, []string{"tool_a"}) {
+			t.Errorf("GetGroupEffectiveMCPPrivileges(%d) = %v, %v; want [tool_a]", g, names, err)
+		}
+	}
+
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	snapshot, err := groupMCPPrivilegesTx(tx, groupID)
+	//nolint:errcheck // Read-only transaction.
+	tx.Rollback()
+	want := []string{mcpLegacyWildcardName, "tool_a"}
+	sort.Strings(want)
+	if err != nil || !equalStrings(snapshot, want) {
+		t.Errorf("groupMCPPrivilegesTx = %v, %v; want %v", snapshot, err, want)
+	}
+}
+
+// TestRevokeWildcardAuditsLegacyGrant checks revoking "*" names the
+// legacy row it removed in the audit event.
+func TestRevokeWildcardAuditsLegacyGrant(t *testing.T) {
+	store, cleanup := createTestAuthStoreForPrivileges(t)
+	defer cleanup()
+
+	groupID, err := store.CreateGroup("ops", "")
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	res, err := store.db.Exec(
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`)
+	if err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	legacyID, _ := res.LastInsertId()
+	if err := store.GrantMCPPrivilege(groupID, legacyID); err != nil {
+		t.Fatalf("grant legacy row: %v", err)
+	}
+	if err := store.RevokeMCPPrivilegeByName(groupID, "*"); err != nil {
+		t.Fatalf("revoke *: %v", err)
+	}
+	var recorded int64
+	if err := store.db.QueryRow(
+		`SELECT json_extract(details, '$.legacy_privilege_id') FROM audit_events
+         WHERE action = ? ORDER BY id DESC LIMIT 1`, auditActionPrivilegeMCPRevoke).Scan(&recorded); err != nil ||
+		recorded != legacyID {
+		t.Errorf("revoke audit legacy_privilege_id = %d, %v; want %d", recorded, err, legacyID)
+	}
+
+	t.Run("lookup failure", func(t *testing.T) {
+		if err := store.GrantMCPPrivilege(groupID, legacyID); err != nil {
+			t.Fatalf("grant legacy row: %v", err)
+		}
+		execAll(t, store, "ALTER TABLE mcp_privilege_identifiers RENAME TO mpi_gone")
+		defer execAll(t, store, "ALTER TABLE mpi_gone RENAME TO mcp_privilege_identifiers")
+		if err := store.RevokeMCPPrivilegeByName(groupID, "*"); err == nil {
+			t.Error("revoke succeeded without the identifier table")
+		}
+	})
+}
+
+// TestLegacyWildcardScopedTokenOwnerGuard checks the owner rule reads a
+// token scoped only to the legacy row as restricted to nothing, not as
+// unrestricted, so a non-owner cannot widen it by calling the change a
+// narrowing.
+func TestLegacyWildcardScopedTokenOwnerGuard(t *testing.T) {
+	f, cleanup := newOwnerGuardFixture(t)
+	defer cleanup()
+
+	execAll(t, f.store,
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`,
+		"DELETE FROM token_mcp_scope")
+	if _, err := f.store.db.Exec(
+		`INSERT INTO token_mcp_scope (token_id, privilege_identifier_id)
+         SELECT ?, id FROM mcp_privilege_identifiers WHERE identifier = '*'`, f.tokenID); err != nil {
+		t.Fatalf("scope token to legacy row: %v", err)
+	}
+
+	checker := NewRBACChecker(f.store)
+	stored, found, err := checker.loadStoredTokenScope(f.tokenID)
+	if err != nil || !found || !stored.mcpRestricted || len(stored.mcp) != 0 {
+		t.Fatalf("loadStoredTokenScope = %+v, %v, %v; want restricted to nothing", stored, found, err)
+	}
+	tx, err := f.store.db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	inTx, err := storedTokenScopeTx(tx, f.tokenID)
+	//nolint:errcheck // Read-only transaction.
+	tx.Rollback()
+	if err != nil || !inTx.mcpRestricted || len(inTx.mcp) != 0 {
+		t.Fatalf("storedTokenScopeTx = %+v, %v; want restricted to nothing", inTx, err)
+	}
+
+	// other holds manage_token_scopes through a session; the handler
+	// judges a session's change as allowed and leaves the owner rule to
+	// the store.
+	ctx := context.WithValue(context.Background(), UserIDContextKey, f.otherID)
+	for _, mcp := range [][]string{{"tool_a"}, {"*"}} {
+		change := restrictedChange()
+		change.MCPPrivileges = mcp
+		allowed, judged, err := checker.JudgeTokenScopeChange(ctx, f.tokenID, change)
+		if err != nil || !allowed {
+			t.Fatalf("JudgeTokenScopeChange(%v) = %v, %v", mcp, allowed, err)
+		}
+		err = f.store.AsActor(systemActor).SetTokenScope(f.tokenID, change, true,
+			TokensOwnedBy(f.otherID), judged)
+		if !errors.Is(err, ErrTokenNotOwned) {
+			t.Errorf("SetTokenScope(%v) by non-owner = %v, want ErrTokenNotOwned", mcp, err)
+		}
+	}
+}
+
+// TestLegacyWildcardTokenScopeEffectivePrivileges checks the reported
+// effective privileges of a non-superuser's token scoped to tool_a and
+// the legacy row hold tool_a alone, though the owner holds the wildcard.
+func TestLegacyWildcardTokenScopeEffectivePrivileges(t *testing.T) {
+	f := newLegacyWildcardFixture(t, true)
+	store := openAuthStoreAt(t, f.dir)
+	defer store.Close()
+
+	ctx := context.WithValue(context.Background(), UserIDContextKey, f.memberID)
+	ctx = context.WithValue(ctx, IsAPITokenContextKey, true)
+	ctx = context.WithValue(ctx, TokenIDContextKey, f.tokenID)
+	got := NewRBACChecker(store).GetEffectivePrivileges(ctx)
+	if len(got.MCPPrivileges) != 1 || !got.MCPPrivileges["tool_a"] {
+		t.Errorf("effective MCP privileges = %v, want only tool_a", got.MCPPrivileges)
+	}
+}
+
+// TestListGroupMCPPrivilegesScanError checks a row that cannot be read
+// is reported rather than skipped.
+func TestListGroupMCPPrivilegesScanError(t *testing.T) {
+	store, cleanup := createTestAuthStoreForPrivileges(t)
+	defer cleanup()
+
+	groupID, err := store.CreateGroup("ops", "")
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	execAll(t, store,
+		`INSERT INTO mcp_privilege_identifiers (identifier, item_type, created_at)
+         VALUES ('tool_x', 'tool', 'not a time')`)
+	if _, err := store.db.Exec(
+		`INSERT INTO group_mcp_privileges (group_id, privilege_identifier_id)
+         SELECT ?, id FROM mcp_privilege_identifiers WHERE identifier = 'tool_x'`,
+		groupID); err != nil {
+		t.Fatalf("seed grant: %v", err)
+	}
+	if _, err := store.ListGroupMCPPrivileges(groupID); err == nil ||
+		!strings.Contains(err.Error(), "failed to scan privilege") {
+		t.Errorf("err = %v, want a scan failure", err)
+	}
+}
+
+// TestInitSchemaReportsSchemaCreationFailure checks a database that
+// cannot take the schema is refused, naming the step.
+func TestInitSchemaReportsSchemaCreationFailure(t *testing.T) {
+	store, cleanup := createTestAuthStoreForPrivileges(t)
+	defer cleanup()
+
+	// The index statement in the schema then names a column that no
+	// longer exists.
+	execAll(t, store,
+		"DELETE FROM schema_version",
+		"DROP INDEX idx_mcp_privileges_type",
+		"ALTER TABLE mcp_privilege_identifiers RENAME COLUMN item_type TO kind")
+	if err := store.initSchema(); err == nil ||
+		!strings.Contains(err.Error(), "failed to create schema") {
+		t.Errorf("err = %v, want the schema creation failure", err)
+	}
 }

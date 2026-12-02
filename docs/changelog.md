@@ -209,7 +209,7 @@ project adheres to
   upgrade keeps the group's access, records an audit event for each
   group it changes, and deletes the privilege unless a token scope
   still names it, in which case it logs a warning naming each such
-  token. Revoking `*` now also removes any such grant, and a token
+  token on every start and deletes it once none does. Revoking `*` now also removes any such grant, and a token
   scope naming the privilege no longer counts as `All MCP Privileges`
   when the server decides what the token may grant.
 

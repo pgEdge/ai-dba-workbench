@@ -530,10 +530,10 @@ llm:
   # analysis features.
   # reasoning_effort: "medium"
 
-  # Prompt caching: "auto" has Anthropic cache the tool list, the
-  # system prompt and the conversation, so each step of an Ask Ellie
-  # tool loop reads them from the cache; "off" (the default) never
-  # writes to the cache. OpenAI and Gemini cache automatically.
+  # Prompt caching: "auto" (the default) has Anthropic cache the tool
+  # list, the system prompt and the conversation, so each step of an
+  # Ask Ellie tool loop reads them from the cache; "off" never writes
+  # to the cache. OpenAI and Gemini cache automatically.
   # prompt_caching: "auto"
 
   # Extra fields added to the JSON body of each chat request the openai

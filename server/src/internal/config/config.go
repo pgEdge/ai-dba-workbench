@@ -695,6 +695,7 @@ type LLMConfig struct {
 	// RequestSettings carries reasoning_effort, prompt_caching and
 	// extra_body, which sit directly under llm and apply to the chat
 	// proxy and the analysis clients alike. Validated by validateConfig.
+	// prompt_caching defaults to DefaultLLMPromptCaching.
 	RequestSettings llmsettings.Settings `yaml:",inline"`
 
 	// RateLimit caps how often each user may trigger LLM generations
@@ -772,6 +773,11 @@ func (c OverviewRateLimitConfig) RefreshIntervalSeconds() int {
 // DefaultLLMTemperature is the sampling temperature used when
 // llm.temperature is not configured.
 const DefaultLLMTemperature = 0.7
+
+// DefaultLLMPromptCaching is the llm.prompt_caching value used when the
+// setting is not configured. Only Anthropic acts on it; an explicit off
+// disables caching.
+const DefaultLLMPromptCaching = "auto"
 
 // Temperature returns the effective LLM sampling temperature,
 // defaulting to DefaultLLMTemperature when the setting was not
@@ -1071,6 +1077,7 @@ func defaultConfig() *Config {
 			MaxIterations:   50,                       // Default max agentic loop iterations
 			TemperaturePtr:  float64Ptr(DefaultLLMTemperature),
 			TimeoutSeconds:  120, // Default HTTP client timeout in seconds
+			RequestSettings: llmsettings.Settings{PromptCaching: DefaultLLMPromptCaching},
 		},
 		Knowledgebase: KnowledgebaseConfig{
 			Enabled:               false,                                     // Disabled by default (opt-in)

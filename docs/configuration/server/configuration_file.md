@@ -560,7 +560,7 @@ database analysis. The following table describes the LLM proxy options:
 | `openai_base_url` | string | `https://api.openai.com/v1` | OpenAI base URL |
 | `gemini_base_url` | string | `https://generativelanguage.googleapis.com` | Gemini base URL |
 | `reasoning_effort` | string | | Reasoning effort level |
-| `prompt_caching` | string | | Prompt caching mode |
+| `prompt_caching` | string | `auto` | Prompt caching mode |
 | `extra_body` | mapping | | Extra request body fields (OpenAI only) |
 | `custom_headers` | mapping | | Headers sent to every provider |
 | `custom_headers_files` | mapping | | Header names mapped to secret files |
@@ -700,14 +700,15 @@ budget.
 ### Using the `prompt_caching` Property
 
 The `prompt_caching` option accepts `auto` or `off`; an unset value means
-`off`. With `auto`, Anthropic caches the tool list, the system prompt, and the
+`auto`. With `auto`, Anthropic caches the tool list, the system prompt, and the
 conversation so far, so each step of an Ask Ellie tool loop reads the unchanged
 part of the prompt from the cache instead of paying the full input rate for the
 part again. OpenAI and Gemini cache prompts automatically, so the option makes
 no difference for those providers; Ollama ignores the option.
 
 Anthropic charges more than the normal input rate to write a prompt to the
-cache, so leave the option off when requests rarely repeat a prompt.
+cache, so set the option to `off` to disable caching when requests rarely
+repeat a prompt.
 
 ### Using the `extra_body` Property
 

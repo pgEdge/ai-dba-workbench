@@ -63,10 +63,22 @@ func parseLimitOffset(args map[string]any) (limit int, offset int) {
 }
 
 // isShowStatement reports whether sqlQuery is a SHOW, which returns
-// rows but is a syntax error with a LIMIT or OFFSET clause, so callers
-// page it with readCapWithOffset and skipRows instead.
+// rows but is a syntax error with a LIMIT or OFFSET clause.
 func isShowStatement(sqlQuery string) bool {
 	return sqllex.FirstKeyword(sqlQuery) == "SHOW"
+}
+
+// isExplainStatement reports whether sqlQuery is an EXPLAIN. A LIMIT
+// appended to one would limit the statement it explains, changing the
+// plan, rather than the plan's rows.
+func isExplainStatement(sqlQuery string) bool {
+	return sqllex.FirstKeyword(sqlQuery) == "EXPLAIN"
+}
+
+// isPagedInGo reports whether sqlQuery is paged with readCapWithOffset
+// and skipRows rather than an injected LIMIT and OFFSET.
+func isPagedInGo(sqlQuery string) bool {
+	return isShowStatement(sqlQuery) || isExplainStatement(sqlQuery)
 }
 
 // readCapWithOffset is the row cap for a statement paged in Go: the
@@ -88,12 +100,13 @@ func skipRows(rows [][]any, offset int) [][]any {
 }
 
 // injectLimitOffset appends LIMIT and OFFSET clauses to sqlQuery when
-// the query is a SELECT-like statement other than SHOW and does not
-// already contain them. Other statements are returned unchanged,
-// because LIMIT/OFFSET is not valid SQL for them. The injected LIMIT is
-// limit+1 so the caller can detect whether additional rows exist.
+// the query is a SELECT-like statement that isPagedInGo does not claim
+// and does not already contain them. Other statements are returned
+// unchanged, because LIMIT/OFFSET is not valid SQL for them or, for
+// EXPLAIN, would change the statement explained. The injected LIMIT is limit+1 so the
+// caller can detect whether additional rows exist.
 func injectLimitOffset(sqlQuery string, limit, offset int) (modified string, hadLimit, hadOffset bool) {
-	if !isSelectQuery(sqlQuery) || isShowStatement(sqlQuery) {
+	if !isSelectQuery(sqlQuery) || isPagedInGo(sqlQuery) {
 		return sqlQuery, false, false
 	}
 

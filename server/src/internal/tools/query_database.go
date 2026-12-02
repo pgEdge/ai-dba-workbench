@@ -17,6 +17,7 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
+	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
 
 // queryDatabaseReadOnlyError is returned for a statement that does not
@@ -116,7 +117,7 @@ count_rows for a total.
 					},
 					"limit": map[string]any{
 						"type":        "integer",
-						"description": "Maximum number of rows to return (default: 100, max: 1000). Output also stops at 20,000 characters, whichever comes first.",
+						"description": "Maximum number of rows to return (default: 100, max: 1000). Output also stops at 20,000 characters, whichever comes first. An EXPLAIN statement is run unchanged and its output rows are paged.",
 						"default":     100,
 						"minimum":     1,
 						"maximum":     1000,
@@ -173,9 +174,10 @@ count_rows for a total.
 			limit, offset := parseLimitOffset(args)
 			sqlQuery, _, ownOffset := injectLimitOffset(sqlQuery, limit, offset)
 
-			// SHOW cannot take a LIMIT, so it is paged here: read up to
-			// the end of the page, then skip to it.
-			pagedInGo := isShowStatement(sqlQuery)
+			// SHOW cannot take a LIMIT, and one appended to EXPLAIN would
+			// change the plan, so both are paged here: read up to the end
+			// of the page, then skip to it.
+			pagedInGo := isPagedInGo(sqlQuery)
 			readCap := limit
 			if pagedInGo {
 				readCap = readCapWithOffset(limit, offset)
@@ -186,6 +188,7 @@ count_rows for a total.
 			}
 			if pagedInGo {
 				qr.Rows = skipRows(qr.Rows, offset)
+				qr.ResultsTSV = tsv.FormatResults(qr.ColumnNames, qr.Rows)
 			}
 
 			var sb strings.Builder

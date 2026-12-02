@@ -1,0 +1,102 @@
+/*-------------------------------------------------------------------------
+ *
+ * pgEdge AI DBA Workbench
+ *
+ * Copyright (c) 2025 - 2026, pgEdge, Inc.
+ * This software is released under The PostgreSQL License
+ *
+ *-------------------------------------------------------------------------
+ */
+package tools
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+func TestIsExplainStatement(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"EXPLAIN SELECT 1":              true,
+		"  /* c */ explain (ANALYZE) x": true,
+		"SELECT 'EXPLAIN'":              false,
+		"EXPLAINX":                      false,
+		"":                              false,
+	} {
+		if got := isExplainStatement(sql); got != want {
+			t.Errorf("isExplainStatement(%q) = %v, want %v", sql, got, want)
+		}
+	}
+}
+
+// TestQueryDatabaseExplainsUnmodifiedQueryIntegration checks that
+// query_database explains the caller's statement as written: a plan
+// that depends on a LIMIT shows no Limit node when the query has none,
+// for both EXPLAIN and EXPLAIN ANALYZE, and the plan's rows are paged
+// by limit and offset.
+func TestQueryDatabaseExplainsUnmodifiedQueryIntegration(t *testing.T) {
+	client, _ := newQueryDatabaseTestClient(t, true)
+
+	run := func(t *testing.T, args map[string]any) string {
+		t.Helper()
+		args["__context"] = context.Background()
+		resp, text := runQueryDatabase(t, client, args)
+		if resp.IsError {
+			t.Fatalf("unexpected error: %q", text)
+		}
+		return text
+	}
+
+	const query = "SELECT g FROM generate_series(1, 100000) AS g ORDER BY g DESC"
+	for _, prefix := range []string{"EXPLAIN ", "EXPLAIN ANALYZE "} {
+		t.Run(prefix+"without a LIMIT", func(t *testing.T) {
+			text := run(t, map[string]any{"query": prefix + query, "limit": 50})
+			if strings.Contains(text, "Limit") {
+				t.Errorf("plan has a Limit node the query does not: %q", text)
+			}
+			if !strings.Contains(text, "Sort") {
+				t.Errorf("expected a Sort node: %q", text)
+			}
+			if strings.Contains(text, "\nLIMIT") || strings.Contains(text, "\nOFFSET") {
+				t.Errorf("the statement shown was modified: %q", text)
+			}
+		})
+
+		t.Run(prefix+"with the caller's LIMIT", func(t *testing.T) {
+			text := run(t, map[string]any{"query": prefix + query + " LIMIT 5"})
+			if !strings.Contains(text, "Limit") {
+				t.Errorf("expected the caller's Limit node: %q", text)
+			}
+		})
+	}
+
+	t.Run("plan rows are paged", func(t *testing.T) {
+		full := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query})
+		if !strings.Contains(full, "Results (") || strings.Contains(full, "more available") {
+			t.Fatalf("expected the whole plan on one page: %q", full)
+		}
+
+		first := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query, "limit": 1})
+		if !strings.Contains(first, "Results (1 rows shown, more available - use offset=1") {
+			t.Errorf("expected a truncated first page: %q", first)
+		}
+
+		second := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query,
+			"limit": 1, "offset": 1})
+		if !strings.Contains(second, "Results (rows 2-2") {
+			t.Errorf("expected the second plan row: %q", second)
+		}
+		line := func(text string) string {
+			lines := strings.Split(strings.TrimSpace(text), "\n")
+			return lines[len(lines)-1]
+		}
+		if line(first) == line(second) {
+			t.Errorf("pages repeat the same row %q", line(first))
+		}
+
+		beyond := run(t, map[string]any{"query": "EXPLAIN " + query, "offset": 1000})
+		if !strings.HasSuffix(beyond, "Results (rows 1001-1000):\nQUERY PLAN") {
+			t.Errorf("expected no plan rows past the end: %q", beyond)
+		}
+	})
+}

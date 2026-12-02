@@ -73,11 +73,11 @@ func TestInjectLimitOffset_SelectQueries(t *testing.T) {
 			wantHadLimit: false,
 		},
 		{
-			name:         "explain gets limit",
-			query:        "EXPLAIN SELECT * FROM users",
+			name:         "explain is left unchanged",
+			query:        "-- plan\nEXPLAIN ANALYZE SELECT * FROM users",
 			limit:        100,
-			offset:       0,
-			wantModified: "EXPLAIN SELECT * FROM users\nLIMIT 101",
+			offset:       20,
+			wantModified: "-- plan\nEXPLAIN ANALYZE SELECT * FROM users",
 			wantHadLimit: false,
 		},
 		{

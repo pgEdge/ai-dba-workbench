@@ -228,6 +228,11 @@ project adheres to
   kept failing or the step limit. The reply showed only the error; it
   now shows the earlier text followed by the error.
 
+- Explain the statement as written in the `query_database` MCP tool.
+  The tool appended its `LIMIT` and `OFFSET` to an `EXPLAIN` statement,
+  which limited the statement being explained and so changed its plan;
+  it now pages the rows of the `EXPLAIN` output instead.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

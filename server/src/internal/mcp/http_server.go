@@ -386,7 +386,7 @@ func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSON
 	case "tools/call":
 		return s.handleToolCallHTTP(ctx, req)
 	case "resources/list":
-		return s.handleResourcesListHTTP(req)
+		return s.handleResourcesListHTTP(ctx, req)
 	case "resources/read":
 		return s.handleResourceReadHTTP(ctx, req)
 	case "prompts/list":
@@ -453,12 +453,12 @@ func (s *Server) handleToolCallHTTP(ctx context.Context, req JSONRPCRequest) JSO
 	}
 }
 
-func (s *Server) handleResourcesListHTTP(req JSONRPCRequest) JSONRPCResponse {
+func (s *Server) handleResourcesListHTTP(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
 	if s.resources == nil {
 		return createErrorResponse(req.ID, -32603, "Resources not available", nil)
 	}
 
-	resources := s.resources.List()
+	resources := s.listResources(ctx)
 	result := ResourcesListResult{Resources: resources}
 
 	return JSONRPCResponse{

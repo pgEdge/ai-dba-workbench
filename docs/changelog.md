@@ -115,6 +115,11 @@ project adheres to
   group grants, the `*` wildcard, superuser status and API token MCP
   scopes.
 
+- List only the resources the caller may read from the MCP endpoint's
+  `resources/list` and from the `read_resource` tool's `list` option.
+  Both listed every resource to every authenticated user and token,
+  while reading one was refused without the matching privilege.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

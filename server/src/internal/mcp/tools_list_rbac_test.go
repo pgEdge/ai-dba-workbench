@@ -29,6 +29,7 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/config"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
+	"github.com/pgedge/ai-workbench/server/internal/prompts"
 	"github.com/pgedge/ai-workbench/server/internal/resources"
 	"github.com/pgedge/ai-workbench/server/internal/tools"
 	"golang.org/x/crypto/bcrypt"
@@ -41,10 +42,11 @@ const rbacTestPassword = "Password1234"
 // read from its source instead of being copied here and drifting.
 const privilegesSource = "../../cmd/mcp-server/privileges.go"
 
-// productionPublicTools returns the tools registerMCPPrivileges
-// registers as public: each {identifier, "tool", description, true}
-// entry of its privilege table.
-func productionPublicTools(t *testing.T) map[string]bool {
+// productionPrivileges returns the items of kind ("tool", "resource"
+// or "prompt") that registerMCPPrivileges registers, each mapped to
+// whether it is public: the {identifier, kind, description, public}
+// entries of its privilege table.
+func productionPrivileges(t *testing.T, kind string) map[string]bool {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), privilegesSource, nil, 0)
 	if err != nil {
@@ -60,25 +62,38 @@ func productionPublicTools(t *testing.T) map[string]bool {
 		t.Fatalf("registerMCPPrivileges not found in %s", privilegesSource)
 	}
 
-	public := map[string]bool{}
+	items := map[string]bool{}
 	ast.Inspect(fn, func(n ast.Node) bool {
 		lit, ok := n.(*ast.CompositeLit)
 		if !ok || len(lit.Elts) != 4 {
 			return true
 		}
 		ident, isIdent := lit.Elts[0].(*ast.BasicLit)
-		kind, isKind := lit.Elts[1].(*ast.BasicLit)
+		itemKind, isKind := lit.Elts[1].(*ast.BasicLit)
 		flag, isFlag := lit.Elts[3].(*ast.Ident)
-		if !isIdent || !isKind || !isFlag || kind.Value != `"tool"` || flag.Name != "true" {
+		if !isIdent || !isKind || !isFlag || itemKind.Value != strconv.Quote(kind) {
 			return true
 		}
 		name, err := strconv.Unquote(ident.Value)
 		if err != nil {
 			t.Fatalf("unquote %s: %v", ident.Value, err)
 		}
-		public[name] = true
+		items[name] = flag.Name == "true"
 		return true
 	})
+	return items
+}
+
+// productionPublicTools returns the tools registerMCPPrivileges
+// registers as public.
+func productionPublicTools(t *testing.T) map[string]bool {
+	t.Helper()
+	public := map[string]bool{}
+	for name, isPublic := range productionPrivileges(t, "tool") {
+		if isPublic {
+			public[name] = true
+		}
+	}
 	if len(public) == 0 {
 		t.Fatalf("no public tool found in registerMCPPrivileges; has its table changed shape?")
 	}
@@ -109,15 +124,21 @@ func (p recoveringProvider) Execute(ctx context.Context, name string,
 }
 
 type rbacFixture struct {
-	store   *auth.AuthStore
-	handler http.Handler
-	all     []string
-	public  map[string]bool
+	store     *auth.AuthStore
+	handler   http.Handler
+	all       []string
+	public    map[string]bool
+	resources []string // every resource registerMCPPrivileges registers
+	prompts   []string // every prompt in the fixture's prompt registry
 }
 
+// rbacProbePrompt is the fixture's one prompt. The server registers
+// none, so prompts/list and prompts/get are exercised against this.
+const rbacProbePrompt = "rbac_probe"
+
 // newRBACFixture serves /mcp/v1 behind the real auth middleware with
-// every tool the provider can register, each with a privilege
-// registered as the server registers them.
+// every tool and resource the providers can register, each with a
+// privilege registered as the server registers them, and one prompt.
 func newRBACFixture(t *testing.T) *rbacFixture {
 	t.Helper()
 	store, err := auth.NewAuthStore(t.TempDir(), 0, 0, auth.AuditKeyForTesting())
@@ -153,7 +174,27 @@ func newRBACFixture(t *testing.T) *rbacFixture {
 	}
 	slices.Sort(f.all)
 
+	for uri, isPublic := range productionPrivileges(t, auth.MCPPrivilegeTypeResource) {
+		f.resources = append(f.resources, uri)
+		if _, err := store.RegisterMCPPrivilege(uri, auth.MCPPrivilegeTypeResource,
+			uri, isPublic); err != nil {
+			t.Fatalf("RegisterMCPPrivilege %q: %v", uri, err)
+		}
+	}
+	slices.Sort(f.resources)
+
+	promptReg := prompts.NewRegistry()
+	promptReg.Register(rbacProbePrompt, prompts.Prompt{
+		Definition: mcp.Prompt{Name: rbacProbePrompt},
+		Handler: func(map[string]string) mcp.PromptResult {
+			return mcp.PromptResult{Messages: []mcp.PromptMessage{}}
+		},
+	})
+	f.prompts = []string{rbacProbePrompt}
+
 	server := mcp.NewServer(recoveringProvider{provider})
+	server.SetResourceProvider(resourceReg)
+	server.SetPromptProvider(promptReg)
 	f.handler, err = mcp.BuildHTTPHandlerForTest(server, &mcp.HTTPConfig{AuthStore: store})
 	if err != nil {
 		t.Fatalf("build handler: %v", err)

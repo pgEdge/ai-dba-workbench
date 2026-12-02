@@ -40,9 +40,12 @@ type ToolProvider interface {
 	Execute(ctx context.Context, name string, args map[string]any) (ToolResponse, error)
 }
 
-// ResourceProvider is an interface for listing and reading resources
+// ResourceProvider is an interface for listing and reading resources.
+// ListForContext takes the same context as Read so that resources/list
+// offers only the resources the caller may read; there is deliberately
+// no unfiltered List here.
 type ResourceProvider interface {
-	List() []Resource
+	ListForContext(ctx context.Context) []Resource
 	Read(ctx context.Context, uri string) (ResourceContent, error)
 }
 
@@ -255,13 +258,25 @@ func (s *Server) handleToolCall(req JSONRPCRequest) {
 	sendResponse(req.ID, response)
 }
 
+// listResources returns the resources the caller in ctx may read, never
+// nil, so that an empty list encodes as [] rather than null.
+func (s *Server) listResources(ctx context.Context) []Resource {
+	resources := s.resources.ListForContext(ctx)
+	if resources == nil {
+		return []Resource{}
+	}
+	return resources
+}
+
 func (s *Server) handleResourcesList(req JSONRPCRequest) {
 	if s.resources == nil {
 		sendError(req.ID, -32601, "Resources not supported", nil)
 		return
 	}
 
-	resources := s.resources.List()
+	// handleResourceRead reads under a background context, so list
+	// under the same one.
+	resources := s.listResources(context.Background())
 
 	result := map[string]any{
 		"resources": resources,

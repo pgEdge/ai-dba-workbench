@@ -15,9 +15,11 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
-// ResourceReader is an interface for reading resources
+// ResourceReader is an interface for listing and reading resources.
+// ListForContext takes the same context as Read, so list=true offers
+// only the resources the caller may read.
 type ResourceReader interface {
-	List() []mcp.Resource
+	ListForContext(ctx context.Context) []mcp.Resource
 	Read(ctx context.Context, uri string) (mcp.ResourceContent, error)
 }
 
@@ -88,7 +90,7 @@ Native resources/read: Use if your client supports it
 
 			// Check if listing resources was requested
 			if list, ok := args["list"].(bool); ok && list {
-				resources := resourceProvider.List()
+				resources := resourceProvider.ListForContext(ctx)
 
 				content := "Available Resources:\n"
 				content += "====================\n\n"

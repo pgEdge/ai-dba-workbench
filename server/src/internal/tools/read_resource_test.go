@@ -24,7 +24,7 @@ type mockResourceReader struct {
 	readFunc  func(ctx context.Context, uri string) (mcp.ResourceContent, error)
 }
 
-func (m *mockResourceReader) List() []mcp.Resource {
+func (m *mockResourceReader) ListForContext(context.Context) []mcp.Resource {
 	return m.resources
 }
 

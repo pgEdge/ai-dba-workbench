@@ -277,8 +277,8 @@ type resourceReaderAdapter struct {
 	registry *resources.ContextAwareRegistry
 }
 
-func (a *resourceReaderAdapter) List() []mcp.Resource {
-	return a.registry.List()
+func (a *resourceReaderAdapter) ListForContext(ctx context.Context) []mcp.Resource {
+	return a.registry.ListForContext(ctx)
 }
 
 func (a *resourceReaderAdapter) Read(ctx context.Context, uri string) (mcp.ResourceContent, error) {

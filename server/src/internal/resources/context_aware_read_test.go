@@ -715,7 +715,7 @@ func TestListOmitsDisabledResources(t *testing.T) {
 		definition: mcp.Resource{URI: "pg://custom", Name: "Custom"},
 	}
 
-	listed := registry.List()
+	listed := registry.all()
 	if len(listed) != 1 || listed[0].URI != "pg://custom" {
 		t.Fatalf("Expected only the custom resource, got %+v", listed)
 	}

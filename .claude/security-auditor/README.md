@@ -692,7 +692,9 @@ moved.
   contradiction: the token may exercise the permissions it names, but
   cannot pass a gate that would hand it every permission at once.
   `tools/list` on `/mcp/v1` and `/api/v1/mcp/tools` both use
-  `ListForContext`; `resources/list` and `prompts/list` are unfiltered.
+  `ListForContext`, as do `resources/list` and
+  `read_resource(list=true)`. `prompts/list` is unfiltered because
+  `prompts/get` has no privilege check; no prompts are registered.
 - Everything on these paths fails closed: an unreadable scope denies
   (and withdraws `IsSuperuser` in the report), and an API-token
   context carrying no token id denies. Session callers carry no token

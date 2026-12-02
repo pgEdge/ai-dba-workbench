@@ -107,9 +107,9 @@ func (r *ContextAwareRegistry) SetConnectionDenied(denied func(context.Context, 
 	r.clientResolver.Denied = denied
 }
 
-// List returns all available resource definitions
-// Note: This returns ALL resources without RBAC filtering. Use ListForContext for filtered results.
-func (r *ContextAwareRegistry) List() []mcp.Resource {
+// all returns every enabled resource definition, unfiltered; callers
+// outside the package list through ListForContext.
+func (r *ContextAwareRegistry) all() []mcp.Resource {
 	// Start with static built-in resources (only include enabled ones)
 	resources := []mcp.Resource{}
 
@@ -137,7 +137,7 @@ func (r *ContextAwareRegistry) List() []mcp.Resource {
 // ListForContext returns resource definitions filtered by the user's RBAC privileges
 // This is the RBAC-aware version of List() that should be used in authenticated contexts
 func (r *ContextAwareRegistry) ListForContext(ctx context.Context) []mcp.Resource {
-	allResources := r.List()
+	allResources := r.all()
 
 	// Every caller goes through the per-resource filter, superuser or
 	// not. The old superuser short-circuit read the admin scope, which

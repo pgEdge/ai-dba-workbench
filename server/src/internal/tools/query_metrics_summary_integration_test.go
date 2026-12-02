@@ -100,8 +100,8 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			name: "wide probe, defaults: summary only",
 			args: day(nil),
 			want: []string{
-				"| Buckets: 49 x 30m | Aggregation: avg\n",
-				"48 of 49 buckets hold data",
+				"| Buckets: 48 x 30m | Aggregation: avg\n",
+				"48 of 48 buckets hold data",
 				"each the avg of its samples",
 				"peak: the highest single sample",
 				// The 10:00 bucket averages five samples of 10 and one of
@@ -121,7 +121,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			want: []string{
 				"bucket_time\tnumbackends\txact_commit\n",
 				at("10:00") + "\t25\t1",
-				"(49 rows)",
+				"(48 rows)",
 			},
 		},
 		{
@@ -133,7 +133,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 		{
 			name: "explicit buckets keep their count",
 			args: day(map[string]any{"buckets": float64(150), "metrics": "numbackends", "series": false}),
-			want: []string{"| Buckets: 151 x 9m36s |", "numbackends\t"},
+			want: []string{"| Buckets: 150 x 9m36s |", "numbackends\t"},
 		},
 		{
 			name: "aggregation max: no separate peak",
@@ -295,7 +295,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 	t.Run("default floored at the probe interval", func(t *testing.T) {
 		stubInterval(t, 2*time.Hour, nil)
 		text, _ := toolText(t, tool, day(nil))
-		if !strings.Contains(text, "| Buckets: 13 x 2h |") {
+		if !strings.Contains(text, "| Buckets: 12 x 2h |") {
 			t.Errorf("2h probe interval: want 2h buckets:\n%s", text)
 		}
 	})
@@ -303,7 +303,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 	t.Run("interval lookup failure keeps the default", func(t *testing.T) {
 		stubInterval(t, 0, errors.New("no probe_configs"))
 		text, _ := toolText(t, tool, day(nil))
-		if !strings.Contains(text, "| Buckets: 49 x 30m |") {
+		if !strings.Contains(text, "| Buckets: 48 x 30m |") {
 			t.Errorf("failed lookup: want 30m buckets:\n%s", text)
 		}
 	})

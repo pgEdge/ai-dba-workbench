@@ -252,6 +252,19 @@ project adheres to
   which limited the statement being explained and so changed its plan;
   it now pages the rows of the `EXPLAIN` output instead. (#943)
 
+- Return no more time buckets than requested from the `query_metrics`
+  MCP tool and `GET /api/v1/metrics/query`. Each result held one bucket
+  more than asked for, opening at the window's end, and a width that
+  was not a whole number of seconds was truncated in the query whilst
+  the tool's header printed it unrounded: 500 buckets over an hour
+  returned 515 buckets of 7 seconds under a header of 7.2 seconds. The
+  buckets now cover the window from its start up to but excluding its
+  end, and the width is rounded up to a whole second, so a window that
+  does not divide evenly gets fewer buckets than requested (450 of 8
+  seconds for that hour), as do the `query_datastore` tool's `buckets`.
+  A sample taken exactly at the window's end now belongs to the next
+  window.
+
 - Keep `query_metrics` MCP tool results small enough for an assistant
   to read. Seven days of `pg_stat_database` at the default 150 buckets
   could exceed 70,000 characters, mostly averages printed to seventeen

@@ -928,7 +928,9 @@ metric column), so `query_metrics` reads its `peak`/`peak_at` from the
 same scan as the aggregated buckets and splits the row with
 `splitPeakColumns`. It does not run a second query. `BuildMetricsQuery`
 and the REST handler's SQL are unchanged by it. The tool uses the plain
-builder when the aggregation is already `max`.
+builder when the aggregation is already `max`. Both builders share
+`buildMetricsQuery`, so the peaks always cover the same `[start, end)`
+window and width as the bucket values.
 
 Integration fixtures create tables under their own names
 (`pg_stat_all_tables_ts_test` and so on), which are not registered probes,
@@ -1075,7 +1077,7 @@ with the same `collected_at`, which is why one borrowed timestamp serves
 every partition.
 
 The search is bounded below by `lookbackBound(bucketWidth)`: the larger
-of three bucket widths (truncated to whole seconds, as `$1` is rendered)
+of three bucket widths (whole seconds, as `$1` is rendered)
 and a 30-minute floor. It is computed in Go and bound as the last
 argument, after the gap bound, because a ColdFront datastore cannot plan
 arithmetic on a bound timestamp (issue #755); it was once the SQL
@@ -1224,10 +1226,11 @@ key to satisfy either.
   window / configured interval)` and `buckets = min(buckets, maxBuckets)`,
   applied to raw and derived queries alike so series stay aligned. A
   bucket narrower than the interval cannot hold a sample of its own and
-  only produced the "comb" of zero and carried buckets. `generate_series`
-  is inclusive of the window end, so a clamped 1h window on a 300 s probe
-  returns 13 points (12 buckets plus the end), as before the clamp for any
-  bucket count.
+  only produced the "comb" of zero and carried buckets. The window is
+  half-open, `[start, end)`: `where()` and `lookbackWhere()` bound
+  `collected_at < $4` and `all_buckets` drops the `generate_series` row
+  at `$4`, so a clamped 1h window on a 300 s probe returns 12 points and
+  no bucket opens at the end.
 - Fill policy and null points: `MetricDataPoint.Value` is a
   `*float64` (JSON `"value": null`). `scanSeriesRows` takes a
   `[]fillPolicy` parallel to `names` plus the interval: `fillGauge` (raw
@@ -2377,13 +2380,25 @@ range render identically.
   empty.
 - `bucket_seconds` is `BucketWidth(timeStart, timeEnd, buckets)` in whole
   seconds, computed from the bucket count *after* the interval clamp, and
-  `buckets` is that clamped count.
+  `buckets` is `BucketCount` of that clamped count: the rows each series
+  holds.
 - `BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration`
-  in `query.go` is the one place the width is decided: span / buckets,
-  floored at `MinBucketWidth` (one second), with a bucket count below one
-  treated as one. `BuildMetricsQuery`, `BuildDerivedMetricsQuery` and the
-  envelope all call it, so the reported width is always the width the SQL
-  binned by. Never re-inline the division.
+  in `query.go` is the one place the width is decided: span / buckets
+  rounded *up* to a whole second, floored at `MinBucketWidth` (one
+  second), with a bucket count below one treated as one. Rounding down
+  (the old truncation) made the SQL bin narrower than the reported width
+  and need an extra bucket to reach the end. `BucketCount` is
+  `ceil(span / width)`: the requested count when the span divides into
+  whole seconds, otherwise fewer (an hour in 500 is 450 x 8 s), never
+  more. `BuildMetricsQuery`, `BuildDerivedMetricsQuery`, the envelope,
+  `query_metrics` and `query_datastore` all call it, so the reported
+  width is always the width the SQL binned by. Never re-inline the
+  division. `TestMetricsQueryBucketRows_Integration` and
+  `TestQueryMetricsBucketCountIntegration` pin the rows per case.
+  `query_metrics`'s default count is `floor(span / round width)`, so
+  `BucketWidth` of it is never below the round width (or the span, if
+  shorter) and `BucketCount` of it is that count;
+  `TestQueryMetricsDefaultBucketCount` checks both.
 
 The latest-row mode (`handleLatestRows`, reached when `limit` or
 `order_by` is present) is a different response shape and is deliberately

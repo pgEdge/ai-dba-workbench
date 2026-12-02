@@ -570,11 +570,14 @@ The following table describes the fields of the envelope:
 The server divides the window into the number of buckets the
 request asked for, then clamps that count to one bucket per
 probe collection interval, because a bucket narrower than the
-interval cannot hold a sample of its own; `buckets` and
-`bucket_seconds` report the count and the width the query
-actually used. The bucket times include both ends of the
-window, so a series normally holds one point more than
-`buckets` reports.
+interval cannot hold a sample of its own. The server rounds
+the bucket width up to a whole second, so a window that does
+not divide evenly takes fewer buckets than requested; a
+one-hour window in 500 buckets gives 450 buckets of eight
+seconds. The buckets cover the window from `time_start` up to
+but excluding `time_end`, so no bucket opens at the end;
+`buckets` and `bucket_seconds` report the count and the width
+the query actually used.
 
 Every point in a series carries a `time` and a `value`, and a
 point may also carry `filled`:

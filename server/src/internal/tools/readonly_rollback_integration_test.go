@@ -11,9 +11,11 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -32,9 +34,15 @@ func requireNoRelation(t *testing.T, pool *pgxpool.Pool, name string) {
 	t.Helper()
 	ctx := context.Background()
 	var kind *string
-	if err := pool.QueryRow(ctx,
+	err := pool.QueryRow(ctx,
 		"SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)",
-		name).Scan(&kind); err == nil {
+		name).Scan(&kind)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return
+	case err != nil:
+		t.Fatalf("checking relation %s: %v", name, err)
+	default:
 		t.Errorf("relation %s (relkind %s) outlived the read-only transaction", name, *kind)
 		for _, drop := range []string{"DROP MATERIALIZED VIEW IF EXISTS ", "DROP TABLE IF EXISTS "} {
 			if _, err := pool.Exec(ctx, drop+name); err == nil {

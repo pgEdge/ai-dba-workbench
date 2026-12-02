@@ -71,14 +71,18 @@ and `TestCollectorSQLIsTagged` in
 parses the collector's non-test source and fails on any `Query`,
 `QueryRow`, `Exec`, `Prepare` or `Batch.Queue` call whose SQL argument
 it cannot trace back to `sqlmarker.Tag` or `probes.WrapQuery` (matched
-by package qualifier, so another package's `Tag` does not count; where
-`Tag`'s argument is a string literal, the test runs `Tag` on it and
-requires the marker in the result, since `Tag` leaves SQL that does not
-start with a keyword unchanged), following a local variable through its
+by package qualifier, so another package's `Tag`, or a local that
+shadows the package or function name, does not count; where `Tag`'s
+argument is a string literal, the test runs `Tag` on it and requires
+the marker in the result, since `Tag` leaves SQL that does not start
+with a keyword unchanged), following a local variable through its
 declaring assignment, a package-level variable through its
 declaration, and a package-level builder function through every one of
 its `return` statements. A function parameter, a string concatenation
-or a bare literal fails. `TestSQLMarkerScanner_Classification` pins the
+or a bare literal fails. A non-literal argument to `Tag` is taken on
+trust, so the test cannot rule out a `Tag` call on SQL that begins with
+a comment, which `Tag` returns unmarked.
+`TestSQLMarkerScanner_Classification` pins the
 scanner's own verdicts so that it cannot quietly become a no-op.
 
 The scanner exempts four files in `collector/src/database/`, listed in
@@ -131,12 +135,13 @@ tagging as complete:
 - The collector's transaction control statements: pgx's `Begin` and
   `Commit` send a bare `begin` and `commit`, which recur on every
   datastore write (over 200 calls each in a 150-second run at 10-second
-  intervals). Tagging them means replacing `Begin` with an `Exec` of a
-  tagged `BEGIN`.
+  intervals). Tagging them means calling `BeginTx` with
+  `pgx.TxOptions` whose `BeginQuery` and `CommitQuery` are tagged, which
+  keeps the `pgx.Tx` handle the writes, commit and deferred rollback
+  use.
 - The collector's once-per-startup statements in the files that
   `untaggedSQLExemptFiles` exempts, such as the `schema_version` reads
   in `schema.go` and the ColdFront checks in `coldfront_check.go`.
-
 - The server's own traffic against the datastore (sessions, RBAC,
   conversations, timeline, and the API handlers generally). It needs a
   sweep across many handler-level chokepoints and is tracked

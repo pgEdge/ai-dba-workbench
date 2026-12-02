@@ -191,12 +191,22 @@ func use(c conn, param string) {
 	c.Other(ctx, "SELECT 1")                       // ignored: not SQL
 	c.Exec("only one argument")                    // ignored: no SQL arg
 }
+
+func shadowed(c conn) {
+	taggedBuilder := func() string { return "SELECT 2" }
+	c.Query(ctx, taggedBuilder())                  // bad: shadowed builder
+	WrapQuery := func(_, q string) string { return q }
+	c.Query(ctx, WrapQuery("p", "SELECT 1"))       // bad: shadowed WrapQuery
+	sqlmarker := plainMarker{}
+	c.Query(ctx, sqlmarker.Tag("SELECT 1"))        // bad: shadowed package
+}
 `
 	const otherSrc = `package fake
 
 func useOther(c conn) {
 	c.Query(ctx, taggedVar)                        // ok: package var
 	c.Query(ctx, crossFileVar)                     // bad: reassigned elsewhere
+	c.Query(ctx, taggedBuilder())                  // ok: builder elsewhere
 }
 `
 	fset := token.NewFileSet()
@@ -404,10 +414,20 @@ func (p *sqlScanPackage) isTagged(expr ast.Expr, seen map[any]bool) bool {
 	case *ast.CallExpr:
 		switch fn := e.Fun.(type) {
 		case *ast.SelectorExpr:
+			// The parser leaves an imported package's name unresolved,
+			// so a resolved qualifier is a local that shadows it.
 			pkg, ok := fn.X.(*ast.Ident)
-			return ok && markerFuncs[fn.Sel.Name] == pkg.Name &&
+			return ok && pkg.Obj == nil &&
+				markerFuncs[fn.Sel.Name] == pkg.Name &&
 				tagsLiteral(fn.Sel.Name, e)
 		case *ast.Ident:
+			// A callee the parser resolved to anything but a function
+			// declaration is a local that shadows the package-level
+			// function of that name; one declared in another file of
+			// the package is left unresolved.
+			if fn.Obj != nil && fn.Obj.Kind != ast.Fun {
+				return false
+			}
 			if fn.Name == "WrapQuery" {
 				return true
 			}

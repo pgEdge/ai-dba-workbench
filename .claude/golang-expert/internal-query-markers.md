@@ -65,25 +65,26 @@ comment).
 
 ## Where the Tagging Lives
 
-Every recurring query the collector issues must carry a marker,
-and `TestCollectorSQLIsTagged` in
-`collector/src/sql_marker_coverage_test.go` enforces it. The test
-parses the collector's non-test source and fails on any `Query`,
-`QueryRow`, `Exec`, `Prepare` or `Batch.Queue` call whose SQL argument
-it cannot trace back to `sqlmarker.Tag` or `probes.WrapQuery` (matched
-by package qualifier, so another package's `Tag`, or a local that
-shadows the package or function name, does not count; where `Tag`'s
-argument is a string literal, the test runs `Tag` on it and requires
-the marker in the result, since `Tag` leaves SQL that does not start
-with a keyword unchanged), following a local variable through its
-declaring assignment, a package-level variable through its
-declaration, and a package-level builder function through every one of
-its `return` statements. A function parameter, a string concatenation
-or a bare literal fails. A non-literal argument to `Tag` is taken on
-trust, so the test cannot rule out a `Tag` call on SQL that begins with
-a comment, which `Tag` returns unmarked.
-`TestSQLMarkerScanner_Classification` pins the
-scanner's own verdicts so that it cannot quietly become a no-op.
+Every recurring query the collector issues must carry a marker.
+`TestCollectorSQLIsTagged` in
+`collector/src/sql_marker_coverage_test.go` checks the SQL-bearing calls
+described below, subject to the limitations that follow; it does not
+inspect calls that carry no SQL argument, such as `Begin` and `Commit`.
+The test parses the collector's non-test source and fails on any
+`Query`, `QueryRow`, `Exec`, `Prepare` or `Batch.Queue` call whose SQL
+argument it cannot trace back to `sqlmarker.Tag` or `probes.WrapQuery`
+(matched by package qualifier, so another package's `Tag`, or a local
+that shadows the package or function name, does not count; where `Tag`'s
+argument is a string literal, the test runs `Tag` on it and requires the
+marker in the result, since `Tag` leaves SQL that does not start with a
+keyword unchanged), following a local variable through its declaring
+assignment, a package-level variable through its declaration, and a
+package-level builder function through every one of its `return`
+statements. A function parameter, a string concatenation or a bare
+literal fails. A non-literal argument to `Tag` is taken on trust, so the
+test cannot rule out a `Tag` call on SQL that begins with a comment,
+which `Tag` returns unmarked. `TestSQLMarkerScanner_Classification` pins
+the scanner's own verdicts so that it cannot quietly become a no-op.
 
 The scanner exempts four files in `collector/src/database/`, listed in
 `untaggedSQLExemptFiles`: `schema.go` (one-off migrations) and the
@@ -146,8 +147,10 @@ tagging as complete:
   conversations, timeline, and the API handlers generally). It needs a
   sweep across many handler-level chokepoints and is tracked
   separately from issue #364.
-- Most of the alerter's datastore traffic. Only `GetClusterPeers` and
-  `GetConnectionsWithExtension` (#409) run through `queryInternal`; the
+- Most of the alerter's datastore traffic outside the metric registry.
+  Registry metric reads, latest and historical alike, run through
+  `queryInternal` in `alerter/src/internal/database/metric_queries.go`,
+  as do `GetClusterPeers` and `GetConnectionsWithExtension` (#409); the
   direct `pool.Query`, `QueryRow` and `Exec` sites across
   `alert_queries.go`, `anomaly_queries.go`, `notification_queries.go`
   and `queries.go` are untagged, and they run on the 60-second

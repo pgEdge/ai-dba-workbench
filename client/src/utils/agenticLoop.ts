@@ -266,12 +266,37 @@ export function joinContinuation(report: string, more: string): string {
 }
 
 /**
+ * Furthest a cut-off report is trimmed back to a word boundary: longer
+ * than any real word or identifier, so a longer unbroken tail (a URL or
+ * hash) is kept rather than rewritten.
+ */
+const MAX_WORD_TRIM = 200;
+
+/**
+ * Trim a cut-off report back to just after its last whitespace, dropping
+ * the partial word, so the continuation starts a word and the seam needs
+ * no guess about a missing space. The text is kept as it is when there
+ * is no whitespace within {@link MAX_WORD_TRIM} characters of the end.
+ */
+export function trimToWordBoundary(report: string): string {
+    const stop = Math.max(0, report.length - MAX_WORD_TRIM);
+    for (let i = report.length - 1; i >= stop; i--) {
+        if (/[ \t\r\n]/.test(report[i])) {
+            return report.slice(0, i + 1);
+        }
+    }
+    return report;
+}
+
+/**
  * Ask the model to finish a report the output budget cut off, at most
  * {@link MAX_REPORT_CONTINUATIONS} times and outside `maxIterations`,
  * like the SQL repair round. The partial report is replayed as a plain
  * assistant turn followed by a user instruction, rather than as a
  * trailing assistant prefill, because providers and models that reason
- * before answering reject prefill.
+ * before answering reject prefill. Each request replays the report
+ * trimmed to a word boundary; until a usable reply arrives, the untrimmed
+ * text is what is returned, so no text the model wrote is lost.
  */
 async function continueReport(
     report: string,
@@ -282,6 +307,7 @@ async function continueReport(
 
     for (let i = 0; i < MAX_REPORT_CONTINUATIONS; i++) {
         onProgress?.('Continuing report...');
+        const base = trimToWordBoundary(text);
         let data: LLMResponse;
         try {
             const response = await apiFetch(
@@ -289,7 +315,7 @@ async function continueReport(
                 buildChatRequestInit({
                     messages: [
                         ...messages,
-                        { role: 'assistant', content: text },
+                        { role: 'assistant', content: base },
                         { role: 'user', content: CONTINUE_REPORT_INSTRUCTION },
                     ],
                     tools,
@@ -303,10 +329,11 @@ async function continueReport(
         } catch {
             break;
         }
-        if (data.content?.some(c => c.type === 'tool_use')) {
+        const more = joinText(data);
+        if (!more.trim() || data.content?.some(c => c.type === 'tool_use')) {
             break;
         }
-        text = joinContinuation(text, joinText(data));
+        text = joinContinuation(base, more);
         if (data.stop_reason !== 'max_tokens') {
             return { text, complete: true };
         }

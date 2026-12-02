@@ -15,6 +15,7 @@ import {
     REPORT_CUT_OFF_NOTICE,
     joinContinuation,
     runAgenticLoop,
+    trimToWordBoundary,
     type AgenticLoopOptions,
 } from '../agenticLoop';
 import type { LLMContentBlock, ToolResult } from '../../types/llm';
@@ -1255,6 +1256,32 @@ describe('joinContinuation', () => {
     });
 });
 
+describe('trimToWordBoundary', () => {
+    it.each([
+        ['a space', 'Replication lag is ris', 'Replication lag is '],
+        ['a newline', 'SELECT datname\nFROM', 'SELECT datname\n'],
+        ['a tab', 'Lag:\tReplica', 'Lag:\t'],
+        ['trailing whitespace', 'Replication lag ', 'Replication lag '],
+    ])('trims back to just after %s', (_name, report, expected) => {
+        expect(trimToWordBoundary(report)).toBe(expected);
+    });
+
+    it('trims when the last whitespace is 200 characters from the end',
+        () => {
+            const report = `a ${'b'.repeat(199)}`;
+            expect(trimToWordBoundary(report)).toBe('a ');
+        });
+
+    it('keeps a tail with no whitespace within 200 characters', () => {
+        const report = `See https://example.com/${'a'.repeat(200)}`;
+        expect(trimToWordBoundary(report)).toBe(report);
+    });
+
+    it('keeps text with no whitespace at all', () => {
+        expect(trimToWordBoundary('Replication')).toBe('Replication');
+    });
+});
+
 describe('runAgenticLoop cut-off reports', () => {
     type Block = Record<string, unknown>;
 
@@ -1275,7 +1302,8 @@ describe('runAgenticLoop cut-off reports', () => {
         text: vi.fn().mockResolvedValue(''),
     });
 
-    const partial = '## Summary\nReplication';
+    const partial = '## Summary\nReplication lag on n2 is ris';
+    const trimmed = '## Summary\nReplication lag on n2 is ';
     const cutOff = () => llm([thinking, text(partial)], 'max_tokens');
 
     const options = (
@@ -1301,16 +1329,16 @@ describe('runAgenticLoop cut-off reports', () => {
     it('continues a cut-off report and joins the pieces', async () => {
         mockApiFetch
             .mockResolvedValueOnce(cutOff())
-            .mockResolvedValueOnce(llm([thinking, text(' lag is normal.')]));
+            .mockResolvedValueOnce(llm([thinking, text('rising.')]));
         const onProgress = vi.fn();
 
         const result = await runAgenticLoop(options({ onProgress }));
 
-        expect(result).toBe(`${partial} lag is normal.`);
+        expect(result).toBe(`${trimmed}rising.`);
         expect(onProgress).toHaveBeenCalledWith('Continuing report...');
         const [, continuation] = chatBodies();
         expect(continuation.messages.slice(-2)).toEqual([
-            { role: 'assistant', content: [{ type: 'text', text: partial }] },
+            { role: 'assistant', content: [{ type: 'text', text: trimmed }] },
             {
                 role: 'user',
                 content: [{ type: 'text', text: CONTINUE_REPORT_INSTRUCTION }],
@@ -1321,29 +1349,32 @@ describe('runAgenticLoop cut-off reports', () => {
     it('replays the joined report on a second continuation', async () => {
         mockApiFetch
             .mockResolvedValueOnce(cutOff())
-            .mockResolvedValueOnce(llm([text(' lag')], 'max_tokens'))
-            .mockResolvedValueOnce(llm([text(' is normal.')]));
+            .mockResolvedValueOnce(
+                llm([text('rising and the ap')], 'max_tokens'))
+            .mockResolvedValueOnce(llm([text('apply queue is growing.')]));
 
         const result = await runAgenticLoop(options());
 
-        expect(result).toBe(`${partial} lag is normal.`);
+        expect(result)
+            .toBe(`${trimmed}rising and the apply queue is growing.`);
         const bodies = chatBodies();
         expect(bodies).toHaveLength(3);
         expect(bodies[2].messages.at(-2).content[0].text)
-            .toBe(`${partial} lag`);
+            .toBe(`${trimmed}rising and the `);
     });
 
     it('marks the report incomplete once the bound is spent', async () => {
         mockApiFetch.mockResolvedValueOnce(cutOff());
         for (let i = 0; i < MAX_REPORT_CONTINUATIONS; i++) {
             mockApiFetch.mockResolvedValueOnce(
-                llm([text(` part ${i + 1}`)], 'max_tokens'));
+                llm([text(`part ${i + 1} and`)], 'max_tokens'));
         }
 
         const result = await runAgenticLoop(options());
 
+        // Each round drops the trailing "and"; the last is kept untrimmed.
         expect(result).toBe(
-            `${partial} part 1 part 2${REPORT_CUT_OFF_NOTICE}`);
+            `${trimmed}part 1 part 2 and${REPORT_CUT_OFF_NOTICE}`);
         expect(chatBodies()).toHaveLength(1 + MAX_REPORT_CONTINUATIONS);
         expect(REPORT_CUT_OFF_NOTICE).toMatch(/llm\.max_tokens/);
     });
@@ -1351,11 +1382,11 @@ describe('runAgenticLoop cut-off reports', () => {
     it('continues outside the iteration budget', async () => {
         mockApiFetch
             .mockResolvedValueOnce(cutOff())
-            .mockResolvedValueOnce(llm([text(' lag is normal.')]));
+            .mockResolvedValueOnce(llm([text('rising.')]));
 
         const result = await runAgenticLoop(options({ maxIterations: 1 }));
 
-        expect(result).toBe(`${partial} lag is normal.`);
+        expect(result).toBe(`${trimmed}rising.`);
     });
 
     it.each([
@@ -1365,7 +1396,12 @@ describe('runAgenticLoop cut-off reports', () => {
         },
         {
             name: 'answers with a tool call',
-            reply: () => llm([text(' more'), call('t1', { q: 1 })], 'tool_use'),
+            reply: () => llm([text('rising'), call('t1', { q: 1 })], 'tool_use'),
+        },
+        { name: 'answers with no text', reply: () => llm([text('')]) },
+        {
+            name: 'answers with only whitespace',
+            reply: () => llm([text(' \n')], 'max_tokens'),
         },
     ])('marks the report incomplete when continuing $name', async ({
         reply,
@@ -1389,6 +1425,98 @@ describe('runAgenticLoop cut-off reports', () => {
 
         expect(result).toBe(`${partial}${REPORT_CUT_OFF_NOTICE}`);
     });
+
+    it('keeps the untrimmed report when a second continuation fails',
+        async () => {
+            mockApiFetch
+                .mockResolvedValueOnce(cutOff())
+                .mockResolvedValueOnce(
+                    llm([text('rising and the ap')], 'max_tokens'))
+                .mockRejectedValueOnce(new Error('network down'));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(
+                `${trimmed}rising and the ap${REPORT_CUT_OFF_NOTICE}`);
+        });
+
+    // Seams from cut-off reports where the next token began with
+    // whitespace, which a model continuing the untrimmed text dropped.
+    it.each([
+        {
+            report: '## Summary\nReplication',
+            sent: '## Summary\n',
+            more: 'Replication lag is 4 s.',
+        },
+        {
+            report: '## Summary\nReplication lag',
+            sent: '## Summary\nReplication ',
+            more: 'lag is 4 s.\n\n## Actions',
+        },
+        {
+            report: '```sql\nSELECT state, count(*)\nFROM pg_stat_activity',
+            sent: '```sql\nSELECT state, count(*)\nFROM ',
+            more: 'pg_stat_activity\nGROUP BY state;\n```',
+        },
+        {
+            report: '```sql\nSELECT state FROM pg_stat_activity',
+            sent: '```sql\nSELECT state FROM ',
+            more: 'pg_stat_activity GROUP BY state;\n```',
+        },
+        {
+            report: '```sql\nSELECT datname, xact_commit\nFROM',
+            sent: '```sql\nSELECT datname, xact_commit\n',
+            more: 'FROM pg_stat_database;\n```',
+        },
+        {
+            report: '```sql\nSELECT datname FROM',
+            sent: '```sql\nSELECT datname ',
+            more: 'FROM pg_stat_database;\n```',
+        },
+        {
+            report: '| Node | Lag |\n|\tn2',
+            sent: '| Node | Lag |\n|\t',
+            more: 'n2 | 4 s |',
+        },
+    ])('joins the seam after $sent.length characters', async ({
+        report, sent, more,
+    }) => {
+        mockApiFetch
+            .mockResolvedValueOnce(llm([text(report)], 'max_tokens'))
+            .mockResolvedValueOnce(llm([text(more)]));
+
+        const result = await runAgenticLoop(options());
+
+        expect(result).toBe(`${sent}${more}`);
+        expect(chatBodies()[1].messages.at(-2).content[0].text).toBe(sent);
+    });
+
+    it('rejoins a word cut in the middle', async () => {
+        const report = '## Risks\nThis needs elevated rights (super';
+        mockApiFetch
+            .mockResolvedValueOnce(llm([text(report)], 'max_tokens'))
+            .mockResolvedValueOnce(
+                llm([text('(superuser), with care.')]));
+
+        const result = await runAgenticLoop(options());
+
+        expect(result)
+            .toBe('## Risks\nThis needs elevated rights (superuser), with care.');
+    });
+
+    it('continues an untrimmed report with no whitespace near the end',
+        async () => {
+            const report = `## Links\nSee https://example.com/${'a'.repeat(200)}`;
+            mockApiFetch
+                .mockResolvedValueOnce(llm([text(report)], 'max_tokens'))
+                .mockResolvedValueOnce(llm([text('b for details.')]));
+
+            const result = await runAgenticLoop(options());
+
+            expect(result).toBe(`${report}b for details.`);
+            expect(chatBodies()[1].messages.at(-2).content[0].text)
+                .toBe(report);
+        });
 
     it('does not continue a report that ended normally', async () => {
         mockApiFetch.mockResolvedValueOnce(llm([text(partial)]));
@@ -1440,7 +1568,7 @@ describe('runAgenticLoop cut-off reports', () => {
                         llm([text(sqlPartial)], 'max_tokens'))
                     .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
                     .mockResolvedValueOnce(
-                        llm([text(' still')], 'max_tokens'))
+                        llm([text('More still')], 'max_tokens'))
                     .mockResolvedValueOnce(llm([text(fixed)]));
                 const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 
@@ -1461,7 +1589,7 @@ describe('runAgenticLoop cut-off reports', () => {
                         llm([text(sqlPartial)], 'max_tokens'))
                     .mockResolvedValueOnce(llm([text('More')], 'max_tokens'))
                     .mockResolvedValueOnce(
-                        llm([text(' still')], 'max_tokens'))
+                        llm([text('More still')], 'max_tokens'))
                     .mockResolvedValueOnce(llm([text('## Fix\n')], 'max_tokens'));
                 const validateSqlBlocks = vi.fn().mockResolvedValue(invalid);
 

@@ -321,3 +321,53 @@ func TestMetadataLoadFailedReturnsErr(t *testing.T) {
 		t.Errorf("metadataLoadFailed returned %v, want %v", got, want)
 	}
 }
+
+// TestAddMetadataRow checks that a row with NULL column fields, as the
+// metadata query returns for a relation with no columns, lists the
+// relation without a column, and that column rows accumulate.
+func TestAddMetadataRow(t *testing.T) {
+	md := make(map[string]TableInfo)
+
+	if addMetadataRow(md, metadataRow{schemaName: "s", tableName: "empty", tableType: "TABLE"}) {
+		t.Error("NULL column row: reported a column")
+	}
+	if e, ok := md["s.empty"]; !ok || e.TableType != "TABLE" || e.Columns == nil || len(e.Columns) != 0 {
+		t.Errorf("s.empty = %+v, %v; want a TABLE with an empty column list", e, ok)
+	}
+
+	vec := metadataRow{
+		schemaName:   "s",
+		tableName:    "t",
+		tableType:    "TABLE",
+		tableDesc:    "d",
+		columnName:   sql.NullString{String: "embedding", Valid: true},
+		dataType:     sql.NullString{String: "vector(3)", Valid: true},
+		isNullable:   sql.NullString{String: "YES", Valid: true},
+		typeName:     sql.NullString{String: "vector", Valid: true},
+		isPrimaryKey: true,
+	}
+	if !addMetadataRow(md, vec) {
+		t.Error("column row: reported no column")
+	}
+	idRow := metadataRow{
+		schemaName: "s",
+		tableName:  "t",
+		tableType:  "TABLE",
+		columnName: sql.NullString{String: "id", Valid: true},
+		dataType:   sql.NullString{String: "integer", Valid: true},
+	}
+	if !addMetadataRow(md, idRow) {
+		t.Error("second column row: reported no column")
+	}
+
+	tbl := md["s.t"]
+	if tbl.Description != "d" || len(tbl.Columns) != 2 {
+		t.Fatalf("s.t = %+v, want description d and two columns", tbl)
+	}
+	if c := tbl.Columns[0]; c.ColumnName != "embedding" || !c.IsVectorColumn || c.VectorDimensions != 3 || !c.IsPrimaryKey {
+		t.Errorf("first column = %+v", c)
+	}
+	if c := tbl.Columns[1]; c.ColumnName != "id" || c.DataType != "integer" || c.IsVectorColumn {
+		t.Errorf("second column = %+v", c)
+	}
+}

@@ -102,6 +102,11 @@ project adheres to
   letting them run past its right edge. Fenced code blocks and tables
   still scroll horizontally.
 
+- Stop a table or view with no columns from failing every database
+  tool on its connection with `cannot scan NULL into *string`. The
+  relation is now listed with no columns, and the rest of the schema
+  loads as before.
+
 - Return archive and recovery commands, such as `archive_command` and
   `restore_command`, with their program name from
   `GET /api/v1/metrics/latest`, the latest-rows mode of

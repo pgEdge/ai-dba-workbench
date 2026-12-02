@@ -99,6 +99,32 @@ func TestBuildQueryDatabasePage(t *testing.T) {
 			wantTSVPrefix: "id\tbody\n1\t" + long[:200] + "…[truncated, 500 chars]",
 		},
 		{
+			// Newlines near the cap: the cut counts raw characters, so
+			// 199 x and a newline fit and the newline is escaped whole.
+			name: "escapes counted after the cut", cols: []string{"id", "body"},
+			rows:      [][]any{{1, strings.Repeat("x", 199) + "\n\tz"}},
+			wantShown: 1, wantCut: 1, wantValueChars: queryDatabaseValueChars,
+			wantTSVPrefix: "id\tbody\n1\t" + strings.Repeat("x", 199) + "\\n…[truncated, 202 chars]",
+		},
+		{
+			name: "tab at the cap is not split", cols: []string{"id", "body"},
+			rows:      [][]any{{1, strings.Repeat("x", 200) + "\tz"}},
+			wantShown: 1, wantCut: 1, wantValueChars: queryDatabaseValueChars,
+			wantTSVPrefix: "id\tbody\n1\t" + strings.Repeat("x", 200) + "…[truncated, 202 chars]",
+		},
+		{
+			name: "escaped value of 200 raw characters is not cut", cols: []string{"id", "body"},
+			rows:      [][]any{{1, strings.Repeat("\n", 200)}},
+			wantShown: 1, wantValueChars: queryDatabaseValueChars,
+			wantTSVPrefix: "id\tbody\n1\t" + strings.Repeat("\\n", 200),
+		},
+		{
+			name: "literal backslash at the cap is data, not a split escape", cols: []string{"id", "body"},
+			rows:      [][]any{{1, strings.Repeat("x", 199) + `\` + "n" + strings.Repeat("y", 10)}},
+			wantShown: 1, wantCut: 1, wantValueChars: queryDatabaseValueChars,
+			wantTSVPrefix: "id\tbody\n1\t" + strings.Repeat("x", 199) + `\` + "…[truncated, 211 chars]",
+		},
+		{
 			name: "single column keeps a long value", cols: []string{"body"},
 			rows:      [][]any{{long}},
 			wantShown: 1, wantValueChars: queryDatabaseSingleColumnValueChars,

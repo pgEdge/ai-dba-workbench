@@ -40,9 +40,9 @@ type queryDatabasePage struct {
 	OverBudget bool
 }
 
-// buildQueryDatabasePage formats rows as TSV, cutting each value to the
-// value cap and stopping before the row that would take the rows past
-// the result budget.
+// buildQueryDatabasePage formats rows as TSV, cutting each unescaped
+// value to the value cap and stopping before the row that would take
+// the rows past the result budget.
 func buildQueryDatabasePage(columnNames []string, rows [][]any) queryDatabasePage {
 	page := queryDatabasePage{ValueChars: queryDatabaseValueChars}
 	if len(columnNames) == 1 {
@@ -60,10 +60,13 @@ func buildQueryDatabasePage(columnNames []string, rows [][]any) queryDatabasePag
 		cut := 0
 		rowChars := 0
 		for i, v := range row {
-			s, wasCut := truncateValue(tsv.FormatValue(v), page.ValueChars)
+			// Cut before escaping, so the length and cut point count
+			// the value's own characters, as substr() does.
+			s, wasCut := truncateValue(tsv.RawValue(v), page.ValueChars)
 			if wasCut {
 				cut++
 			}
+			s = tsv.Escape(s)
 			values[i] = s
 			rowChars += utf8.RuneCountInString(s) + 1
 		}

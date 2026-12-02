@@ -50,7 +50,9 @@ var queryMetricsBucketWidths = []time.Duration{
 // of span when the caller gives none: the narrowest round width that
 // keeps the count at queryMetricsDefaultBuckets or below and is no
 // narrower than the probe's collection interval, since a narrower
-// bucket is empty more often than not.
+// bucket is empty more often than not. The count rounds down, because
+// the query divides the span by it and a count rounded up would make
+// the buckets narrower than the width chosen.
 func queryMetricsDefaultBucketCount(span, probeInterval time.Duration) int {
 	floor := max(span/queryMetricsDefaultBuckets, probeInterval)
 	width := floor
@@ -60,7 +62,7 @@ func queryMetricsDefaultBucketCount(span, probeInterval time.Duration) int {
 			break
 		}
 	}
-	return max(int((span+width-1)/width), 1)
+	return max(int(span/width), 1)
 }
 
 // metricSummary holds one metric's figures over the buckets with a
@@ -111,29 +113,62 @@ func summarizeMetrics(times []time.Time, rows [][]any, metricCount int) []metric
 	return out
 }
 
-// writeMetricsSummary writes one summary row per metric.
-func writeMetricsSummary(sb *strings.Builder, cols []string, sums []metricSummary) {
-	sb.WriteString("metric\tmin\tmin_at\tmax\tmax_at\tavg\tlast\trise\trise_at\n")
+// metricsSummaryIntro writes the line that says what the summary's
+// figures are: withData of buckets buckets of width hold data, each
+// bucket value is the aggregation of its samples, and peaks says the
+// summary carries each metric's highest sample.
+func metricsSummaryIntro(withData, buckets int, width time.Duration, aggregation string, peaks, intervals bool) string {
+	var notes strings.Builder
+	notes.WriteString("rise: the largest change between consecutive buckets with data")
+	if peaks {
+		notes.WriteString("; peak: the highest single sample and its bucket")
+	}
+	if intervals {
+		notes.WriteString("; interval metrics are in seconds")
+	}
+	return fmt.Sprintf("%d of %d buckets hold data; values have %d significant digits. "+
+		"Summary per metric of the %s bucket values, each the %s of its samples (%s):\n",
+		withData, buckets, queryMetricsDigits, shortDuration(width), aggregation, notes.String())
+}
+
+// hasIntervalMetric reports whether any of cols is an interval column.
+func hasIntervalMetric(cols []string, colTypes map[string]string) bool {
+	for _, c := range cols {
+		if colTypes[c] == "interval" {
+			return true
+		}
+	}
+	return false
+}
+
+// writeMetricsSummary writes one summary row per metric. peaks, when
+// not nil, summarizes each bucket's max, so its max is the metric's
+// highest sample, written as peak and peak_at.
+func writeMetricsSummary(sb *strings.Builder, cols []string, sums, peaks []metricSummary) {
+	header := []string{"metric", "min", "min_at", "max", "max_at", "avg", "last", "rise", "rise_at"}
+	if peaks != nil {
+		header = append(header, "peak", "peak_at")
+	}
+	sb.WriteString(strings.Join(header, "\t"))
+	sb.WriteString("\n")
 	for i, col := range cols {
 		s := sums[i]
-		sb.WriteString(col)
-		if s.count == 0 {
-			sb.WriteString("\t\t\t\t\t\t\t\t\n")
-			continue
-		}
-		fields := []string{
-			roundedMetricValue(s.minRaw), bucketTimeText(s.minAt),
-			roundedMetricValue(s.maxRaw), bucketTimeText(s.maxAt),
-			roundFloat(s.sum / float64(s.count)), roundedMetricValue(s.lastRaw),
-			"", "",
+		fields := make([]string, len(header))
+		fields[0] = col
+		if s.count > 0 {
+			copy(fields[1:], []string{
+				roundedMetricValue(s.minRaw), bucketTimeText(s.minAt),
+				roundedMetricValue(s.maxRaw), bucketTimeText(s.maxAt),
+				roundFloat(s.sum / float64(s.count)), roundedMetricValue(s.lastRaw),
+			})
 		}
 		if s.hasRise {
-			fields[6], fields[7] = roundFloat(s.rise), bucketTimeText(s.riseAt)
+			fields[7], fields[8] = roundFloat(s.rise), bucketTimeText(s.riseAt)
 		}
-		for _, f := range fields {
-			sb.WriteString("\t")
-			sb.WriteString(f)
+		if i < len(peaks) && peaks[i].count > 0 {
+			fields[9], fields[10] = roundedMetricValue(peaks[i].maxRaw), bucketTimeText(peaks[i].maxAt)
 		}
+		sb.WriteString(strings.Join(fields, "\t"))
 		sb.WriteString("\n")
 	}
 }
@@ -146,7 +181,9 @@ func bucketTimeText(t time.Time) string {
 // roundedMetricValue formats a metric value as formatMetricValue does,
 // with floating-point and fractional numeric values rounded to
 // queryMetricsDigits significant digits: an average of integer counters
-// otherwise carries seventeen.
+// otherwise carries seventeen. An interval is written as seconds, the
+// unit its average, sum and rise take, so every figure for an interval
+// metric reads alike whatever the aggregation.
 func roundedMetricValue(v any) string {
 	if ptr, ok := v.(*any); ok && ptr != nil {
 		v = *ptr
@@ -156,6 +193,10 @@ func roundedMetricValue(v any) string {
 		return roundFloat(x)
 	case float32:
 		return roundFloat(float64(x))
+	case pgtype.Interval:
+		if f, ok := metrics.ToFloat64(x); ok && x.Valid {
+			return roundFloat(f)
+		}
 	case pgtype.Numeric:
 		if x.Valid && !x.NaN && x.InfinityModifier == pgtype.Finite && x.Exp < 0 {
 			if f, ok := metrics.ToFloat64(x); ok {

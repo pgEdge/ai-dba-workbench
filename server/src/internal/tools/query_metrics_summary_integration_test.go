@@ -107,11 +107,15 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			want: []string{
 				"| Buckets: 49 x 30m | Aggregation: avg\n",
 				"48 of 49 buckets hold data",
-				// The 10:00 bucket averages five samples of 10 and one of 100.
-				"numbackends\t10\t" + at("00:00") + "\t25\t" + at("10:00") + "\t10.3125\t10\t15\t" + at("10:00") + "\n",
+				"each the avg of its samples",
+				"peak: the highest single sample",
+				// The 10:00 bucket averages five samples of 10 and one of
+				// 100; the peak keeps the 100.
+				"numbackends\t10\t" + at("00:00") + "\t25\t" + at("10:00") + "\t10.3125\t10\t15\t" + at("10:00") +
+					"\t100\t" + at("10:00") + "\n",
 				// 6 samples of +5 a bucket, then the jump of 500.
 				"xact_commit\t1012.5\t" + at("00:00") + "\t2922.5\t" + at("23:30") + "\t",
-				"\t530\t" + at("15:00") + "\n",
+				"\t530\t" + at("15:00") + "\t2935\t" + at("23:30") + "\n",
 				"Series left out for 9 metrics",
 			},
 		},
@@ -135,6 +139,14 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			name: "explicit buckets keep their count",
 			args: day(map[string]any{"buckets": float64(150), "metrics": "numbackends", "series": false}),
 			want: []string{"| Buckets: 151 x 9m36s |", "numbackends\t"},
+		},
+		{
+			name: "aggregation max: no separate peak",
+			args: day(map[string]any{"metrics": "numbackends", "aggregation": "max", "series": false}),
+			want: []string{
+				"rise_at\n",
+				"numbackends\t10\t" + at("00:00") + "\t100\t" + at("10:00") + "\t",
+			},
 		},
 		{
 			name:       "narrow probe, defaults: series",
@@ -167,6 +179,53 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("interval metric reads in seconds", func(t *testing.T) {
+		for _, sql := range []string{
+			`DROP TABLE IF EXISTS metrics.pg_stat_replication`,
+			`CREATE TABLE metrics.pg_stat_replication (connection_id integer NOT NULL,
+                collected_at timestamptz NOT NULL, replay_lag interval)`,
+			// Lag is 1s, except 45.25s at 10:10.
+			`INSERT INTO metrics.pg_stat_replication
+                SELECT $1, t, CASE WHEN t = '2026-01-05T10:10:00Z'
+                    THEN interval '45.25 seconds' ELSE interval '1 second' END
+                FROM generate_series(0, 287) n,
+                    LATERAL (SELECT '2026-01-05T00:00:00Z'::timestamptz + n * interval '5 minutes' AS t) s`,
+		} {
+			var err error
+			if strings.Contains(sql, "$1") {
+				_, err = f.pool.Exec(ctx, sql, f.live)
+			} else {
+				_, err = f.pool.Exec(ctx, sql)
+			}
+			if err != nil {
+				t.Fatalf("seed: %v\n%s", err, sql)
+			}
+		}
+		t.Cleanup(func() {
+			if _, err := f.pool.Exec(context.Background(), `DROP TABLE IF EXISTS metrics.pg_stat_replication`); err != nil {
+				t.Logf("drop pg_stat_replication: %v", err)
+			}
+		})
+		for _, agg := range []string{"avg", "max"} {
+			text, isErr := toolText(t, tool, day(map[string]any{
+				"probe_name": "pg_stat_replication", "aggregation": agg, "series": false}))
+			if isErr {
+				t.Fatalf("%s: query_metrics error: %s", agg, text)
+			}
+			want := "interval metrics are in seconds"
+			if agg == "avg" {
+				// Six samples of 1s and one of 45.25s average 8.375s.
+				want = "replay_lag\t1\t" + at("00:00") + "\t8.375\t" + at("10:00") +
+					"\t1.15365\t1\t7.375\t" + at("10:00") + "\t45.25\t" + at("10:00") + "\n"
+			} else if !strings.Contains(text, "replay_lag\t1\t"+at("00:00")+"\t45.25\t"+at("10:00")+"\t1.92188\t1\t") {
+				t.Errorf("max: interval figures not all in seconds:\n%s", text)
+			}
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: result lacks %q:\n%s", agg, want, text)
+			}
+		}
+	})
 
 	t.Run("window without data", func(t *testing.T) {
 		text, isErr := toolText(t, tool, day(map[string]any{

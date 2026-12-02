@@ -93,10 +93,12 @@ Use this tool to:
 A header line with the window, bucket count and width, and how many buckets
 hold data; then a TSV summary, one row per metric: min, max and the bucket
 each occurred in, avg, last, and rise (the largest change between consecutive
-buckets, where a counter spikes) with its bucket. The summary usually answers
-"was there a spike, when and how big" alone. Then, when series is on, TSV
-with bucket_time and one column per metric. Values have 6 significant
-digits.
+buckets, where a counter spikes) with its bucket. These are figures of the
+bucket values, so a spike shorter than a bucket shows diluted; unless
+aggregation is max, peak and peak_at give the highest single sample and its
+bucket. The summary usually answers "was there a spike, when and how big"
+alone. Then, when series is on, TSV with bucket_time and one column per
+metric. Values have 6 significant digits; interval metrics are in seconds.
 </output>
 
 <examples>
@@ -110,7 +112,7 @@ Start with the default call and read the summary. To see the shape around a
 peak, name the metrics you need and narrow time_start/time_end to that
 window rather than raising buckets.
 </rate_limit_awareness>`,
-			CompactDescription: `Query time-series metrics from the datastore with time bucketing and aggregation. Requires probe_name (from list_probes). Returns a summary per metric (min, max, avg, last, largest rise, and when) that usually answers alone; the per-bucket series comes with it when metrics names the columns you need (or series is true). Supports avg/sum/min/max/last aggregation; filter by database_name, schema_name, or table_name.`,
+			CompactDescription: `Query time-series metrics from the datastore with time bucketing and aggregation. Requires probe_name (from list_probes). Returns a summary per metric (min, max, avg, last, largest rise, highest single sample, and when) that usually answers alone; the per-bucket series comes with it when metrics names the columns you need (or series is true). Supports avg/sum/min/max/last aggregation; filter by database_name, schema_name, or table_name.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -343,34 +345,10 @@ window rather than raising buckets.
 				return mcp.NewToolError(fmt.Sprintf("Failed to build query: %v", err))
 			}
 
-			rows, err := pool.Query(ctx, query, queryArgs...)
+			times, values, err := queryMetricBuckets(ctx, pool, query, queryArgs, len(metricCols))
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Failed to query metrics: %v", err))
 			}
-			defer rows.Close()
-
-			// Each bucket's time, and its values with nil where the
-			// bucket holds none.
-			var times []time.Time
-			var values [][]any
-			for rows.Next() {
-				var bucketTime time.Time
-				row := make([]any, len(metricCols))
-				ptrs := make([]any, len(metricCols)+1)
-				ptrs[0] = &bucketTime
-				for i := range row {
-					ptrs[i+1] = &row[i]
-				}
-				if err := rows.Scan(ptrs...); err != nil {
-					return mcp.NewToolError(fmt.Sprintf("Failed to scan row: %v", err))
-				}
-				times = append(times, bucketTime)
-				values = append(values, row)
-			}
-			if err := rows.Err(); err != nil {
-				return mcp.NewToolError(fmt.Sprintf("Error iterating results: %v", err))
-			}
-
 			withData := 0
 			for _, row := range values {
 				for _, v := range row {
@@ -384,16 +362,33 @@ window rather than raising buckets.
 				return mcp.NewToolSuccess(fmt.Sprintf("No metrics data found for probe '%s' in the specified time range.", probeName))
 			}
 
+			// A bucket's average hides a spike shorter than the bucket,
+			// so the summary also gives each metric's highest sample,
+			// read as the max of each bucket; with aggregation max the
+			// buckets already hold it.
+			var peaks []metricSummary
+			if aggregation != "max" {
+				peakQuery, peakArgs, err := metrics.BuildMetricsQuery(probeName, metricCols, colTypes, connectionID, timeStart, timeEnd, buckets, "max", filters)
+				if err != nil {
+					return mcp.NewToolError(fmt.Sprintf("Failed to build query: %v", err))
+				}
+				peakTimes, peakValues, err := queryMetricBuckets(ctx, pool, peakQuery, peakArgs, len(metricCols))
+				if err != nil {
+					return mcp.NewToolError(fmt.Sprintf("Failed to query metrics: %v", err))
+				}
+				peaks = summarizeMetrics(peakTimes, peakValues, len(metricCols))
+			}
+
+			width := metrics.BucketWidth(timeStart, timeEnd, buckets)
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "Probe: %s | Connection: %d | Time: %s to %s | Buckets: %d x %s | Aggregation: %s\n",
 				probeName, connectionID,
 				timeStart.Format(time.RFC3339),
 				timeEnd.Format(time.RFC3339),
-				len(times), shortDuration(metrics.BucketWidth(timeStart, timeEnd, buckets)), aggregation)
-			fmt.Fprintf(&sb, "%d of %d buckets hold data; values have %d significant digits. "+
-				"Summary per metric (rise: the largest change between consecutive buckets with data):\n",
-				withData, len(times), queryMetricsDigits)
-			writeMetricsSummary(&sb, metricCols, summarizeMetrics(times, values, len(metricCols)))
+				len(times), shortDuration(width), aggregation)
+			sb.WriteString(metricsSummaryIntro(withData, len(times), width, aggregation,
+				peaks != nil, hasIntervalMetric(metricCols, colTypes)))
+			writeMetricsSummary(&sb, metricCols, summarizeMetrics(times, values, len(metricCols)), peaks)
 
 			if !series {
 				sb.WriteString("\n")
@@ -420,6 +415,37 @@ window rather than raising buckets.
 			return mcp.NewToolSuccess(sb.String())
 		},
 	}
+}
+
+// queryMetricBuckets runs a bucketed metrics query and returns each
+// bucket's time and its values, nil where the bucket holds none.
+func queryMetricBuckets(ctx context.Context, pool *pgxpool.Pool, query string, args []any, metricCount int) ([]time.Time, [][]any, error) {
+	rows, err := pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query: %w", err)
+	}
+	defer rows.Close()
+
+	var times []time.Time
+	var values [][]any
+	for rows.Next() {
+		var bucketTime time.Time
+		row := make([]any, metricCount)
+		ptrs := make([]any, metricCount+1)
+		ptrs[0] = &bucketTime
+		for i := range row {
+			ptrs[i+1] = &row[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, nil, fmt.Errorf("scan row: %w", err)
+		}
+		times = append(times, bucketTime)
+		values = append(values, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate rows: %w", err)
+	}
+	return times, values, nil
 }
 
 // queryMetricsProbeInterval resolves a probe's collection interval; a

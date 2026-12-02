@@ -255,7 +255,8 @@ a monitored server (`queryTimeout`, `listDatabasesTimeout`) stay fixed.
   so a float8 of 1e300 now prints all 301 digits. query_metrics is the
   exception: `roundedMetricValue` (`tools/query_metrics_summary.go`)
   rounds floats and fractional numerics to six significant digits, still
-  without an exponent, before falling back to FormatValue. And an
+  without an exponent, and writes an interval as seconds, before falling
+  back to FormatValue. And an
   interval sum, computed as `sum(EXTRACT(EPOCH ...)::float8) * INTERVAL
   '1 second'`, carries the whole duration in the time field:
   `50:00:00.100003` where PostgreSQL's own `sum(interval)` printed

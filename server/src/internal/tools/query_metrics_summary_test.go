@@ -35,11 +35,16 @@ func TestQueryMetricsDefaultBucketCount(t *testing.T) {
 		{"24h", day, 5 * time.Minute, 48},
 		{"7d", 7 * day, 5 * time.Minute, 56},
 		{"30d", 30 * day, 5 * time.Minute, 60},
-		{"365d uses a week", 365 * day, 0, 53},
+		{"365d uses a week", 365 * day, 0, 52},
 		{"beyond the widest width", 3650 * day, 0, 60},
 		{"empty window", 0, 0, 1},
 		{"probe slower than the window", time.Hour, 2 * time.Hour, 1},
 		{"uneven span", 50 * time.Minute, 0, 50},
+		// Rounding the count up would halve the width to 45m and 30.5s,
+		// below the probe interval.
+		{"90m at an hourly probe", 90 * time.Minute, time.Hour, 1},
+		{"61s at a 60s probe", 61 * time.Second, time.Minute, 1},
+		{"2h59m at an hourly probe", 179 * time.Minute, time.Hour, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -92,6 +97,9 @@ func TestRoundedMetricValue(t *testing.T) {
 		{"fractional numeric rounded", pgtype.Numeric{Int: big.NewInt(1234567891), Exp: -4, Valid: true}, "123457"},
 		{"NaN numeric", pgtype.Numeric{NaN: true, Valid: true}, "NaN"},
 		{"text", "x", "x"},
+		{"interval as seconds", pgtype.Interval{Microseconds: 45250000, Valid: true}, "45.25"},
+		{"interval with days", pgtype.Interval{Days: 1, Microseconds: 1500000, Valid: true}, "86401.5"},
+		{"invalid interval", pgtype.Interval{}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,7 +143,7 @@ func TestSummarizeAndWriteMetrics(t *testing.T) {
 	sums := summarizeMetrics(times, rows, len(cols))
 
 	var sb strings.Builder
-	writeMetricsSummary(&sb, cols, sums)
+	writeMetricsSummary(&sb, cols, sums, nil)
 	got := strings.Split(strings.TrimSuffix(sb.String(), "\n"), "\n")
 	want := []string{
 		"metric\tmin\tmin_at\tmax\tmax_at\tavg\tlast\trise\trise_at",
@@ -156,7 +164,7 @@ func TestSummarizeAndWriteMetrics(t *testing.T) {
 	// One value: no rise to report.
 	one := summarizeMetrics(times[:1], rows[:1], 1)
 	sb.Reset()
-	writeMetricsSummary(&sb, cols[:1], one)
+	writeMetricsSummary(&sb, cols[:1], one, nil)
 	if !strings.HasSuffix(sb.String(), "\t10\t10\t\t\n") {
 		t.Errorf("single-bucket summary = %q, want empty rise fields", sb.String())
 	}
@@ -168,5 +176,68 @@ func TestSeriesOmittedNote(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("seriesOmittedNote(24) = %q, want it to contain %q", got, want)
 		}
+	}
+}
+
+func TestWriteMetricsSummaryPeaks(t *testing.T) {
+	t0 := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	times := []time.Time{t0, t0.Add(30 * time.Minute)}
+	// Bucket averages hide a short spike that the bucket maxima keep.
+	avgs := [][]any{{10.0, nil}, {48.0, nil}}
+	maxes := [][]any{{12.0, nil}, {180.0, nil}}
+	cols := []string{"numbackends", "empty"}
+
+	var sb strings.Builder
+	writeMetricsSummary(&sb, cols, summarizeMetrics(times, avgs, 2), summarizeMetrics(times, maxes, 2))
+	want := "metric\tmin\tmin_at\tmax\tmax_at\tavg\tlast\trise\trise_at\tpeak\tpeak_at\n" +
+		"numbackends\t10\t2026-01-05T00:00:00Z\t48\t2026-01-05T00:30:00Z\t29\t48\t38\t2026-01-05T00:30:00Z" +
+		"\t180\t2026-01-05T00:30:00Z\n" +
+		"empty\t\t\t\t\t\t\t\t\t\t\n"
+	if got := sb.String(); got != want {
+		t.Errorf("summary =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestMetricsSummaryIntro(t *testing.T) {
+	tests := []struct {
+		name      string
+		agg       string
+		peaks     bool
+		intervals bool
+		want      []string
+		dontWant  []string
+	}{
+		{"avg with peaks", "avg", true, false,
+			[]string{"47 of 49 buckets", "of the 30m bucket values, each the avg of its samples",
+				"peak: the highest single sample"},
+			[]string{"seconds"}},
+		{"max with intervals", "max", false, true,
+			[]string{"each the max of its samples", "interval metrics are in seconds"},
+			[]string{"peak"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := metricsSummaryIntro(47, 49, 30*time.Minute, tt.agg, tt.peaks, tt.intervals)
+			for _, w := range tt.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("intro %q lacks %q", got, w)
+				}
+			}
+			for _, w := range tt.dontWant {
+				if strings.Contains(got, w) {
+					t.Errorf("intro %q has %q", got, w)
+				}
+			}
+		})
+	}
+}
+
+func TestHasIntervalMetric(t *testing.T) {
+	types := map[string]string{"lag": "interval", "n": "bigint"}
+	if !hasIntervalMetric([]string{"n", "lag"}, types) {
+		t.Error("hasIntervalMetric with an interval column = false")
+	}
+	if hasIntervalMetric([]string{"n"}, types) {
+		t.Error("hasIntervalMetric without an interval column = true")
 	}
 }

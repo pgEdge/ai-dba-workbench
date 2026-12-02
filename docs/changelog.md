@@ -232,15 +232,17 @@ project adheres to
   to read. Seven days of `pg_stat_database` at the default 150 buckets
   could exceed 70,000 characters, mostly averages printed to seventeen
   significant digits. Each result now starts with a summary per metric
-  (minimum, maximum and their buckets, average, last value, and the
-  largest rise between buckets), which answers most questions about a
+  (minimum, maximum and their buckets, average, last value, the
+  largest rise between buckets, and the highest single sample, which a
+  bucket average would dilute), which answers most questions about a
   spike alone. When `buckets` is omitted the tool uses at most 60
   buckets, scaled to the time range and no narrower than the probe's
   collection interval. A probe with more than 8 metrics returns the
   summary only unless `metrics` names the columns or `series` is true.
-  Values are rounded to six significant digits, and a range with no
-  data says so rather than listing empty buckets. The web client's
-  analysis flows describe the same behaviour.
+  Values are rounded to six significant digits, interval values are
+  given in seconds, and a range with no data says so rather than
+  listing empty buckets. The web client's analysis flows describe the
+  same behaviour.
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

@@ -91,6 +91,12 @@ project adheres to
   last reply held only SQL or other fragments, that last reply
   replaced the report; the client now keeps the earlier report.
 
+- List MCP tools in a stable order, sorted by name, from both
+  `tools/list` and `GET /api/v1/mcp/tools`. The order used to change
+  between requests, so the tool list the web client sends to the LLM
+  differed from request to request and prompt caching could not reuse
+  it.
+
 - Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
   configuration that the RPM and Debian packages install as
   `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120

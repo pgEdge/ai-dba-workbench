@@ -15,6 +15,13 @@ import (
 	"fmt"
 )
 
+// ErrMCPPrivilegeNotFound reports that an MCP privilege identifier is
+// not registered, so a front end can tell it from a store failure.
+var ErrMCPPrivilegeNotFound = errors.New("privilege not found")
+
+// ErrMCPPrivilegeGrantNotFound reports that a revoke matched no grant.
+var ErrMCPPrivilegeGrantNotFound = errors.New("privilege grant not found")
+
 // =============================================================================
 // MCP Privilege Registration
 // =============================================================================
@@ -339,7 +346,7 @@ func (s *AuthStore) grantMCPPrivilegeByName(actor Actor, groupID int64,
 			identifier,
 		).Scan(&privilegeID)
 		if errors.Is(err, sql.ErrNoRows) {
-			err = fmt.Errorf("privilege not found: %s", identifier)
+			err = fmt.Errorf("%w: %s", ErrMCPPrivilegeNotFound, identifier)
 			return err
 		}
 		if err != nil {
@@ -426,7 +433,7 @@ func (s *AuthStore) revokeMCPPrivilege(actor Actor, groupID,
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rows == 0 {
-		err = fmt.Errorf("privilege grant not found")
+		err = ErrMCPPrivilegeGrantNotFound
 		return err
 	}
 
@@ -512,7 +519,7 @@ func (s *AuthStore) revokeMCPPrivilegeByName(actor Actor, groupID int64,
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rows == 0 {
-		err = fmt.Errorf("privilege grant not found")
+		err = ErrMCPPrivilegeGrantNotFound
 		return err
 	}
 

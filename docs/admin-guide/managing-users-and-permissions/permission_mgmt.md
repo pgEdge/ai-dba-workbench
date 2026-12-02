@@ -292,6 +292,17 @@ The command confirms the grant:
 Granted privilege 'query_database' to group 'dba-team'
 ```
 
+To grant `All MCP Privileges`, pass `*` as the identifier; quote it so the
+shell does not expand it. The wildcard grant replaces the group's individual
+MCP grants, and `-revoke-privilege` accepts `*` in the same way:
+
+```bash
+./bin/ai-dba-server -grant-privilege -group dba-team -privilege '*'
+```
+
+The command refuses an identifier that is not registered and names the
+`-list-privileges` command, which lists the identifiers you can grant.
+
 You can revoke an MCP privilege at the command line with the
 `-revoke-privilege` command:
 

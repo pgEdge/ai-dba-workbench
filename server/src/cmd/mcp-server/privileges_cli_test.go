@@ -10,6 +10,8 @@
 package main
 
 import (
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -65,9 +67,154 @@ func TestMCPPrivilegeGrantRevokeCommands(t *testing.T) {
 			expectCLIError(t, cmd(dataDir, "ops", ""), "privilege identifier is required")
 			expectCLIError(t, cmd(blockingDataDir(t), "ops", "describe_datastore"), "failed to open auth store")
 			expectCLIError(t, cmd(dataDir, "missing", "describe_datastore"), "group 'missing' not found")
-			expectCLIError(t, cmd(dataDir, "ops", "no_such_tool"), "privilege 'no_such_tool' not found")
 		})
 	}
+}
+
+// TestMCPPrivilegeCommandsIdentifiers drives the CLI grant and revoke
+// commands with the wildcard, a registered privilege and an unknown one,
+// checking the CLI accepts exactly what the shared store path accepts.
+func TestMCPPrivilegeCommandsIdentifiers(t *testing.T) {
+	tests := []struct {
+		name       string
+		identifier string
+		// preGrant grants the identifier before the revoke case runs.
+		preGrant  bool
+		grantErr  string
+		grantShow string
+		revokeErr string
+	}{
+		{
+			name:       "wildcard",
+			identifier: "*",
+			preGrant:   true,
+			grantShow:  "* (all MCP privileges)",
+		},
+		{
+			name:       "registered",
+			identifier: "describe_datastore",
+			preGrant:   true,
+			grantShow:  "[tool] describe_datastore",
+		},
+		{
+			name:       "unknown",
+			identifier: "no_such_tool",
+			grantErr:   "privilege 'no_such_tool' not found; run -list-privileges",
+			revokeErr:  "group 'ops' does not hold privilege 'no_such_tool'",
+		},
+		{
+			name:       "registered but not held",
+			identifier: "describe_datastore",
+			revokeErr:  "run -show-group-privileges -group 'ops'",
+		},
+		{
+			name:       "wildcard not held",
+			identifier: "*",
+			revokeErr:  "group 'ops' does not hold privilege '*'",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := newPrivilegeCLIStore(t)
+			var err error
+
+			if tc.preGrant || tc.grantErr != "" {
+				out := captureStdout(t, func() {
+					err = grantMCPPrivilegeCommand(dataDir, "ops", tc.identifier)
+				})
+				if tc.grantErr != "" {
+					expectCLIError(t, err, tc.grantErr)
+				} else {
+					want := "Granted privilege '" + tc.identifier + "' to group 'ops'"
+					if err != nil || !strings.Contains(out, want) {
+						t.Fatalf("grant: err=%v out=%q", err, out)
+					}
+					out = captureStdout(t, func() { err = showGroupPrivilegesCommand(dataDir, "ops") })
+					if err != nil || !strings.Contains(out, tc.grantShow) {
+						t.Fatalf("show after grant: err=%v out=%q", err, out)
+					}
+				}
+			}
+
+			out := captureStdout(t, func() {
+				err = revokeMCPPrivilegeCommand(dataDir, "ops", tc.identifier)
+			})
+			if tc.revokeErr != "" {
+				expectCLIError(t, err, tc.revokeErr)
+				return
+			}
+			want := "Revoked privilege '" + tc.identifier + "' from group 'ops'"
+			if err != nil || !strings.Contains(out, want) {
+				t.Fatalf("revoke: err=%v out=%q", err, out)
+			}
+			out = captureStdout(t, func() { err = showGroupPrivilegesCommand(dataDir, "ops") })
+			if err != nil || !strings.Contains(out, "MCP Privileges: None") {
+				t.Fatalf("show after revoke: err=%v out=%q", err, out)
+			}
+		})
+	}
+}
+
+// TestGrantMCPWildcardReplacesIndividualGrants checks the CLI wildcard
+// grant collapses individual grants into the wildcard, as REST does.
+func TestGrantMCPWildcardReplacesIndividualGrants(t *testing.T) {
+	dataDir := newPrivilegeCLIStore(t)
+
+	var err error
+	captureStdout(t, func() { err = grantMCPPrivilegeCommand(dataDir, "ops", "describe_datastore") })
+	if err != nil {
+		t.Fatalf("grant describe_datastore: %v", err)
+	}
+	captureStdout(t, func() { err = grantMCPPrivilegeCommand(dataDir, "ops", "*") })
+	if err != nil {
+		t.Fatalf("grant wildcard: %v", err)
+	}
+
+	store, err := openAuthStoreCLI(dataDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	group, err := store.GetGroupByName("ops")
+	if err != nil || group == nil {
+		t.Fatalf("get group: %v", err)
+	}
+	privs, err := store.ListGroupMCPPrivileges(group.ID)
+	if err != nil {
+		t.Fatalf("list group privileges: %v", err)
+	}
+	if len(privs) != 1 || privs[0].Identifier != "*" {
+		t.Fatalf("privileges = %v, want only the wildcard", privs)
+	}
+}
+
+// TestMCPPrivilegeCommandsStoreFailure checks a store failure other than
+// a missing privilege or grant is reported as such.
+func TestMCPPrivilegeCommandsStoreFailure(t *testing.T) {
+	dataDir := newPrivilegeCLIStore(t)
+	db, err := sql.Open("sqlite", filepath.Join(dataDir, "auth.db"))
+	if err != nil {
+		t.Fatalf("open auth.db: %v", err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO group_mcp_privileges (group_id, privilege_identifier_id)
+         SELECT id, 0 FROM user_groups WHERE name = 'ops'`,
+		`CREATE TRIGGER fail_grant BEFORE INSERT ON group_mcp_privileges
+         BEGIN SELECT RAISE(ABORT, 'grant blocked'); END`,
+		`CREATE TRIGGER fail_revoke BEFORE DELETE ON group_mcp_privileges
+         BEGIN SELECT RAISE(ABORT, 'revoke blocked'); END`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close auth.db: %v", err)
+	}
+
+	expectCLIError(t, grantMCPPrivilegeCommand(dataDir, "ops", "*"), "failed to grant privilege")
+	expectCLIError(t, revokeMCPPrivilegeCommand(dataDir, "ops", "*"), "failed to revoke privilege")
 }
 
 func TestConnectionPrivilegeGrantRevokeCommands(t *testing.T) {

@@ -10,6 +10,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -43,17 +44,13 @@ func grantMCPPrivilegeCommand(dataDir, groupName, identifier string) error {
 		return fmt.Errorf("group '%s' not found", groupName)
 	}
 
-	// Get privilege
-	priv, err := store.GetMCPPrivilege(identifier)
-	if err != nil {
-		return fmt.Errorf("failed to find privilege: %w", err)
-	}
-	if priv == nil {
-		return fmt.Errorf("privilege '%s' not found (register it first)", identifier)
-	}
-
-	// Grant privilege
-	if err := cliStore(store).GrantMCPPrivilege(group.ID, priv.ID); err != nil {
+	// The store resolves the identifier, including the "*" wildcard,
+	// exactly as the REST handler does.
+	if err := cliStore(store).GrantMCPPrivilegeByName(group.ID, identifier); err != nil {
+		if errors.Is(err, auth.ErrMCPPrivilegeNotFound) {
+			return fmt.Errorf("privilege '%s' not found; run -list-privileges "+
+				"to see registered identifiers, or use '*' for all", identifier)
+		}
 		return fmt.Errorf("failed to grant privilege: %w", err)
 	}
 
@@ -86,17 +83,12 @@ func revokeMCPPrivilegeCommand(dataDir, groupName, identifier string) error {
 		return fmt.Errorf("group '%s' not found", groupName)
 	}
 
-	// Get privilege
-	priv, err := store.GetMCPPrivilege(identifier)
-	if err != nil {
-		return fmt.Errorf("failed to find privilege: %w", err)
-	}
-	if priv == nil {
-		return fmt.Errorf("privilege '%s' not found", identifier)
-	}
-
-	// Revoke privilege
-	if err := cliStore(store).RevokeMCPPrivilege(group.ID, priv.ID); err != nil {
+	if err := cliStore(store).RevokeMCPPrivilegeByName(group.ID, identifier); err != nil {
+		if errors.Is(err, auth.ErrMCPPrivilegeGrantNotFound) {
+			return fmt.Errorf("group '%s' does not hold privilege '%s'; run "+
+				"-show-group-privileges -group '%s' to see its grants",
+				groupName, identifier, groupName)
+		}
 		return fmt.Errorf("failed to revoke privilege: %w", err)
 	}
 
@@ -255,6 +247,10 @@ func showGroupPrivilegesCommand(dataDir, groupName string) error {
 	} else {
 		fmt.Println("\nMCP Privileges:")
 		for _, priv := range result.MCPPrivileges {
+			if priv.Identifier == "*" {
+				fmt.Println("  - * (all MCP privileges)")
+				continue
+			}
 			fmt.Printf("  - [%s] %s\n", priv.ItemType, priv.Identifier)
 		}
 	}

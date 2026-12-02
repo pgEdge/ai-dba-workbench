@@ -175,7 +175,7 @@ To manage response sizes:
 			}
 
 			if !metrics.IsValidIdentifier(probeName) {
-				return mcp.NewToolError("Invalid probe name. Probe names must contain only letters, numbers, and underscores.")
+				return mcp.NewToolError(invalidProbeNameMessage(probeName))
 			}
 
 			connectionID, valid := connectionIDValue(args["connection_id"])
@@ -236,7 +236,14 @@ To manage response sizes:
 				return mcp.NewToolError(fmt.Sprintf("Failed to verify probe: %v", err))
 			}
 			if !exists {
-				return mcp.NewToolError(fmt.Sprintf("Probe '%s' not found. Use list_probes to see available probes.", probeName))
+				// A failed listing only loses the names from the message.
+				var names []string
+				if rels, lerr := metrics.ListProbeRelations(ctx, pool); lerr == nil {
+					for _, rel := range rels {
+						names = append(names, rel.Name)
+					}
+				}
+				return mcp.NewToolError(probeNotFoundMessage(probeName, names))
 			}
 
 			// Get metric columns from the probe
@@ -249,24 +256,17 @@ To manage response sizes:
 			if metricsArg, ok := args["metrics"].(string); ok && metricsArg != "" {
 				requestedMetrics := strings.Split(metricsArg, ",")
 				filteredCols := []string{}
+				var unknown []string
 				for _, m := range requestedMetrics {
 					m = strings.TrimSpace(m)
-					// Validate metric name
-					if !metrics.IsValidIdentifier(m) {
-						return mcp.NewToolError(fmt.Sprintf("Invalid metric name: %s", m))
+					if !containsName(metricCols, m) {
+						unknown = append(unknown, m)
+						continue
 					}
-					// Check if metric exists
-					found := false
-					for _, col := range metricCols {
-						if col == m {
-							filteredCols = append(filteredCols, m)
-							found = true
-							break
-						}
-					}
-					if !found {
-						return mcp.NewToolError(fmt.Sprintf("Metric '%s' not found in probe '%s'. Use describe_probe to see available metrics.", m, probeName))
-					}
+					filteredCols = append(filteredCols, m)
+				}
+				if len(unknown) > 0 {
+					return mcp.NewToolError(metricNamesError(unknown, probeName, metricCols))
 				}
 				metricCols = filteredCols
 			}

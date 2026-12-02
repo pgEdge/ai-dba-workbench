@@ -106,6 +106,18 @@ project adheres to
   differed from request to request and prompt caching could not reuse
   it.
 
+- Name the valid values in the `query_metrics` MCP tool's name errors,
+  so an assistant can correct its call after one error. The alert
+  analysis flow offers `query_metrics` without `list_probes` or
+  `describe_probe`, which the errors pointed to. An unknown probe now
+  lists the probe names, closest match first; unknown metrics are all
+  reported in one error with the probe's metric columns, closest match
+  first; and a metric given with a probe prefix, or a probe name given
+  as `probe.metric`, shows the accepted form with an example. Alert
+  metric names such as `pg_stat_replication.lag_bytes` are computed by
+  the alerter rather than stored, and the error now says so. More than
+  40 names are cut to the 10 closest, with the total.
+
 - Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
   configuration that the RPM and Debian packages install as
   `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120

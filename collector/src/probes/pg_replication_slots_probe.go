@@ -141,12 +141,12 @@ func (p *PgReplicationSlotsProbe) Execute(ctx context.Context, connectionName st
 		// PG13 and earlier without pg_stat_replication_slots
 		query = fmt.Sprintf(`
             SELECT
-                slot_name,
-                slot_type,
-                active,
+                rs.slot_name,
+                rs.slot_type,
+                rs.active,
                 %s,
                 %s,
-                pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes,
+                pg_wal_lsn_diff(pg_current_wal_lsn(), rs.restart_lsn) AS retained_bytes,
                 NULL::bigint AS spill_txns,
                 NULL::bigint AS spill_count,
                 NULL::bigint AS spill_bytes,
@@ -157,9 +157,9 @@ func (p *PgReplicationSlotsProbe) Execute(ctx context.Context, connectionName st
                 NULL::bigint AS total_count,
                 NULL::bigint AS total_bytes,
                 NULL::timestamptz AS stats_reset
-            FROM pg_replication_slots
-            WHERE restart_lsn IS NOT NULL
-            ORDER BY slot_name
+            FROM pg_replication_slots rs
+            WHERE rs.restart_lsn IS NOT NULL
+            ORDER BY rs.slot_name
         `, walStatusExpr, safeWalSizeExpr)
 	}
 

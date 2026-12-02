@@ -626,3 +626,50 @@ func TestProbeStore_PartitionError(t *testing.T) {
 		})
 	}
 }
+
+// TestProbeStore_InsertError reaches the "failed to store metrics"
+// branch in each probe's Store method: the partition is created on a
+// healthy connection, then a value of the wrong type for its column
+// makes the insert fail.
+func TestProbeStore_InsertError(t *testing.T) {
+	pool := requireIntegrationPool(t)
+
+	const notANumber = "not-a-number"
+	cases := []struct {
+		name  string
+		probe interface {
+			Store(context.Context, *pgxpool.Conn, int, time.Time, []map[string]any) error
+		}
+		metric map[string]any
+	}{
+		{"pg_replication_slots",
+			NewPgReplicationSlotsProbe(&ProbeConfig{Name: ProbeNamePgReplicationSlots}),
+			map[string]any{"slot_name": "s", "retained_bytes": notANumber}},
+		{"pg_stat_connection_security",
+			NewPgStatConnectionSecurityProbe(&ProbeConfig{Name: ProbeNamePgStatConnectionSecurity}),
+			map[string]any{"pid": notANumber}},
+		{"pg_stat_io",
+			NewPgStatIOProbe(&ProbeConfig{Name: ProbeNamePgStatIO}),
+			map[string]any{"backend_type": "x", "reads": notANumber}},
+		{"pg_stat_replication",
+			NewPgStatReplicationProbe(&ProbeConfig{Name: ProbeNamePgStatReplication}),
+			map[string]any{"role": "primary", "pid": notANumber}},
+		{"pg_stat_subscription",
+			NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription}),
+			map[string]any{"subname": "s", "pid": notANumber}},
+		{"pg_stat_wal",
+			NewPgStatWalProbe(&ProbeConfig{Name: ProbeNamePgStatWAL}),
+			map[string]any{"wal_records": notANumber}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := acquireConn(t, pool)
+			err := tc.probe.Store(context.Background(), conn, 1,
+				time.Now().UTC(), []map[string]any{tc.metric})
+			if err == nil || !strings.Contains(err.Error(), "failed to store metrics") {
+				t.Errorf("Store() error = %v, want an insert failure", err)
+			}
+		})
+	}
+}

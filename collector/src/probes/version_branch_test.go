@@ -11,8 +11,12 @@ package probes
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -188,5 +192,176 @@ func TestPgStatWalProbe_ExecuteVersionBranches(t *testing.T) {
 	for _, version := range []int{17, 18} {
 		rows, err := p.Execute(context.Background(), "wal-version-branches", conn, version)
 		requireOneRow(t, rows, err, "wal_records", int64(9))
+	}
+}
+
+// hideView returns a temporary pg_views that lists every view except
+// name, so a probe's existence check reports it missing.
+func hideView(name string) string {
+	return `CREATE TEMP VIEW pg_views AS SELECT * FROM pg_catalog.pg_views
+            WHERE viewname <> '` + name + `'`
+}
+
+func TestPgStatWalProbe_ExecuteWithoutWalView(t *testing.T) {
+	conn := shadowViews(t, hideView("pg_stat_wal"))
+	p := NewPgStatWalProbe(&ProbeConfig{Name: ProbeNamePgStatWAL})
+
+	// PostgreSQL 13 has no pg_stat_wal, so only the archiver columns
+	// carry values.
+	rows, err := p.Execute(context.Background(), "wal-no-view", conn, 13)
+	requireOneRow(t, rows, err, "wal_records", nil)
+	if _, ok := rows[0]["archived_count"]; !ok {
+		t.Error("archived_count missing from the archiver-only row")
+	}
+}
+
+func TestPgStatSubscriptionProbe_ExecuteWithoutStatsView(t *testing.T) {
+	conn := shadowViews(t, hideView("pg_stat_subscription_stats"), `
+        CREATE TEMP VIEW pg_stat_subscription AS SELECT
+            16384::oid AS subid, 'sub1'::name AS subname,
+            'apply'::text AS worker_type, 4242::integer AS pid,
+            NULL::integer AS leader_pid, NULL::oid AS relid,
+            '0/16B3748'::pg_lsn AS received_lsn,
+            now() AS last_msg_send_time, now() AS last_msg_receipt_time,
+            '0/16B3748'::pg_lsn AS latest_end_lsn, now() AS latest_end_time`)
+	p := NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription})
+
+	rows, err := p.Execute(context.Background(), "subscription-no-stats", conn, 16)
+	requireOneRow(t, rows, err, "subname", "sub1")
+	if rows[0]["apply_error_count"] != nil {
+		t.Errorf("apply_error_count = %v, want NULL without the stats view",
+			rows[0]["apply_error_count"])
+	}
+}
+
+func TestPgStatSubscriptionProbe_ExecuteErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		view string
+		want string
+	}{
+		{"stats check", `CREATE TEMP VIEW pg_views AS SELECT 1 AS x`,
+			"failed to check for pg_stat_subscription_stats view"},
+		{"query", `CREATE TEMP VIEW pg_stat_subscription AS SELECT 1 AS x`,
+			"failed to execute query"},
+	}
+	p := NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := shadowViews(t, tt.view)
+			_, err := p.Execute(context.Background(), "subscription-errors", conn, 16)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Execute() error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPgReplicationSlotsProbe_ExecuteVersionBranches(t *testing.T) {
+	conn := shadowViews(t, `
+        CREATE TEMP VIEW pg_replication_slots AS SELECT
+            'slot1'::name AS slot_name, 'physical'::text AS slot_type,
+            false AS active, 'reserved'::text AS wal_status,
+            NULL::bigint AS safe_wal_size, '0/0'::pg_lsn AS restart_lsn`)
+	p := NewPgReplicationSlotsProbe(&ProbeConfig{Name: ProbeNamePgReplicationSlots})
+
+	tests := []struct {
+		connName      string
+		statsView     bool
+		hasTotalCount bool
+	}{
+		{"slots-pg13", false, false},
+		{"slots-pg14", true, false},
+	}
+	for _, tt := range tests {
+		seedFeature(t, tt.connName, conn, "stat_replication_slots_available", tt.statsView)
+		seedFeature(t, tt.connName, conn, "replication_slots_total_count", tt.hasTotalCount)
+		rows, err := p.Execute(context.Background(), tt.connName, conn, 13)
+		requireOneRow(t, rows, err, "slot_name", "slot1")
+		if rows[0]["total_count"] != nil {
+			t.Errorf("%s: total_count = %v, want NULL", tt.connName, rows[0]["total_count"])
+		}
+	}
+}
+
+func TestPgStatConnectionSecurityProbe_ExecuteVersionBranches(t *testing.T) {
+	conn := shadowViews(t,
+		`CREATE TEMP VIEW pg_stat_ssl AS SELECT
+            4242::integer AS pid, true AS ssl, 'TLSv1.3'::text AS version,
+            'TLS_AES_256_GCM_SHA384'::text AS cipher, 256::integer AS bits,
+            NULL::text AS client_dn, NULL::numeric AS client_serial,
+            NULL::text AS issuer_dn`,
+		`CREATE TEMP VIEW pg_stat_gssapi AS SELECT
+            4242::integer AS pid, false AS gss_authenticated,
+            NULL::text AS principal, false AS encrypted`)
+	p := NewPgStatConnectionSecurityProbe(&ProbeConfig{Name: ProbeNamePgStatConnectionSecurity})
+
+	tests := []struct {
+		connName      string
+		gssapi        bool
+		credentialsOK bool
+	}{
+		{"security-no-gssapi", false, false},
+		{"security-no-delegation", true, false},
+	}
+	for _, tt := range tests {
+		seedFeature(t, tt.connName, conn, "gssapi_available", tt.gssapi)
+		seedFeature(t, tt.connName, conn, "credentials_delegated_column", tt.credentialsOK)
+		rows, err := p.Execute(context.Background(), tt.connName, conn, 15)
+		requireOneRow(t, rows, err, "pid", int32(4242))
+	}
+}
+
+func TestPgStatIOProbe_ExecuteWithoutEitherView(t *testing.T) {
+	pool := requireIntegrationPool(t)
+	conn := acquireConn(t, pool)
+	const connName = "io-no-views"
+	seedFeature(t, connName, conn, "pg_stat_io_exists", false)
+	seedFeature(t, connName, conn, "pg_stat_slru_exists", false)
+
+	p := NewPgStatIOProbe(&ProbeConfig{Name: ProbeNamePgStatIO})
+	rows, err := p.Execute(context.Background(), connName, conn, 12)
+	if err != nil || len(rows) != 0 {
+		t.Errorf("Execute() = %v, %v; want no rows and no error", rows, err)
+	}
+}
+
+// TestPgStatReplicationProbe_ExecuteStandbyWithoutReceiver runs the
+// probe as though on a standby whose WAL receiver is not running.
+// pg_is_in_recovery() is a function, which a temporary schema cannot
+// shadow, so a stub in an ordinary schema is put ahead of pg_catalog in
+// search_path.
+func TestPgStatReplicationProbe_ExecuteStandbyWithoutReceiver(t *testing.T) {
+	conn := shadowViews(t)
+	ctx := context.Background()
+	schema := fmt.Sprintf("standby_stub_%d", time.Now().UnixNano())
+	ident := pgx.Identifier{schema}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+ident+";"+
+		"CREATE FUNCTION "+ident+".pg_is_in_recovery() RETURNS boolean"+
+		" LANGUAGE sql AS 'SELECT true';"+
+		"SET search_path = "+ident+", pg_catalog"); err != nil {
+		t.Fatalf("failed to create the recovery stub: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := conn.Exec(context.Background(),
+			"RESET search_path; DROP SCHEMA "+ident+" CASCADE"); err != nil {
+			t.Errorf("failed to drop the recovery stub: %v", err)
+		}
+	})
+
+	p := NewPgStatReplicationProbe(&ProbeConfig{Name: ProbeNamePgStatReplication})
+	rows, err := p.Execute(ctx, "standby-no-receiver", conn, 16)
+	requireOneRow(t, rows, err, "role", "standby")
+	if rows[0]["pid"] != 0 {
+		t.Errorf("sentinel pid = %v, want 0", rows[0]["pid"])
+	}
+}
+
+func TestPgStatReplicationProbe_ExecuteQueryError(t *testing.T) {
+	conn := shadowViews(t, `CREATE TEMP VIEW pg_stat_replication AS SELECT 1 AS x`)
+	p := NewPgStatReplicationProbe(&ProbeConfig{Name: ProbeNamePgStatReplication})
+	_, err := p.Execute(context.Background(), "replication-query-error", conn, 16)
+	if err == nil || !strings.Contains(err.Error(), "failed to execute query") {
+		t.Errorf("Execute() error = %v, want a query failure", err)
 	}
 }

@@ -76,8 +76,11 @@ func TestCountRows_Database(t *testing.T) {
 	})
 
 	// Clauses that PostgreSQL would run as a read of another table,
-	// which count_rows must refuse before they reach the database.
+	// which count_rows must refuse before they reach the database. The
+	// cast of a scalar subquery would otherwise return the value it
+	// read in the failed cast's error message.
 	for _, where := range []string{
+		"(SELECT rolpassword FROM pg_authid LIMIT 1)::int = 1",
 		"false UNION ALL SELECT length(rolname)::bigint FROM pg_authid ORDER BY 1 DESC LIMIT 1",
 		"query_to_xml('select rolpassword from pg_authid',true,false,'')::text like '%SCRAM%'",
 		"table_to_xml('pg_authid',true,false,'')::text like '%SCRAM%'",
@@ -88,7 +91,8 @@ func TestCountRows_Database(t *testing.T) {
 			resp := callTool(t, tool, ctx, args)
 			text := responseText(resp)
 			if !resp.IsError || !strings.Contains(text, "Invalid WHERE clause") ||
-				strings.Contains(text, "Count:") {
+				strings.Contains(text, "Count:") || strings.Contains(text, "SCRAM") ||
+				strings.Contains(text, "SQLSTATE") {
 				t.Fatalf("got %+v, want the WHERE clause refused", resp)
 			}
 		})

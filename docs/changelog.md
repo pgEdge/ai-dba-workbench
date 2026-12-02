@@ -652,13 +652,14 @@ project adheres to
   date and time, array, JSON, text search, range and network
   functions, cast only to an allow-list of built-in base types, and
   qualify a name only when it is one of the table's own columns;
-  anything more needs `query_database`. The tool also refuses relations in `pg_catalog`,
-  `information_schema`, other `pg_` schemas and those that belong to
-  an extension, and returns only the SQLSTATE of a database error,
-  since the message can quote a row's value. An unquoted column named
-  `fetch` must now be written as `"fetch"`, and a filter that uses
-  field selection such as `(x).field` or a function outside the
-  allow-list is refused.
+  anything more needs `query_database`. The tool also refuses
+  relations in `pg_catalog`, `information_schema`, other `pg_` schemas
+  and those that belong to an extension, and returns only the SQLSTATE
+  of a database error, since the message can quote a row's value. An
+  unquoted column named `fetch` must now be written as `"fetch"`, and
+  a filter that uses field selection such as `(x).field` or a function
+  outside the allow-list is refused.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,
@@ -666,6 +667,7 @@ project adheres to
   elsewhere no longer receives the credentials in the clear, whilst a
   local relay reached on any loopback address still works without
   TLS. (#843)
+
 - Check the supplied password against the stored hash on a failed
   login for a disabled account, including one locked out after too
   many failed attempts, rather than returning before any comparison;

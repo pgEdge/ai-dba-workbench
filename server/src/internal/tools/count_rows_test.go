@@ -760,6 +760,7 @@ func TestCountRowsInvalidWhereClause(t *testing.T) {
 		{"comment injection", "id = 1 -- ignore rest"},
 		{"subquery", "EXISTS (SELECT 1 FROM pg_authid)"},
 		{"table-reading function", "table_to_xml('pg_authid', true, false, '') IS NULL"},
+		{"scalar subquery in a cast", "(SELECT rolpassword FROM pg_authid LIMIT 1)::int = 1"},
 	}
 
 	for _, tt := range tests {

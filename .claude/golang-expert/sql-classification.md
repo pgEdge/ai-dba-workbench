@@ -72,8 +72,13 @@ do not copy either into another package.
   must be listed, because `dblink_exec` inside the string commits
   through its own session: `query_to_xml`, `ts_stat` and the like
   (core), and tablefunc's `crosstab*` and `connectby*` (prefixes, so
-  user C wrappers such as `crosstab_float_3_cols` match).
-  `TestTablefunc_WritesThroughReadOnlyTransaction` proves the write
+  user C wrappers such as `crosstab_float_3_cols` match), xml2's
+  `xpath_table`, pgRouting's `pgr_` and Citus's `run_command_on_`
+  (prefixes), and the `aws_s3` and orafce `dbms_sql` schemas (every
+  call qualified with them). Third-party statistics resets
+  (pg_stat_monitor, pg_qualstats, pg_stat_kcache, pg_wait_sampling)
+  are listed by name; non-core families are not checked against
+  `pg_proc`. `TestTablefunc_WritesThroughReadOnlyTransaction` proves the write
   and the classification when tablefunc and dblink can be installed.
 
 ## Prefixing EXPLAIN

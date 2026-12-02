@@ -30,7 +30,10 @@ import (
 // module pages), from the PostgreSQL 9.6 and 14 documentation for the
 // names older servers still use, and from the Spock 3.3, 4.0, 4.1, 5.0
 // and 6.0 install scripts, the pg_cron README, the pglogical 2
-// documentation and the pg_background README. The match errs towards
+// documentation and the pg_background README, with later additions from
+// the tablefunc and xml2 install scripts, the pgRouting, aws_s3, orafce,
+// pg_stat_monitor, pg_qualstats, pg_stat_kcache and pg_wait_sampling
+// documentation, and the Citus source. The match errs towards
 // calling a query a write: a false positive costs one confirmation
 // click, whereas a false negative runs the function without one.
 //
@@ -118,6 +121,15 @@ var sideEffectingFunctionFamilies = []struct {
 	{"tablefunc, which runs a query given as text", false, []string{
 		"crosstab", "crosstab2", "crosstab3", "crosstab4", "connectby",
 	}},
+	// xml2's xpath_table pastes its relation and criteria arguments into
+	// a query it runs, as connectby does.
+	{"xml2, which runs a query built from text", false, []string{
+		"xpath_table",
+	}},
+	{"third-party statistics resets", false, []string{
+		"pg_stat_monitor_reset", "pg_qualstats_reset",
+		"pg_stat_kcache_reset", "pg_wait_sampling_reset_profile",
+	}},
 	{"contrib modules", false, []string{
 		"pg_stat_statements_reset",
 		"pg_buffercache_evict", "pg_buffercache_evict_relation",
@@ -194,17 +206,23 @@ var sideEffectingFunctionPrefixes = []string{
 	// run the query given to them just as crosstab does.
 	"crosstab",
 	"connectby",
+	"pgr_",            // pgRouting, whose functions run an edges_sql query
+	"run_command_on_", // Citus, which runs a command on other nodes
 }
 
 // sideEffectingSchemas are the schemas in which every function call is
 // taken as a write: those of the replication and job-scheduling
 // extensions, whose functions mostly reconfigure the cluster or run SQL
-// later. A call qualified with one of these schemas is a write whatever
-// the function is called.
+// later, aws_s3, whose query_export_to_s3 runs a query given as text
+// and table_import_from_s3 writes, and orafce's dbms_sql, which runs
+// dynamic SQL. A call qualified with one of these schemas is a write
+// whatever the function is called.
 var sideEffectingSchemas = map[string]bool{
 	"spock":     true,
 	"pglogical": true,
 	"cron":      true,
+	"aws_s3":    true,
+	"dbms_sql":  true,
 }
 
 // sideEffectingFunctions is the union of the family lists, built once.

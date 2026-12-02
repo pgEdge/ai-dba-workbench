@@ -1052,6 +1052,17 @@ With no text at all the reply is an `isError` message; otherwise any
 last turn that stopped on `max_tokens`, including one cut mid-text
 (noted but not retried), ends the reply with `REPLY_CUT_OFF_NOTE`,
 which is shown only: the history keeps just the model's own text.
+An error reply (unknown tool, repeated-failure breaker, iteration
+limit) puts the earlier turns' text ahead of the error. A failed model
+request after such text throws `ChatLoopError` (`chatLoopError.ts`,
+kept apart so `useChat` tests can mock the loop) carrying
+`interimText`, which `useChat` shows ahead of its error line. Both
+build the content with `errorReplyContent`: the error alone as a
+string, or after model text as two text blocks, so the text survives
+the conversation store. `ChatMessage` renders the last text block of
+an `isError` message as the error (plain text, `pre-wrap`,
+`break-word`) and any earlier blocks as Markdown in a normal assistant
+bubble above it.
 
 `runAgenticLoop` returns `{ text, complete }`. A report still cut off
 at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with

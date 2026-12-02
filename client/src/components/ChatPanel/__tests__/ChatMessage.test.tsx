@@ -229,6 +229,69 @@ describe('ChatMessage', () => {
             expect(screen.getByText('An error occurred')).toBeInTheDocument();
         });
 
+        it('wraps long words and keeps line breaks in the error', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: 'An error occurred',
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByText('An error occurred')).toHaveStyle({
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+            });
+        });
+
+        it('renders text written before the error as Markdown', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [
+                    {
+                        type: 'text',
+                        text: '## Findings\n\nThe **outlier** is `pg_stat`.'
+                            + '\n\n```sql\nSELECT 1;\n```',
+                    },
+                    { type: 'text', text: 'An error occurred' },
+                ],
+                activity: [
+                    {
+                        name: 'query_database',
+                        status: 'completed',
+                        connectionId: 3,
+                        databaseName: 'appdb',
+                    },
+                ],
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByRole('heading', { name: 'Findings' }))
+                .toBeInTheDocument();
+            expect(screen.getByText('outlier').tagName).toBe('STRONG');
+            expect(screen.getByText('pg_stat').tagName).toBe('CODE');
+            const block = screen.getByTestId('chat-sql-block');
+            expect(block).toHaveTextContent('SELECT 1;');
+            expect(JSON.parse(block.dataset.targets ?? '{}').targets)
+                .toEqual([{ connectionId: 3, databaseName: 'appdb' }]);
+            expect(screen.queryByText(/##|\*\*|```/)).not.toBeInTheDocument();
+            expect(screen.getByText('An error occurred')).toHaveStyle({
+                wordBreak: 'break-word',
+            });
+        });
+
+        it('shows the last text block alone as the error', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'An error occurred' }],
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByText('An error occurred')).toBeInTheDocument();
+            expect(screen.queryByRole('heading')).not.toBeInTheDocument();
+        });
+
         it('renders error timestamp', () => {
             const message: ChatMessageData = {
                 role: 'assistant',

@@ -223,6 +223,11 @@ project adheres to
   longer counts as `All MCP Privileges` when the server decides what the token
   may grant.
 
+- Keep what the model had already written when a chat reply in the web
+  client ends in an error, such as a failed model request, a tool that
+  kept failing or the step limit. The reply showed only the error; it
+  now shows the earlier text followed by the error.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

@@ -22,6 +22,7 @@ import {
     REPLY_CUT_OFF_NOTE,
     buildRepeatedToolFailureMessage,
 } from '../chatAgenticLoop';
+import { ChatLoopError } from '../chatLoopError';
 import type { APIMessage, ToolDefinition } from '../chatTypes';
 import type {
     LLMContentBlock,
@@ -1897,6 +1898,184 @@ describe('chatAgenticLoop', () => {
                 expect(toolCalls(mockFetch)).toHaveLength(3);
                 expect(result.finalMessage.isError).toBeUndefined();
                 expect(result.finalMessage.content).toBe('All done.');
+            });
+        });
+
+        describe('error replies keep text from earlier turns', () => {
+            const finding = 'Found the outlier: hour 14.';
+
+            /** A turn that writes a finding and calls a tool. */
+            function findingTurn(
+                name = 'list_connections',
+                input: Record<string, unknown> = {},
+            ): LLMResponse {
+                return createToolUseResponse(
+                    [{ id: 't1', name, input }],
+                    finding,
+                );
+            }
+
+            /** Fetch that serves the given LLM turns, then `rest`. */
+            function fetchThen(
+                turns: LLMResponse[],
+                rest: () => Promise<Response>,
+            ): Mock<FetchFunction> {
+                const served = createMockFetch(turns);
+                let llmCalls = 0;
+                return vi.fn<FetchFunction>(async (url, init) => {
+                    if (url === '/api/v1/llm/chat' && llmCalls++ >= turns.length) {
+                        return rest();
+                    }
+                    return served(url, init);
+                });
+            }
+
+            it('keeps the text before the unknown-tool message', async () => {
+                const mockFetch = createMockFetch([
+                    findingTurn(),
+                    createToolUseResponse(
+                        [{ id: 't2', name: 'drop_database', input: {} }],
+                        'Let me fix it.',
+                    ),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    { type: 'text', text: `${finding}\n\nLet me fix it.` },
+                    { type: 'text', text: UNKNOWN_TOOL_MESSAGE },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: UNKNOWN_TOOL_MESSAGE,
+                });
+            });
+
+            it('shows only the unknown-tool message when there is no text', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse([
+                        { id: 't1', name: 'drop_database', input: {} },
+                    ]),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(UNKNOWN_TOOL_MESSAGE);
+            });
+
+            it('keeps the text before the repeated-failure message', async () => {
+                const denied = 'Access denied';
+                const mockFetch = createMockFetch(
+                    Array(MAX_REPEATED_TOOL_FAILURES).fill(findingTurn(
+                        'query_database',
+                        { query: 'SELECT 1' },
+                    )),
+                    new Map([
+                        ['query_database', createToolCallResponse(denied, true)],
+                    ]),
+                );
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+                const breaker = buildRepeatedToolFailureMessage(
+                    'query_database',
+                    denied,
+                );
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    {
+                        type: 'text',
+                        text: [finding, finding, finding].join('\n\n'),
+                    },
+                    { type: 'text', text: breaker },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: breaker,
+                });
+            });
+
+            it('keeps the text before the iteration-limit message', async () => {
+                const mockFetch = createMockFetch(
+                    [findingTurn(), createToolUseResponse([
+                        { id: 't2', name: 'list_connections', input: {} },
+                    ])],
+                );
+                const params = createLoopParams({
+                    maxIterations: 2,
+                    fetchFn: mockFetch,
+                });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    { type: 'text', text: finding },
+                    { type: 'text', text: ITERATION_LIMIT_MESSAGE },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: ITERATION_LIMIT_MESSAGE,
+                });
+            });
+
+            it('attaches the text to a failed LLM request', async () => {
+                const mockFetch = fetchThen([findingTurn()], async () =>
+                    stubResponse({
+                        ok: false,
+                        json: () => Promise.reject(new Error('unused')),
+                        text: () => Promise.resolve('Rate limit exceeded'),
+                    }));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe(
+                    'LLM request failed: Rate limit exceeded',
+                );
+                expect(error.interimText).toBe(finding);
+            });
+
+            it('attaches the text to a network failure', async () => {
+                const mockFetch = fetchThen([findingTurn()], () =>
+                    Promise.reject(new Error('Network down')));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe('Network down');
+                expect(error.interimText).toBe(finding);
+            });
+
+            it('throws a plain error when no text was written yet', async () => {
+                const mockFetch = vi.fn<FetchFunction>(() =>
+                    Promise.reject(new Error('Network down')));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).not.toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe('Network down');
+            });
+
+            it('still throws AbortError when cancelled after text', async () => {
+                const mockFetch = fetchThen([findingTurn()], () => {
+                    const abort = new Error('Aborted');
+                    abort.name = 'AbortError';
+                    return Promise.reject(abort);
+                });
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).not.toBeInstanceOf(ChatLoopError);
+                expect(error.name).toBe('AbortError');
             });
         });
 

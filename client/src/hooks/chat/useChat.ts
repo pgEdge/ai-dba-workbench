@@ -34,6 +34,7 @@ import {
     NO_MCP_PRIVILEGES_MESSAGE,
     runAgenticLoop,
 } from './chatAgenticLoop';
+import { ChatLoopError, errorReplyContent } from './chatLoopError';
 import { logger } from '../../utils/logger';
 
 // Re-export types that consuming modules import from this hook.
@@ -369,10 +370,15 @@ export function useChat(): UseChatReturn {
                 logger.error('Chat error:', err);
                 setError(errMessage);
 
-                // Add an error message to the visible conversation
+                // Add an error message to the visible conversation,
+                // after any text the model wrote before it failed.
+                const errorText = `Sorry, an error occurred: ${errMessage}`;
                 const errorAssistantMessage: ChatMessageData = {
                     role: 'assistant',
-                    content: `Sorry, an error occurred: ${errMessage}`,
+                    content: errorReplyContent(
+                        err instanceof ChatLoopError ? err.interimText : '',
+                        errorText,
+                    ),
                     timestamp: new Date().toISOString(),
                     isError: true,
                 };

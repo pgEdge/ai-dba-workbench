@@ -298,6 +298,15 @@ func TestCheckPredicate(t *testing.T) {
 		{"radix prefix after a zero", "x = 00x1", gluedNumber},
 		{"dollar after a radix integer", "x = 0x1F$a", gluedNumber},
 		{"radix prefix after another digit", "x = 1x1", gluedNumber},
+		// Releases that do not read radix integers lex 0xab( as 0
+		// followed by the call xab(, so a radix integer is refused
+		// before a parenthesis, however it is spaced.
+		{"call glued to a hexadecimal integer", "x = 0xab(1)", gluedNumber},
+		{"call glued to an octal integer", "x = 0o17(1)", gluedNumber},
+		{"call glued to a binary integer", "x = 0b101(1)", gluedNumber},
+		{"space before a call after a radix integer", "x = 0xface (1)", gluedNumber},
+		{"comment before a call after a radix integer", "x = 0xDEAD/* */(1)", gluedNumber},
+		{"radix integer before a call in parentheses", "x IN (0x1F(1))", gluedNumber},
 		{"underscore that no digit follows", "x = 1_x", gluedNumber},
 		{"trailing underscore", "x = 1_", gluedNumber},
 		{"double underscore", "x = 1__0", gluedNumber},

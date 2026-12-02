@@ -290,7 +290,12 @@ type callToken struct {
 	number bool
 	// radix is set on a glued 0 that, with the word after it, makes a
 	// hexadecimal, octal or binary integer as PostgreSQL 16 lexes one
-	// (see radixIntegerEnd), and that nothing else is glued to.
+	// (see radixIntegerEnd), that nothing else is glued to, and that no
+	// opening parenthesis follows. Releases that do not read radix
+	// integers lex 0xab( as 0 followed by the call xab(, so a radix
+	// integer before a parenthesis is left unmarked, and a caller that
+	// allows radix integers refuses it as a glued number whichever way
+	// the server splits it.
 	radix bool
 }
 
@@ -683,6 +688,13 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 
 		tokens = append(tokens, callToken{kind: punctuationKind(ch), text: string(ch)})
 		i++
+	}
+	// A radix integer's 0 is followed by its digits as a word, so the
+	// token after that word is the one that would make it a call.
+	for k := range tokens {
+		if tokens[k].radix && k+2 < len(tokens) && tokens[k+2].kind == openParenToken {
+			tokens[k].radix = false
+		}
 	}
 	return tokens, true
 }

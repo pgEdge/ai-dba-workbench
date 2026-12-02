@@ -132,6 +132,10 @@ do not copy either into another package.
   word glued to it, is exactly a PostgreSQL 16 hexadecimal, octal or
   binary integer (`radixIntegerEnd`: `0x_1F` yes, `0x1__F`, `0x1F_`
   and `0x1F'a'` no), which the predicate check accepts and consumes.
+  `radix` is cleared when an opening parenthesis follows the word,
+  through whitespace or comments, because releases without radix
+  integers lex `0xab(` as `0` then the call `xab(`; the predicate
+  check then refuses it as a glued number.
   Tokens also carry `literal` (any string constant) and `number`. The side-effect check instead reads a glued word as a
   `numeric` name token whose every suffix is checked, which catches
   what PostgreSQL 13 and 14 read as a number followed by a function

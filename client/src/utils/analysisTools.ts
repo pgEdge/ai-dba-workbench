@@ -94,7 +94,7 @@ export const TOOL_GET_METRIC_BASELINES: AnalysisTool = {
 
 export const TOOL_QUERY_METRICS: AnalysisTool = {
     name: "query_metrics",
-    description: "Query historical metric values with time-based aggregation. Each result starts with a summary per metric (min, max, avg, last, largest rise, and the bucket of each) that usually answers alone; the per-bucket series follows when metrics names the columns you need.",
+    description: "Query historical metric values with time-based aggregation. Each result starts with a summary per metric (min, max, avg, last, largest rise, highest single sample, and the bucket of each) that usually answers alone; the per-bucket series follows when metrics names the columns you need.",
     inputSchema: {
         type: "object",
         properties: {

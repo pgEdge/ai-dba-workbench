@@ -121,14 +121,19 @@ hold data, followed by these parts:
   the minimum, the maximum, the bucket in which each
   occurred, the average, the last value, and the rise
   (the largest change between consecutive buckets with
-  data) with its bucket.
+  data) with its bucket. These figures describe the
+  bucket values, so a spike shorter than a bucket shows
+  diluted; unless `aggregation` is `max`, the row also
+  gives the peak (the highest single sample) and its
+  bucket.
 - When the series is returned, a TSV table with a
   `bucket_time` column and one column per metric.
 - When the series is left out, a note that names how to
   request the series.
 
 Values are rounded to six significant digits; integer
-values are returned whole. A time range in which no
+values are returned whole, and interval values are
+returned as seconds. A time range in which no
 bucket holds data returns a message saying that no data
 was found.
 

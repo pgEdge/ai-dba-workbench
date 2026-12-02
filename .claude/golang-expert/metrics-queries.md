@@ -269,6 +269,12 @@ a monitored server (`queryTimeout`, `listDatabasesTimeout`) stay fixed.
   arithmetic treats months differently in the two engines, so it was
   not done. `TestQueryDatastoreAggregateFormatIntegration` pins both
   outputs.
+  A scanned `timestamptz` arrives in the process's local zone (pgx
+  ignores the session TimeZone), so query_metrics, get_timeline_events,
+  get_alert_history and recall_memories print times through
+  `formatUTC` (`tools/utc_time.go`) or `.UTC()` to match their UTC
+  windows; `tools/utc_time_test.go` fails under a non-UTC `TZ` without
+  it.
 - **No array parameters.** `= ANY($1)`, `= ANY($1::int[])`,
   `unnest($1)` and even a literal `'{2,3}'::int[]` or `'{a,b}'::text[]`
   fail ("Could not convert DuckDB type: UNKNOWN", or "Type VARCHAR ...

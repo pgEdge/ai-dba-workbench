@@ -97,7 +97,7 @@ llm:
   # gemini_api_key_file: "~/.gemini-api-key"
   ollama_url: "http://localhost:11434"
   max_tokens: 4096
-  temperature: 0.7
+  # temperature: 0.7
   max_iterations: 50
   compact_tool_descriptions: "auto"
   # reasoning_effort: "medium"

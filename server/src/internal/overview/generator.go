@@ -33,9 +33,6 @@ const (
 	// staleDuration is how long an overview is considered fresh.
 	staleDuration = 5 * time.Minute
 
-	// llmTemperature controls response creativity; low for factual output.
-	llmTemperature = 0.3
-
 	// scopedCacheMaxEntries limits the number of cached scoped summaries
 	// to prevent unbounded memory growth. When the limit is reached the
 	// oldest entries are evicted.
@@ -656,7 +653,6 @@ func (g *Generator) generateSummaryFromPrompt(ctx context.Context, system, data 
 		Messages:     []pgllm.Message{pgllm.UserText(data)},
 		SystemPrompt: system,
 		MaxTokens:    pgllm.Int(g.llmConfig.AnalysisMaxTokens()),
-		Temperature:  pgllm.Float(llmTemperature),
 	})
 	if err != nil {
 		return "", fmt.Errorf("LLM chat failed: %w", err)
@@ -685,7 +681,7 @@ func (g *Generator) createLLMClient() (pgllm.Client, error) {
 	// and the timeout-only-when-positive rule live in the shared llmproxy
 	// helper so the overview and server-info analysis paths stay in
 	// lock-step.
-	opts := g.llmConfig.BuildClientOptions(llmTemperature)
+	opts := g.llmConfig.BuildClientOptions()
 
 	client, err := pgllm.NewClient(provider, opts)
 	if err != nil {

@@ -98,6 +98,47 @@ func TestReloadResolvesPasswordFile(t *testing.T) {
 	}
 }
 
+// TestReloadLLMTemperature confirms that a reload picks up an added or
+// removed llm.temperature, so removing it returns to the unset default.
+func TestReloadLLMTemperature(t *testing.T) {
+	tests := []struct {
+		name   string
+		before string
+		after  string
+		want   *float64
+	}{
+		{name: "removed returns to unset", before: "llm:\n  temperature: 0.4\n", after: "", want: nil},
+		{name: "added zero is kept", before: "", after: "llm:\n  temperature: 0\n", want: float64Ptr(0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := writeReloadConfig(t, dir, "")
+			base, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			write := func(extra string) {
+				if err := os.WriteFile(cfgPath, append(append([]byte{}, base...), extra...), 0600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			flags := CLIFlags{ConfigFileSet: true, ConfigFile: cfgPath}
+			write(tt.before)
+			initial, err := LoadConfig(cfgPath, flags)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			rc := NewReloadableConfig(initial, cfgPath, flags)
+			write(tt.after)
+			if err := rc.Reload(); err != nil {
+				t.Fatalf("Reload: %v", err)
+			}
+			assertTemperature(t, rc.Get().LLM.Temperature(), tt.want)
+		})
+	}
+}
+
 // TestReloadMissingPasswordFileAbortsReload confirms that a reload whose
 // password_file cannot be read returns an error and does NOT swap the
 // active config.

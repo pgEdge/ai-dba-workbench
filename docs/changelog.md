@@ -38,6 +38,14 @@ project adheres to
 
 ### Changed
 
+- Send a sampling temperature only when `llm.temperature` is set. The
+  server previously sent 0.7 to the chat proxy and 0.3 to the AI
+  Overview, server analysis and alert reasoning, so models that reject
+  temperature, such as `claude-sonnet-5`, failed and retried requests.
+  Unset, the parameter is now omitted and the provider default applies;
+  set `llm.temperature: 0.7` to restore the previous chat behaviour. An
+  explicit value, 0 included, now applies to all four features.
+
 - Reorganise the documentation by task. Configuration reference pages
   for the server, collector, alerter and web client moved from
   `getting-started/configuration/` to a new top-level Configuration

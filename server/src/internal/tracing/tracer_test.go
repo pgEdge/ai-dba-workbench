@@ -11,6 +11,7 @@ package tracing
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,4 +241,157 @@ func TestEntryTypes(t *testing.T) {
 			t.Errorf("EntryType %v = %q, want %q", tt.entryType, string(tt.entryType), tt.expected)
 		}
 	}
+}
+
+// TestInitialize covers each way Initialize can leave the tracer, starting
+// from a fresh tracer every time through ResetForTesting.
+func TestInitialize(t *testing.T) {
+	tests := []struct {
+		name        string
+		path        func(t *testing.T) string
+		wantErr     bool
+		wantEnabled bool
+	}{
+		{
+			name:        "empty path disables tracing",
+			path:        func(*testing.T) string { return "" },
+			wantEnabled: false,
+		},
+		{
+			name: "valid path enables tracing",
+			path: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "trace.jsonl")
+			},
+			wantEnabled: true,
+		},
+		{
+			name: "unopenable path returns an error and disables tracing",
+			path: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing", "trace.jsonl")
+			},
+			wantErr:     true,
+			wantEnabled: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ResetForTesting()
+			t.Cleanup(ResetForTesting)
+
+			err := Initialize(tt.path(t))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Initialize() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got := IsEnabled(); got != tt.wantEnabled {
+				t.Errorf("IsEnabled() = %v, want %v", got, tt.wantEnabled)
+			}
+			if err := Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+		})
+	}
+}
+
+// TestResetForTesting checks that Initialize is a no-op on its second
+// call, and that ResetForTesting lets the next call open a fresh file even
+// after Close has already closed the first one.
+func TestResetForTesting(t *testing.T) {
+	ResetForTesting()
+	t.Cleanup(ResetForTesting)
+
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.jsonl")
+	second := filepath.Join(dir, "second.jsonl")
+
+	if err := Initialize(first); err != nil {
+		t.Fatalf("Initialize(first) error = %v", err)
+	}
+	if err := Initialize(second); err != nil {
+		t.Fatalf("Initialize(second) error = %v", err)
+	}
+	if _, err := os.Stat(second); !os.IsNotExist(err) {
+		t.Fatalf("second Initialize without a reset opened %s", second)
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Resetting after Close must tolerate the already-closed file.
+	ResetForTesting()
+	if IsEnabled() {
+		t.Fatal("IsEnabled() = true after ResetForTesting")
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("Close() on a reset tracer error = %v", err)
+	}
+
+	if err := Initialize(second); err != nil {
+		t.Fatalf("Initialize(second) after reset error = %v", err)
+	}
+	LogUserPrompt("sess", "token", "req", "after reset")
+	if err := Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	data, err := os.ReadFile(second)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", second, err)
+	}
+	if !strings.Contains(string(data), "after reset") {
+		t.Errorf("expected entry in fresh trace file, got: %s", data)
+	}
+
+	// Resetting with the file still open must close it.
+	ResetForTesting()
+	if err := Initialize(first); err != nil {
+		t.Fatalf("Initialize(first) after reset error = %v", err)
+	}
+	file := globalTracer.file
+	ResetForTesting()
+	if err := file.Close(); err == nil {
+		t.Error("expected ResetForTesting to have closed the open trace file")
+	}
+}
+
+// TestLogErrorsAndWriteFailure covers the error fields of the result and
+// error loggers, and the warning path when the trace file cannot be
+// written.
+func TestLogErrorsAndWriteFailure(t *testing.T) {
+	ResetForTesting()
+	t.Cleanup(ResetForTesting)
+
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	if err := Initialize(traceFile); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+
+	boom := errors.New("boom")
+	LogToolResult("sess", "token", "req", "tool", nil, boom, time.Second)
+	LogResourceResult("sess", "token", "req", "uri", nil, boom, time.Second)
+	LogError("sess", "token", "req", "context", boom)
+	if err := Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	data, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("failed to read trace file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 trace entries, got %d: %s", len(lines), data)
+	}
+	for i, line := range lines {
+		var entry TraceEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("entry %d: %v", i, err)
+		}
+		if entry.Error != "boom" {
+			t.Errorf("entry %d error = %q, want %q", i, entry.Error, "boom")
+		}
+	}
+
+	// The tracer is still enabled but its file is closed, so this write
+	// fails and is reported as a warning rather than a panic.
+	LogUserPrompt("sess", "token", "req", "lost")
 }

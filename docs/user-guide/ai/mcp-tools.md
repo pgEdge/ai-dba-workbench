@@ -25,8 +25,11 @@ curl -X POST http://localhost:8080/mcp/v1 \
 The response lists only the tools the token may call. Group privileges
 decide which tools the token's owner may use beyond those open to every
 user, and a token with an MCP scope is limited further to the tools in
-that scope; a superuser and a holder of the `*` privilege see every
-tool unless the token's scope narrows them.
+that scope, with two exceptions: a scope that includes `query_datastore`
+also allows `describe_datastore`, and every token can call `test_query`;
+see [Managing Tokens](../../admin-guide/managing-users-and-permissions/tokens.md).
+A superuser and a holder of the `*` privilege see every tool unless the
+token's scope narrows them.
 
 ## Monitored Database Tools
 

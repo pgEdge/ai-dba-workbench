@@ -719,9 +719,10 @@ uses it only in `CompactDescriptions`, which `setupLLMHandlers`
 `compactDescriptionSource` interface to build the LLM proxy's
 name-to-compact-description map. Anywhere else, use it in tests only.
 `TestToolsListMatchesCallPrivileges` (`internal/mcp`) checks, per
-principal (including no Authorization header, and a scoped token
-naming a tool its owner lacks), that `tools/list` names exactly the
-tools `tools/call` admits; it reads the public tool set from
+principal (including a scoped token naming a tool its owner lacks),
+that `tools/list` names exactly the tools `tools/call` admits, and
+that `tools/list` with no Authorization header returns 401 naming no
+tool; it reads the public tool set from
 `registerMCPPrivileges`' source with `go/parser`, since package main
 cannot be imported. The MCP `resources/list` and `prompts/list` still
 use the unfiltered `List()`.

@@ -129,10 +129,12 @@ func TestExecuteReadOnlyQueryIntegration(t *testing.T) {
 	})
 }
 
-// TestExecuteReadOnlyQueryCommitFailureIntegration cancels the context
-// once the query has finished, so the commit fails and is reported.
-func TestExecuteReadOnlyQueryCommitFailureIntegration(t *testing.T) {
-	tracer := &txRollbackTracer{cancelAfter: "commit_failure_probe"}
+// TestExecuteReadOnlyQueryCanceledAfterReadIntegration cancels the
+// context once the query has finished. The rows are already read and the
+// transaction ends with a rollback on a non-cancelable context, so the
+// result is returned.
+func TestExecuteReadOnlyQueryCanceledAfterReadIntegration(t *testing.T) {
+	tracer := &txRollbackTracer{cancelAfter: "canceled_after_read_probe"}
 	pool, closePool := newTracedToolsPool(t, tracer)
 	defer closePool()
 
@@ -142,13 +144,19 @@ func TestExecuteReadOnlyQueryCommitFailureIntegration(t *testing.T) {
 	tracer.cancel = cancel
 	tracer.mu.Unlock()
 
-	_, errResp := executeReadOnlyQuery(ctx, pool,
-		"SELECT 1 AS commit_failure_probe", 10, "")
-	if errResp == nil || !errResp.IsError {
-		t.Fatal("expected an error response")
+	qr, errResp := executeReadOnlyQuery(ctx, pool,
+		"SELECT 1 AS canceled_after_read_probe", 10, "")
+	if errResp != nil {
+		t.Fatalf("unexpected error response: %v", errResp.Content)
 	}
-	if text := errResp.Content[0].Text; !strings.Contains(text, "Failed to commit transaction") {
-		t.Errorf("unexpected message: %q", text)
+	if len(qr.Rows) != 1 {
+		t.Errorf("rows = %v, want one", qr.Rows)
+	}
+	tracer.mu.Lock()
+	defer tracer.mu.Unlock()
+	if tracer.rollbacks != 1 || tracer.rollbackCtxCanceled {
+		t.Errorf("rollbacks = %d, canceled = %v; want one rollback on a live context",
+			tracer.rollbacks, tracer.rollbackCtxCanceled)
 	}
 }
 

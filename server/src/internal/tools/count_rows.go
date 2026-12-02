@@ -162,10 +162,6 @@ Use count_rows to efficiently determine data volume:
 				return mcp.NewToolError(fmt.Sprintf("SQL Query:\n%s\n\nError: %v", sqlQuery, err))
 			}
 
-			if err := rot.Commit(); err != nil {
-				return mcp.NewToolError(fmt.Sprintf("Failed to commit transaction: %v", err))
-			}
-
 			// Log execution
 			logging.Info("count_rows_executed",
 				"schema", schema,

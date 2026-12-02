@@ -19,23 +19,9 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
-// ManagedTx wraps a pgx.Tx with a commit helper that tracks whether
-// the transaction has been committed. BeginReadOnlyTx returns a
-// *ManagedTx.
+// ManagedTx wraps the pgx.Tx that BeginReadOnlyTx opens.
 type ManagedTx struct {
-	Tx        pgx.Tx
-	ctx       context.Context
-	committed bool
-}
-
-// Commit commits the transaction and marks it as committed so the
-// deferred rollback becomes a no-op.
-func (m *ManagedTx) Commit() error {
-	err := m.Tx.Commit(m.ctx)
-	if err == nil {
-		m.committed = true
-	}
-	return err
+	Tx pgx.Tx
 }
 
 // ReadOnlyTx is a type alias kept for backward compatibility with
@@ -44,12 +30,13 @@ type ReadOnlyTx = ManagedTx
 
 // BeginReadOnlyTx starts a read-only transaction on the given pool with
 // panic recovery and a statement timeout. The caller must defer the
-// returned cleanup function and call Commit() on the ManagedTx when
-// the work is done.
+// returned cleanup function, which ends the transaction with a rollback:
+// the transaction is never committed, so nothing a statement in it
+// manages to create outlives it.
 //
 // On success the returned ManagedTx has:
-//   - A deferred cleanup that fires on panic (re-panics after rollback)
-//     or when the transaction was not committed.
+//   - A deferred cleanup that rolls back, re-panicking afterwards when
+//     it runs during a panic.
 //   - SET TRANSACTION READ ONLY already applied.
 //   - SET LOCAL statement_timeout = '10s' already applied.
 //
@@ -62,15 +49,13 @@ func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, e
 		return nil, &resp, func() {}
 	}
 
-	rot = &ManagedTx{Tx: tx, ctx: ctx}
+	rot = &ManagedTx{Tx: tx}
 
 	cleanup = func() {
-		if r := recover(); r != nil {
-			_ = rollback.Tx(ctx, tx) //nolint:errcheck // best effort cleanup on panic
+		r := recover()
+		_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+		if r != nil {
 			panic(r)
-		}
-		if !rot.committed {
-			_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
 		}
 	}
 

@@ -219,11 +219,6 @@ READ ONLY transaction to prevent side effects. However, be cautious with:
 				return mcp.NewToolError(fmt.Sprintf("Error iterating EXPLAIN output: %v", err))
 			}
 
-			// Commit the read-only transaction
-			if err := rot.Commit(); err != nil {
-				return mcp.NewToolError(fmt.Sprintf("Failed to commit transaction: %v", err))
-			}
-
 			// Format the output
 			var result strings.Builder
 			sanitizedConn := database.SanitizeConnStr(connStr)

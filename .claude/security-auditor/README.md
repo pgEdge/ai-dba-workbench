@@ -51,6 +51,10 @@ moved.
 - The exception to the injection rule is deliberate: MCP tools that
   run operator-supplied SQL execute it as written, under the
   monitored connection's own privileges.
+- The read-only MCP tools (`query_database`, `execute_explain`,
+  `count_rows`, `test_query`, `query_datastore`) run SQL through
+  `tools.BeginReadOnlyTx`, which always rolls back and never commits,
+  so nothing a statement creates in the transaction outlives the call.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.
   `ValidateDatabaseName` must still run on every override path: it is

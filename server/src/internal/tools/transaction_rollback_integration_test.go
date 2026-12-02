@@ -35,6 +35,7 @@ type txRollbackTracer struct {
 
 	lastSQL             string
 	rollbacks           int
+	commits             int
 	rollbackCtxCanceled bool
 	rollbackNoDeadline  bool
 	rollbackDeadline    time.Time
@@ -49,6 +50,9 @@ func (tr *txRollbackTracer) TraceQueryStart(
 	defer tr.mu.Unlock()
 
 	tr.lastSQL = data.SQL
+	if strings.EqualFold(strings.TrimSpace(data.SQL), "commit") {
+		tr.commits++
+	}
 	if strings.EqualFold(strings.TrimSpace(data.SQL), "rollback") {
 		tr.rollbacks++
 		if ctx.Err() != nil {

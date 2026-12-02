@@ -150,13 +150,14 @@ const mcpWildcardIdentifier = "*"
 // as "*", matching what GetTokenMCPScope returns.
 //
 // The outer query drops NULL identifiers, which the LEFT JOIN produces
-// for a scope row whose privilege has since been removed, so that the
-// result is a plain list of names.
+// for a scope row whose privilege has since been removed, and NULLIF
+// produces for a legacy row named "*", so that the result is a plain
+// list of names in which only the sentinel reads as the wildcard.
 func tokenMCPScopeNamesTx(tx *sql.Tx, tokenID int64) ([]string, error) {
 	return scanStringsTx(tx, `
         SELECT identifier FROM (
             SELECT CASE WHEN tms.privilege_identifier_id = ? THEN ?
-                        ELSE mpi.identifier END AS identifier
+                        ELSE NULLIF(mpi.identifier, ?) END AS identifier
             FROM token_mcp_scope tms
             LEFT JOIN mcp_privilege_identifiers mpi
                 ON mpi.id = tms.privilege_identifier_id
@@ -164,7 +165,7 @@ func tokenMCPScopeNamesTx(tx *sql.Tx, tokenID int64) ([]string, error) {
         )
         WHERE identifier IS NOT NULL
         ORDER BY identifier`, "failed to read token MCP scope",
-		MCPPrivilegeIDWildcard, mcpWildcardIdentifier, tokenID)
+		MCPPrivilegeIDWildcard, mcpWildcardIdentifier, mcpWildcardIdentifier, tokenID)
 }
 
 // tokenAdminScopeTx reads a token's admin permission scope, in

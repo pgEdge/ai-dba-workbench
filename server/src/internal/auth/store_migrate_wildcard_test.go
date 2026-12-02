@@ -12,6 +12,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -33,6 +34,7 @@ type legacyWildcardFixture struct {
 	untouched   int64
 	memberID    int64
 	tokenID     int64
+	secret      string
 }
 
 // openAuthStoreAt opens the auth store in dir with the test key.
@@ -98,11 +100,12 @@ func newLegacyWildcardFixture(t *testing.T, tokenScoped bool) *legacyWildcardFix
 	if err := store.AddUserToGroup(f.legacyOnly, f.memberID); err != nil {
 		t.Fatalf("add member: %v", err)
 	}
-	_, token, err := store.AsActor(systemActor).CreateToken("member", "scoped", nil, true)
+	secret, token, err := store.AsActor(systemActor).CreateToken("member", "scoped", nil, true)
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
 	f.tokenID = token.ID
+	f.secret = secret
 	if tokenScoped {
 		if err := store.AsActor(systemActor).SetTokenMCPScopeByNames(
 			f.tokenID, []string{"tool_a"}, true); err != nil {
@@ -202,8 +205,17 @@ func TestMigrateV6ToV7ConvertsLegacyWildcardGrants(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newLegacyWildcardFixture(t, tt.tokenScoped)
+			logged := captureLog(t)
 			store := openAuthStoreAt(t, f.dir)
 			defer store.Close()
+
+			named := fmt.Sprintf("token %d (owner \"member\", annotation \"scoped\")", f.tokenID)
+			if got := strings.Contains(logged.String(), named); got != tt.tokenScoped {
+				t.Errorf("log names %q = %v, want %v:\n%s", named, got, tt.tokenScoped, logged)
+			}
+			if strings.Contains(logged.String(), f.secret) {
+				t.Error("log holds the token secret")
+			}
 
 			if v := queryInt(t, store, "SELECT MAX(version) FROM schema_version"); v != 7 {
 				t.Fatalf("schema version = %d, want 7", v)
@@ -361,7 +373,7 @@ func TestMigrateV6ToV7Errors(t *testing.T) {
 		{"wildcard insert", false, refuse("INSERT", "group_mcp_privileges"), "grant wildcard to group"},
 		{"grant removal", false, refuse("DELETE", "group_mcp_privileges"), "remove individual MCP privileges"},
 		{"audit insert", false, refuse("INSERT", "audit_events"), "audit wildcard conversion"},
-		{"token scope count", true, drop("token_mcp_scope"), "count token scopes"},
+		{"token scope listing", true, drop("token_mcp_scope"), "list token scopes naming legacy wildcard"},
 		{"identifier delete", true, refuse("DELETE", "mcp_privilege_identifiers"), "delete legacy wildcard"},
 		{"version clear", true, refuse("DELETE", "schema_version"), "clear schema version"},
 	}
@@ -485,27 +497,36 @@ func TestLegacyWildcardGroupGrantConfersNothing(t *testing.T) {
 	}
 }
 
-// TestLegacyWildcardTokenScopeEffectiveAccess pins what a token whose
-// MCP scope names a legacy row named "*" reaches, which the v7
-// migration leaves as it is: the row admits no MCP item, but the scope
-// is listed as "*" and so reads as unrestricted when the token's
-// ceiling is judged, as when it grants "*" to a group.
+// TestLegacyWildcardTokenScopeEffectiveAccess checks a token scope row
+// naming a legacy row called "*", which the v7 migration leaves in
+// place, confers nothing on any path: the row admits no MCP item, is not
+// listed, and does not make the scope read as unrestricted when the
+// token's ceiling is judged, so the token can neither grant "*" nor
+// promote a superuser. The fixture token is a superuser's, so an
+// unrestricted scope passes both checks.
 func TestLegacyWildcardTokenScopeEffectiveAccess(t *testing.T) {
 	tests := []struct {
-		name         string
-		legacyScoped bool
-		canGrantAll  bool
+		name      string
+		scope     []string
+		legacy    bool
+		reachesA  bool
+		wantNames []string
+		holdsAll  bool
 	}{
-		{"scope of tool_a only", false, false},
-		{"scope of tool_a and the legacy row", true, true},
+		{"unscoped", nil, false, true, nil, true},
+		{"tool_a only", []string{"tool_a"}, false, true, []string{"tool_a"}, false},
+		{"tool_a and the legacy row", []string{"tool_a"}, true, true, []string{"tool_a"}, false},
+		{"the legacy row only", nil, true, false, nil, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f, cleanup := newSuperuserScopeFixture(t)
 			defer cleanup()
 
-			f.setMCPScope(t, []string{"tool_a"})
-			if tt.legacyScoped {
+			if tt.scope != nil {
+				f.setMCPScope(t, tt.scope)
+			}
+			if tt.legacy {
 				execAll(t, f.store,
 					`INSERT INTO mcp_privilege_identifiers (identifier, item_type) VALUES ('*', 'tool')`)
 				if _, err := f.store.db.Exec(
@@ -517,26 +538,53 @@ func TestLegacyWildcardTokenScopeEffectiveAccess(t *testing.T) {
 			}
 
 			ctx := f.tokenCtx()
-			if !f.checker.CanAccessMCPItem(ctx, "tool_a") {
-				t.Error("token lost tool_a")
+			if got := f.checker.CanAccessMCPItem(ctx, "tool_a"); got != tt.reachesA {
+				t.Errorf("CanAccessMCPItem(tool_a) = %v, want %v", got, tt.reachesA)
 			}
-			if f.checker.CanAccessMCPItem(ctx, "tool_b") {
-				t.Error("token reached tool_b outside its scope")
+			if got := f.checker.CanAccessMCPItem(ctx, "tool_b"); got != tt.holdsAll {
+				t.Errorf("CanAccessMCPItem(tool_b) = %v, want %v", got, tt.holdsAll)
 			}
+			if inScope, err := f.store.IsMCPItemInTokenScope(f.tokenID, "*"); err != nil ||
+				inScope != (tt.scope == nil && !tt.legacy) {
+				t.Errorf("IsMCPItemInTokenScope(*) = %v, %v", inScope, err)
+			}
+
 			names, err := f.store.GetTokenMCPScope(f.tokenID)
 			if err != nil {
 				t.Fatalf("read scope: %v", err)
 			}
-			listsWildcard := false
-			for _, name := range names {
-				listsWildcard = listsWildcard || name == "*"
+			if !equalStrings(names, tt.wantNames) {
+				t.Errorf("GetTokenMCPScope = %v, want %v", names, tt.wantNames)
 			}
-			if listsWildcard != tt.legacyScoped {
-				t.Errorf("scope %v lists * = %v, want %v", names, listsWildcard, tt.legacyScoped)
+			tx, err := f.store.db.Begin()
+			if err != nil {
+				t.Fatalf("begin: %v", err)
 			}
-			if got := f.checker.CanGrantMCPItem(ctx, "*"); got != tt.canGrantAll {
-				t.Errorf("CanGrantMCPItem(*) = %v, want %v", got, tt.canGrantAll)
+			audited, err := tokenMCPScopeNamesTx(tx, f.tokenID)
+			//nolint:errcheck // Read-only transaction.
+			tx.Rollback()
+			if err != nil || !equalStrings(audited, tt.wantNames) {
+				t.Errorf("tokenMCPScopeNamesTx = %v, %v; want %v", audited, err, tt.wantNames)
+			}
+
+			if got := f.checker.CanGrantMCPItem(ctx, "*"); got != tt.holdsAll {
+				t.Errorf("CanGrantMCPItem(*) = %v, want %v", got, tt.holdsAll)
+			}
+			if got := f.checker.TokenHoldsEverything(ctx); got != tt.holdsAll {
+				t.Errorf("TokenHoldsEverything (superuser promotion) = %v, want %v", got, tt.holdsAll)
 			}
 		})
 	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

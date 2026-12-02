@@ -768,10 +768,15 @@ startup `registerMCPPrivileges`), refuses `*` with
 `store_migrate_wildcard.go`) replaces each group grant of a legacy row
 named `*` with the ID-0 grant, removing the group's other MCP grants and
 auditing one `privilege.mcp.grant` per group, and deletes the row unless
-a `token_mcp_scope` row still names it (those are left for a later
-decision; such a scope admits no item through the row but is listed as
-`*`, so `actorMCPScope` reads it as unrestricted, pinned by
-`TestLegacyWildcardTokenScopeEffectiveAccess`). It writes audit rows, so
+a `token_mcp_scope` row still names it (those rows are left for a later
+decision, and a WARN names each such token by id, owner and
+annotation). The wildcard is recognised only by ID 0 on every path:
+`GetTokenMCPScope`, `tokenMCPScopeNamesTx` and `IsMCPItemInTokenScope`
+skip a row named `*`, omitting it from listings as a deleted identifier
+is omitted, so the raw-row count keeps such a scope restricted and
+`actorMCPScope`, `holdsAllMCP` and `TokenHoldsEverything` do not read it
+as unrestricted (`TestLegacyWildcardTokenScopeEffectiveAccess`). It
+writes audit rows, so
 `initSchema` runs it after the audit gates and skips it on a re-chain
 open, leaving the database at v6 until the next ordinary open. Since
 then `GetUserMCPPrivileges` ignores a row named `*` (only the ID-0 grant

@@ -208,7 +208,10 @@ project adheres to
   the group every MCP tool, but revoking `*` did not remove it; the
   upgrade keeps the group's access, records an audit event for each
   group it changes, and deletes the privilege unless a token scope
-  still names it. Revoking `*` now also removes any such grant.
+  still names it, in which case it logs a warning naming each such
+  token. Revoking `*` now also removes any such grant, and a token
+  scope naming the privilege no longer counts as `All MCP Privileges`
+  when the server decides what the token may grant.
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

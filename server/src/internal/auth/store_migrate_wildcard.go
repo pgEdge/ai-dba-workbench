@@ -79,15 +79,17 @@ func (s *AuthStore) convertLegacyWildcardGrants(tx *sql.Tx) error {
 		}
 	}
 
-	var scopeRefs int
-	if err := tx.QueryRow(
-		"SELECT COUNT(*) FROM token_mcp_scope WHERE privilege_identifier_id = ?",
-		legacyID).Scan(&scopeRefs); err != nil {
-		return fmt.Errorf("failed to count token scopes naming legacy wildcard privilege: %w", err)
+	tokens, err := legacyWildcardScopedTokens(tx, legacyID)
+	if err != nil {
+		return err
 	}
-	if scopeRefs > 0 {
-		log.Printf("[AUTH] WARNING: kept legacy MCP privilege row named \"*\" (id %d): %d token scope row(s) still name it",
-			legacyID, scopeRefs)
+	if len(tokens) > 0 {
+		log.Printf("[AUTH] WARNING: kept legacy MCP privilege row named \"*\" (id %d): %d token scope(s) still name it, and it admits nothing through them",
+			legacyID, len(tokens))
+		for _, token := range tokens {
+			log.Printf("[AUTH] WARNING: token %d (owner %q, annotation %q) has legacy MCP privilege %d in its scope; re-scope it",
+				token.id, token.owner, token.annotation, legacyID)
+		}
 		return nil
 	}
 	if _, err := tx.Exec(
@@ -122,6 +124,44 @@ func legacyWildcardGroups(tx *sql.Tx, legacyID int64) ([]int64, error) {
 	}
 
 	return groupIDs, nil
+}
+
+// legacyScopedToken identifies a token whose MCP scope names the legacy
+// row, by what an admin needs to find and re-scope it.
+type legacyScopedToken struct {
+	id         int64
+	owner      string
+	annotation string
+}
+
+// legacyWildcardScopedTokens lists the tokens whose MCP scope names the
+// legacy row, in id order.
+func legacyWildcardScopedTokens(tx *sql.Tx, legacyID int64) ([]legacyScopedToken, error) {
+	rows, err := tx.Query(
+		`SELECT DISTINCT tms.token_id, COALESCE(u.username, ''), COALESCE(t.annotation, '')
+         FROM token_mcp_scope tms
+         LEFT JOIN tokens t ON t.id = tms.token_id
+         LEFT JOIN users u ON u.id = t.owner_id
+         WHERE tms.privilege_identifier_id = ?
+         ORDER BY tms.token_id`, legacyID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list token scopes naming legacy wildcard privilege: %w", err)
+	}
+	defer rows.Close()
+
+	var tokens []legacyScopedToken
+	for rows.Next() {
+		var token legacyScopedToken
+		if err := rows.Scan(&token.id, &token.owner, &token.annotation); err != nil {
+			return nil, fmt.Errorf("failed to scan token scope naming legacy wildcard privilege: %w", err)
+		}
+		tokens = append(tokens, token)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list token scopes naming legacy wildcard privilege: %w", err)
+	}
+
+	return tokens, nil
 }
 
 // convertLegacyWildcardGrant replaces one group's grant of the legacy

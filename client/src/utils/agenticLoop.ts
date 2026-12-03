@@ -21,6 +21,8 @@ import type {
 } from '../types/llm';
 import { LLM_CHAT_PATH, buildChatRequestInit } from './llmChat';
 import { extractSqlCodeBlocks } from './sqlValidation';
+import { dropTruncatedToolUse, joinText } from './llmTurn';
+import type { LLMTurn } from './llmTurn';
 import type { SqlBlockValidator } from './sqlValidation';
 
 export interface AgenticLoopOptions {
@@ -230,56 +232,19 @@ export const NO_REPORT_ERROR =
 /** The analysis prompts require `## ` section headings. */
 const REPORT_HEADING = /^##\s/m;
 
-function joinText(data: LLMResponse): string {
-    return data.content
-        ?.filter(c => c.type === 'text')
-        .map(c => c.text)
-        .join('\n') || '';
-}
-
-interface Turn {
-    data: LLMResponse;
-    /** A cut-off trailing tool call was removed from `data.content`. */
-    truncatedCall: boolean;
-}
-
-/**
- * Remove a trailing tool call that `max_tokens` cut off before its
- * arguments were written. It is dropped from the content itself, not
- * just skipped, because every tool_use replayed to the provider needs a
- * matching tool_result. An empty input is only a truncation signal under
- * `max_tokens`: some tools legitimately take no arguments.
- */
-function dropTruncatedToolUse(data: LLMResponse): Turn {
-    const content = data.content;
-    if (data.stop_reason !== 'max_tokens' || !content) {
-        return { data, truncatedCall: false };
-    }
-    const toolUses = content.filter(c => c.type === 'tool_use');
-    const last = toolUses[toolUses.length - 1];
-    const input = last?.tool_use?.input;
-    if (!last || (input && Object.keys(input).length > 0)) {
-        return { data, truncatedCall: false };
-    }
-    return {
-        data: { ...data, content: content.filter(c => c !== last) },
-        truncatedCall: true,
-    };
-}
-
 /**
  * The turn ran out of output tokens before producing anything usable: no
  * complete tool call, and either no text or, before a truncated tool
  * call, only lead-in text without a report heading.
  */
-function isThinkingOnlyCutoff({ data, truncatedCall }: Turn): boolean {
+function isThinkingOnlyCutoff({ data, truncatedCall }: LLMTurn): boolean {
     const text = joinText(data);
     return data.stop_reason === 'max_tokens'
         && !data.content?.some(c => c.type === 'tool_use')
         && (truncatedCall ? !REPORT_HEADING.test(text) : !text.trim());
 }
 
-async function requestTurn(options: AgenticLoopOptions): Promise<Turn> {
+async function requestTurn(options: AgenticLoopOptions): Promise<LLMTurn> {
     const { messages, tools, systemPrompt } = options;
     const response = await apiFetch(
         LLM_CHAT_PATH,

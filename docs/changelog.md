@@ -186,6 +186,17 @@ project adheres to
   suggests raising `llm.max_tokens`. An incomplete report is not
   cached, so trying the analysis again runs a new one.
 
+- Stop the chat in the web client from losing or blanking replies.
+  Text the model wrote while it was still running tools, such as a
+  finding it reported before checking alert history, was never shown,
+  so the reply could lack its main answer; the reply now includes it.
+  When the model spent its whole output budget on reasoning, the chat
+  showed an empty reply and the next message in that conversation
+  could fail; the client now retries that request once and otherwise
+  shows an error, and marks a reply that the output limit cut short.
+  The chat also no longer runs a tool call that the output limit cut
+  off, which showed as a failed tool.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

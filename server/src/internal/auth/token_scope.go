@@ -642,8 +642,8 @@ func (s *AuthStore) IsMCPItemInTokenScope(tokenID int64, identifier string) (boo
 	err = s.db.QueryRow(
 		`SELECT COUNT(*) FROM token_mcp_scope tms
          JOIN mcp_privilege_identifiers mpi ON tms.privilege_identifier_id = mpi.id
-         WHERE tms.token_id = ? AND mpi.identifier = ?`,
-		tokenID, identifier,
+         WHERE tms.token_id = ? AND mpi.identifier = ? AND mpi.identifier <> ?`,
+		tokenID, identifier, mcpWildcardIdentifier,
 	).Scan(&inScope)
 	if err != nil {
 		return false, fmt.Errorf("failed to check item in scope: %w", err)
@@ -711,7 +711,9 @@ func (s *AuthStore) HasTokenMCPScope(tokenID int64) (bool, error) {
 
 // GetTokenMCPScope returns the MCP privilege identifiers in scope for a token.
 // If the scope contains the wildcard sentinel (privilege_identifier_id = 0),
-// this returns ["*"].
+// this returns ["*"]. A row naming a legacy identifier "*" is omitted, as
+// a row naming a deleted identifier is: it admits nothing, and listing it
+// as "*" would read as the wildcard.
 func (s *AuthStore) GetTokenMCPScope(tokenID int64) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -736,9 +738,9 @@ func (s *AuthStore) GetTokenMCPScope(tokenID int64) ([]string, error) {
 	rows, err := s.db.Query(
 		`SELECT mpi.identifier FROM token_mcp_scope tms
          JOIN mcp_privilege_identifiers mpi ON tms.privilege_identifier_id = mpi.id
-         WHERE tms.token_id = ?
+         WHERE tms.token_id = ? AND mpi.identifier <> ?
          ORDER BY mpi.identifier`,
-		tokenID,
+		tokenID, mcpWildcardIdentifier,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get token MCP scope: %w", err)

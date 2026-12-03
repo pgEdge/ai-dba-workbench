@@ -134,17 +134,19 @@ func groupMembersTx(tx *sql.Tx, groupID int64) (groupMembers, error) {
 // groupMCPPrivilegesTx lists the MCP privilege identifiers granted to
 // the group. The wildcard grant is stored as the sentinel identifier id
 // MCPPrivilegeIDWildcard, which matches no row in
-// mcp_privilege_identifiers, so it is rendered as "*".
+// mcp_privilege_identifiers, so it is rendered as "*"; a legacy row
+// named "*" is rendered as mcpLegacyWildcardName.
 func groupMCPPrivilegesTx(tx *sql.Tx, groupID int64) ([]string, error) {
 	return scanStringsTx(tx, `
         SELECT CASE WHEN gmp.privilege_identifier_id = ? THEN '*'
+                    WHEN mpi.identifier = ? THEN ?
                     ELSE COALESCE(mpi.identifier, '') END AS identifier
         FROM group_mcp_privileges gmp
         LEFT JOIN mcp_privilege_identifiers mpi
             ON mpi.id = gmp.privilege_identifier_id
         WHERE gmp.group_id = ?
         ORDER BY identifier`, "failed to list group MCP privileges",
-		MCPPrivilegeIDWildcard, groupID)
+		MCPPrivilegeIDWildcard, mcpWildcardIdentifier, mcpLegacyWildcardName, groupID)
 }
 
 // groupAdminPermissionsTx lists the admin permissions granted to the

@@ -136,7 +136,7 @@ const (
 	DefaultSessionExpiry = 24 * time.Hour
 
 	// Schema version for migrations
-	schemaVersion = 6
+	schemaVersion = 7
 
 	// minAuditKeyBytes is the shortest audit chain key NewAuthStore
 	// accepts. DeriveAuditKey returns 32 bytes, so this rejects only a
@@ -818,6 +818,12 @@ func (s *AuthStore) initSchema() error {
 		}
 		currentVersion = 6
 	}
+	// The v6 to v7 step writes audit events, so it waits for the audit
+	// gates below; until it commits the database stays at version 6.
+	convertLegacyWildcard := currentVersion == 6
+	if convertLegacyWildcard {
+		currentVersion = 7
+	}
 
 	if currentVersion < schemaVersion {
 		schema := `
@@ -1037,7 +1043,24 @@ func (s *AuthStore) initSchema() error {
 		}
 	}
 
-	return s.seedAuditTail()
+	if err := s.seedAuditTail(); err != nil {
+		return err
+	}
+
+	// A store opened to re-chain an unkeyed log must not add keyed rows
+	// to it; the conversion runs on the next ordinary open instead.
+	if !s.allowUnkeyedAuditRows {
+		if convertLegacyWildcard {
+			if err := s.migrateV6ToV7(); err != nil {
+				return fmt.Errorf("failed to migrate from v6 to v7: %w", err)
+			}
+		}
+		if err := s.pruneLegacyWildcardRow(); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // Close stops the session cleanup goroutine (if running), writes a

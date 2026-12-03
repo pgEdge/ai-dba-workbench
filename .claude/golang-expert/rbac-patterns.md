@@ -761,6 +761,34 @@ checks listed == readable per principal for all three, reusing the
 `tools/list` fixture, which registers resource privileges from the
 same `registerMCPPrivileges` source.
 
+`RegisterMCPPrivilege`, the one
+writer of `mcp_privilege_identifiers` (CLI `-register-privilege` and
+startup `registerMCPPrivileges`), refuses `*` with
+`ErrMCPPrivilegeReserved`. Schema v7 (`migrateV6ToV7`,
+`store_migrate_wildcard.go`) replaces each group grant of a legacy row
+named `*` with the ID-0 grant, removing the group's other MCP grants and
+auditing one `privilege.mcp.grant` per group. It writes audit rows, so
+`initSchema` runs it after the audit gates and skips it on a re-chain
+open, leaving the database at v6 until the next ordinary open. After it,
+on every ordinary open, `pruneLegacyWildcardRow` deletes the row once no
+group grant or `token_mcp_scope` row names it, and otherwise WARNs on
+each start, naming each such token by id, owner and annotation
+(truncated to `maxLoggedAnnotation`); those scope rows are left for a
+later decision. The wildcard is ID 0 only, on every reader:
+`GetUserMCPPrivileges`, `ListGroupMCPPrivileges`,
+`GetGroupEffectiveMCPPrivileges`, `GetTokenMCPScope`,
+`tokenMCPScopeNamesTx` and `IsMCPItemInTokenScope` skip a row named
+`*`, omitting it as a deleted identifier is omitted, so the raw-row
+count keeps such a token scope restricted (as `newStoredTokenScope`'s
+`hasMCPRows` does for the owner guard) and `actorMCPScope`,
+`holdsAllMCP` and `TokenHoldsEverything` do not read it as unrestricted;
+`GetEffectivePrivileges` skips it via `isLegacyWildcardRow`; and the
+audit renderers (`mcpPrivilegeAuditName`, `groupMCPPrivilegesTx`) name it
+`mcpLegacyWildcardName`. `RevokeMCPPrivilegeByName(g, "*")` also removes
+a grant of it and records `legacy_privilege_id`. Pinned by
+`TestLegacyWildcardTokenScopeEffectiveAccess` and the other tests in
+`store_migrate_wildcard_test.go`.
+
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing
 beyond its own access is refused. `refuseSelfScopeMutation` was
@@ -1583,7 +1611,8 @@ than joining with a separator, so a value containing the separator
 cannot render identically to a different pair of columns.
 
 The audit DDL is not gated on the schema version. `initSchema` in
-`store.go` ends by calling `ensureAuditSchema`, which re-runs the
+`store.go` calls `ensureAuditSchema` after the schema migrations (only
+the v7 data step follows the audit gates), which re-runs the
 `IF NOT EXISTS` table, trigger and unique-index statements on every
 open; the version gate alone left a database stamped with the current
 version but created before the index existed without it for good.

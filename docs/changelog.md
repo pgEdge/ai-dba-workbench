@@ -95,6 +95,11 @@ project adheres to
   providers are unaffected. Set `prompt_caching: off` to restore the
   previous behaviour. The alerter's default is unchanged.
 
+- Roll back, rather than commit, the transaction of each read-only MCP
+  tool (`query_database`, `execute_explain`, `count_rows`, `test_query`
+  and `query_datastore`), so nothing a statement creates in it outlives
+  the call.
+
 ### Fixed
 
 - Wrap long identifiers, URLs and inline code in chat replies, error

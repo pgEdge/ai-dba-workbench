@@ -68,6 +68,11 @@ every rollback in the tree going through the package. `rollbackSimple`
 in `server/src/internal/api/query_handlers.go`, added for issue #530,
 is the only user; it wraps `pgConn.Exec(ctx, sql).Close()`.
 
+`tools.BeginReadOnlyTx`, which `query_database`, `execute_explain`,
+`count_rows`, `test_query` and `query_datastore` use to run SQL, has no
+commit: its cleanup always ends the transaction with `rollback.Tx`, so
+nothing a statement creates in it persists. Do not add a commit to it.
+
 The statements inside the transaction keep using the request-derived
 `ctx`; only the rollback changes. Rollbacks that take no context (the
 `database/sql` transactions in `server/src/internal/auth/`) fall

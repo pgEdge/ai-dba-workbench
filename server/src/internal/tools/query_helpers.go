@@ -135,7 +135,6 @@ const (
 	queryStageExecute = "execute"
 	queryStageRow     = "row"
 	queryStageIterate = "iterate"
-	queryStageCommit  = "commit"
 )
 
 // queryErrorFormatter turns an error raised at one stage of running a
@@ -151,8 +150,6 @@ func defaultQueryErrorFormatter(errorPrefix string) queryErrorFormatter {
 			return fmt.Sprintf("Error reading row: %v", err)
 		case queryStageIterate:
 			return fmt.Sprintf("Error iterating rows: %v", err)
-		case queryStageCommit:
-			return fmt.Sprintf("Failed to commit transaction: %v", err)
 		default:
 			return safeToolQueryError(errorPrefix, err)
 		}
@@ -220,27 +217,11 @@ func executeQueryWith(
 	// stoppedAtCap is true when the cap's cancellation, rather than the
 	// caller's context, ended the statement: the rows already read are
 	// the result, and the connection has been closed under the
-	// transaction, so there is nothing to commit and cleanup's rollback
-	// releases it to the pool to be discarded.
+	// transaction, so cleanup's rollback releases it to the pool to be
+	// discarded.
 	stoppedAtCap := wasTruncated && queryCtx.Err() != nil && ctx.Err() == nil
 	if err := rows.Err(); err != nil && !stoppedAtCap {
 		resp, _ := mcp.NewToolError(formatErr(queryStageIterate, err)) //nolint:errcheck // NewToolError always succeeds
-		return nil, &resp
-	}
-
-	resultsTSV := tsv.FormatResults(columnNames, results)
-
-	if stoppedAtCap {
-		return &queryResult{
-			ColumnNames:  columnNames,
-			Rows:         results,
-			WasTruncated: true,
-			ResultsTSV:   resultsTSV,
-		}, nil
-	}
-
-	if err := mt.Commit(); err != nil {
-		resp, _ := mcp.NewToolError(formatErr(queryStageCommit, err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp
 	}
 
@@ -248,7 +229,7 @@ func executeQueryWith(
 		ColumnNames:  columnNames,
 		Rows:         results,
 		WasTruncated: wasTruncated,
-		ResultsTSV:   resultsTSV,
+		ResultsTSV:   tsv.FormatResults(columnNames, results),
 	}, nil
 }
 

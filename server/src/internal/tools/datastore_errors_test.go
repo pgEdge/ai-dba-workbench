@@ -25,7 +25,6 @@ func TestDefaultQueryErrorFormatter(t *testing.T) {
 	for stage, want := range map[string]string{
 		queryStageRow:     "Error reading row: boom",
 		queryStageIterate: "Error iterating rows: boom",
-		queryStageCommit:  "Failed to commit transaction: boom",
 		queryStageExecute: "Query failed",
 	} {
 		if got := format(stage, boom); !strings.HasPrefix(got, want) {
@@ -104,9 +103,10 @@ func TestDatastoreDatabaseFailuresIntegration(t *testing.T) {
 		t.Error("executeQueryWith should fail to begin once its context is done")
 	}
 
-	// Cancel the context once the statement has finished, so that the
-	// statement runs and the commit fails.
-	tracer := &txRollbackTracer{cancelAfter: "ds_commit_check"}
+	// Cancel the context once the statement has finished: the rows are
+	// already read, and the transaction ends with a rollback that does
+	// not use the canceled context, so nothing fails.
+	tracer := &txRollbackTracer{cancelAfter: "ds_rollback_check"}
 	tracedPool, closeTraced := newTracedToolsPool(t, tracer)
 	defer closeTraced()
 	ctx, cancelCtx := context.WithCancel(context.Background())
@@ -119,11 +119,11 @@ func TestDatastoreDatabaseFailuresIntegration(t *testing.T) {
 		stages = append(stages, stage)
 		return "failed"
 	}
-	if _, resp := executeQueryWith(ctx, tracedPool, "SELECT 1 AS ds_commit_check", 10,
-		record); resp == nil || !resp.IsError {
-		t.Error("executeQueryWith should report the failed commit")
+	qr, resp := executeQueryWith(ctx, tracedPool, "SELECT 1 AS ds_rollback_check", 10, record)
+	if resp != nil {
+		t.Fatalf("executeQueryWith failed: %v", resp.Content)
 	}
-	if len(stages) != 1 || stages[0] != queryStageCommit {
-		t.Errorf("stages = %v, want [commit]", stages)
+	if len(qr.Rows) != 1 || len(stages) != 0 {
+		t.Errorf("rows = %v, stages = %v, want one row and no failed stage", qr.Rows, stages)
 	}
 }

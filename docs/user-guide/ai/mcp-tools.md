@@ -92,6 +92,10 @@ each result:
   whether more rows exist, the `offset` of the next page and how many
   values were truncated.
 
+The read-only MCP tools (`query_database`, `execute_explain`, `count_rows`,
+`test_query` and `query_datastore`) always roll back their transaction, so
+nothing a statement creates in it outlives the call.
+
 ## Datastore Tools
 
 These tools query the metrics datastore for historical data collected by the

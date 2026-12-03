@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/server/internal/rowcap"
 )
 
 // newHelperTestPool opens a pool on the test database, skipping when
@@ -266,9 +267,9 @@ func TestExecuteReadOnlyQueryStopsAtCapIntegration(t *testing.T) {
 	t.Run("a caller canceled while draining is reported", func(t *testing.T) {
 		// With a long grace, the caller's own cancellation ends the
 		// drain; that is an error, not a result stopped at the cap.
-		saved := capDrainGrace
-		capDrainGrace = time.Minute
-		defer func() { capDrainGrace = saved }()
+		saved := rowcap.DrainGrace
+		rowcap.DrainGrace = time.Minute
+		defer func() { rowcap.DrainGrace = saved }()
 
 		callerCtx, cancel := context.WithCancel(ctx)
 		defer cancel()

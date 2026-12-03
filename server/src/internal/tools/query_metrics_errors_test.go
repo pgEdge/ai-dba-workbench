@@ -309,7 +309,11 @@ func TestInvalidProbeNameMessage(t *testing.T) {
 		want  string
 	}{
 		{"pg_stat_replication.lag_bytes",
-			`Invalid probe name "pg_stat_replication.lag_bytes". Probe names must contain only letters, numbers, and underscores: pass the probe and the column separately, e.g. probe_name="pg_stat_replication", metrics="lag_bytes".`},
+			`Invalid probe name "pg_stat_replication.lag_bytes". Probe names must contain only letters, numbers, and underscores. ` +
+				`pg_stat_replication.lag_bytes is an alert metric the alerter computes, not a stored column; ` +
+				`query its source ~pg_stat_replication:replay_lag (sent_lsn - replay_lsn, not stored) instead (~ a stand-in, not the same value).`},
+		{"pg_stat_statements.calls",
+			`Invalid probe name "pg_stat_statements.calls". Probe names must contain only letters, numbers, and underscores: pass the probe and the column separately, e.g. probe_name="pg_stat_statements", metrics="calls".`},
 		{"pg stat",
 			`Invalid probe name "pg stat". Probe names must contain only letters, numbers, and underscores.`},
 		{"a.b.c",

@@ -1607,7 +1607,9 @@ without one, and `TestMetricSourcesAreQueryMetricsColumns_Integration`
 (server metrics package) on a column `query_metrics` would reject. The
 `query_metrics` unknown-metric error (`metricNamesError`) names the same
 source for an alert metric, or says `query_metrics` cannot return one
-with no `Query`. `historicalScanType` and its constants are aliases of
+with no `Query`; so does the invalid-probe error
+(`invalidProbeNameMessage`) when the alert metric is passed as
+`probe_name`. `historicalScanType` and its constants are aliases of
 `anomaly.HistoricalScan`, whose `PerDatabase()` is the only source of a
 definition's `PerDatabase`. A query error there is swallowed by
 `evaluateRuleForAllConnections` in

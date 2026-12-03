@@ -55,10 +55,14 @@ func probeNotFoundMessage(probe string, valid []string) string {
 
 // invalidProbeNameMessage is the error for a probe_name that is not an
 // identifier. A dotted name is usually probe.metric, so it is split for
-// the example.
+// the example, unless it is an alert metric, whose source is named.
 func invalidProbeNameMessage(probe string) string {
 	msg := fmt.Sprintf("Invalid probe name %q. Probe names must contain only letters, numbers, and underscores",
 		echoName(probe))
+	if src, ok := anomaly.Source(probe); ok {
+		return strings.Join(append([]string{msg + "."},
+			derivedMetricsSentences([]derivedMetric{{name: probe, src: src}})...), " ")
+	}
 	if p, m, ok := strings.Cut(probe, "."); ok && metrics.IsValidIdentifier(p) && metrics.IsValidIdentifier(m) {
 		return msg + fmt.Sprintf(": pass the probe and the column separately, e.g. probe_name=%q, metrics=%q.",
 			echoName(p), echoName(m))

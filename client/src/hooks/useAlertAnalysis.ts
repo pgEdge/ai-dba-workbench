@@ -192,7 +192,7 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
         setProgressMessage('Starting analysis...');
 
         try {
-            const analysisText = await runAgenticLoop({
+            const { text: analysisText, complete } = await runAgenticLoop({
                 messages,
                 tools,
                 systemPrompt: SYSTEM_PROMPT,
@@ -204,8 +204,9 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
 
             setAnalysis(analysisText);
 
-            // Save successful analysis to cache
-            if (alert.id) {
+            // Save a finished analysis to cache; a cut-off one is shown
+            // but not kept, so trying again runs a new analysis.
+            if (alert.id && complete) {
                 const metricVal = Number(alert.metricValue ?? 0);
 
                 // Update client-side cache

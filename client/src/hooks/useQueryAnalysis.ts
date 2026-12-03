@@ -211,7 +211,7 @@ Analyze performance, check schema context, validate any SQL suggestions, and pro
 
             setProgressMessage('Starting analysis...');
 
-            const analysisText = await runAgenticLoop({
+            const { text: analysisText, complete } = await runAgenticLoop({
                 messages,
                 tools,
                 systemPrompt: QUERY_ANALYSIS_SYSTEM_PROMPT,
@@ -226,11 +226,14 @@ Analyze performance, check schema context, validate any SQL suggestions, and pro
 
             setAnalysis(analysisText);
 
-            // Cache the result
-            analysisCache.set(cacheKey, {
-                analysis: analysisText,
-                timestamp: Date.now(),
-            });
+            // A cut-off report is shown but not cached, so trying again
+            // runs a new analysis.
+            if (complete) {
+                analysisCache.set(cacheKey, {
+                    analysis: analysisText,
+                    timestamp: Date.now(),
+                });
+            }
         } catch (err) {
             logger.error('Query analysis error:', err);
             setActiveTools([]);

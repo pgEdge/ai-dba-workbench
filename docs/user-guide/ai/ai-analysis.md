@@ -117,7 +117,10 @@ The play button is unavailable whilst a check is still in flight.
 
 The system displays query results in a table directly below the code block.
 Each result shows the column headers, data rows, and a row count. The system
-truncates large result sets and displays a notice.
+returns at most 500 rows for each statement and displays a notice when a
+result is truncated. When a statement is still producing rows at that point,
+the system stops it by closing the database connection, so any statements that
+follow it in the same code block are not run and are reported as such.
 
 ### Write Statement Confirmation
 

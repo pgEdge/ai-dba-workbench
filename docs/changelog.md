@@ -477,6 +477,20 @@ project adheres to
 
 ### Security
 
+- [GHSA-hp5h-3xwq-cj77](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-hp5h-3xwq-cj77)
+  (Medium): stop `POST /api/v1/connections/{id}/query` reading a whole
+  result into server memory. The 500-row limit was a `LIMIT` appended
+  on the same line as the statement, which a trailing `--` comment
+  swallowed, which was skipped whenever the word `LIMIT` appeared
+  anywhere (such as in a subquery, when every row was also returned),
+  and which `TABLE` and `VALUES` statements never received; every row
+  was read before the result was cut. The endpoint now stops reading
+  after 501 rows for every statement that returns rows and stops the
+  statement there, and places any appended `LIMIT` on its own line. A
+  statement still sending rows when it is stopped loses its
+  connection, so the statements after it in the same request are
+  reported as not run.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

@@ -423,21 +423,52 @@ func TestExecuteQuery_InvalidConnectionStringReportsError(t *testing.T) {
 	}
 }
 
-// TestExecuteQuery_ExplainAcquireFailureReportsError covers the
-// connection-acquisition failure inside the simple-protocol EXPLAIN
-// branch, which is a separate error path from the transactional one.
-func TestExecuteQuery_ExplainAcquireFailureReportsError(t *testing.T) {
+// TestExecuteQuery_ClosedPoolReportsError covers the failure to obtain a
+// connection from the temporary pool on each execution path: the
+// simple-protocol EXPLAIN branch, the read-only transaction's Begin and
+// the confirmed write path. openQueryPool connects before it returns, so
+// an unreachable server never gets this far; the test hook closes the
+// pool once it is open instead.
+func TestExecuteQuery_ClosedPoolReportsError(t *testing.T) {
 	h, pool, target, cleanup := newQueryExecTestHandler(t)
 	defer cleanup()
 
-	connID := seedQueryExecConnection(t, pool, target, "127.0.0.1", 1)
+	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
+	h.queryPoolHook = func(p *pgxpool.Pool) { p.Close() }
 
-	rec := postQuery(t, h, connID,
-		`{"query":"EXPLAIN SELECT * FROM connections WHERE id = $1"}`)
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d (body %q)",
-			rec.Code, http.StatusInternalServerError, rec.Body.String())
+	tests := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "explain acquire",
+			body:    `{"query":"EXPLAIN SELECT * FROM connections WHERE id = $1"}`,
+			wantMsg: "Failed to connect to database",
+		},
+		{
+			name:    "read-only begin",
+			body:    `{"query":"SELECT 1"}`,
+			wantMsg: "Failed to execute query",
+		},
+		{
+			name:    "write acquire",
+			body:    `{"query":"CREATE TEMP TABLE t (id int)","confirmed":true}`,
+			wantMsg: "Failed to connect to database",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postQuery(t, h, connID, tt.body)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want %d (body %q)",
+					rec.Code, http.StatusInternalServerError, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tt.wantMsg) {
+				t.Errorf("body = %q, want it to contain %q",
+					rec.Body.String(), tt.wantMsg)
+			}
+		})
 	}
 }
 

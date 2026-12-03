@@ -216,6 +216,9 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer pool.Close()
+	if h.queryPoolHook != nil {
+		h.queryPoolHook(pool)
+	}
 
 	limit := defaultRowLimit
 

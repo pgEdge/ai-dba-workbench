@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/pgedge/ai-workbench/pkg/sslpaths"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/database"
@@ -49,6 +51,12 @@ type ConnectionHandler struct {
 	// purgeNudge starts the background purge of a deleted connection's
 	// metrics; see SetPurgeNudge. It may be nil.
 	purgeNudge func()
+
+	// queryPoolHook, when set, receives the temporary pool executeQuery
+	// opens, after it has connected and before any statement runs. Tests
+	// use it to close the pool and reach the handler's acquire and begin
+	// failure branches; it is nil in production.
+	queryPoolHook func(*pgxpool.Pool)
 }
 
 // SetDenialRecorder installs the function used to audit refused

@@ -482,6 +482,56 @@ const metadataQuery = `
 		ORDER BY tc.schema_name, tc.table_name, ci.column_name
 `
 
+// metadataRow is one row of metadataQuery. A relation with no columns
+// comes back as a single row whose column fields are NULL.
+type metadataRow struct {
+	schemaName, tableName, tableType, tableDesc string
+	columnName, dataType, isNullable            sql.NullString
+	columnDesc                                  string
+	typeName                                    sql.NullString
+	typeModifier                                sql.NullInt32
+	isPrimaryKey, isUnique, isIndexed           bool
+	fkReference, identityType, defaultValue     string
+}
+
+// addMetadataRow records r in metadata, creating the relation's entry if
+// needed, and reports whether r carried a column.
+func addMetadataRow(metadata map[string]TableInfo, r metadataRow) bool {
+	key := r.schemaName + "." + r.tableName
+	table, exists := metadata[key]
+	if !exists {
+		table = TableInfo{
+			SchemaName:  r.schemaName,
+			TableName:   r.tableName,
+			TableType:   r.tableType,
+			Description: r.tableDesc,
+			Columns:     []ColumnInfo{},
+		}
+	}
+
+	added := r.columnName.Valid && r.columnName.String != ""
+	if added {
+		isVector, dimensions := vectorColumnInfo(r.typeName, r.dataType.String)
+		table.Columns = append(table.Columns, ColumnInfo{
+			ColumnName:       r.columnName.String,
+			DataType:         r.dataType.String,
+			IsNullable:       r.isNullable.String,
+			Description:      r.columnDesc,
+			IsPrimaryKey:     r.isPrimaryKey,
+			IsUnique:         r.isUnique,
+			ForeignKeyRef:    r.fkReference,
+			IsIndexed:        r.isIndexed,
+			IsIdentity:       r.identityType,
+			DefaultValue:     r.defaultValue,
+			IsVectorColumn:   isVector,
+			VectorDimensions: dimensions,
+		})
+	}
+
+	metadata[key] = table
+	return added
+}
+
 // LoadMetadataForContext loads table and column metadata for a specific
 // connection under ctx, so that a caller can bound how long a monitored
 // server may take to answer.
@@ -509,53 +559,16 @@ func (c *Client) LoadMetadataForContext(ctx context.Context, connStr string) err
 	columnCount := 0
 
 	for rows.Next() {
-		var schemaName, tableName, tableType, tableDesc, columnName, dataType, isNullable, columnDesc string
-		var typeName sql.NullString
-		var typeModifier sql.NullInt32
-		var isPrimaryKey, isUnique, isIndexed bool
-		var fkReference, identityType, defaultValue string
-
-		err := rows.Scan(&schemaName, &tableName, &tableType, &tableDesc, &columnName, &dataType, &isNullable, &columnDesc, &typeName, &typeModifier, &isPrimaryKey, &isUnique, &fkReference, &isIndexed, &identityType, &defaultValue)
+		var r metadataRow
+		err := rows.Scan(&r.schemaName, &r.tableName, &r.tableType, &r.tableDesc, &r.columnName, &r.dataType, &r.isNullable, &r.columnDesc, &r.typeName, &r.typeModifier, &r.isPrimaryKey, &r.isUnique, &r.fkReference, &r.isIndexed, &r.identityType, &r.defaultValue)
 		if err != nil {
 			return metadataLoadFailed(connStr, startTime, fmt.Errorf("failed to scan row: %w", err))
 		}
 
-		key := schemaName + "." + tableName
-		schemaSet[schemaName] = true
-
-		table, exists := newMetadata[key]
-		if !exists {
-			table = TableInfo{
-				SchemaName:  schemaName,
-				TableName:   tableName,
-				TableType:   tableType,
-				Description: tableDesc,
-				Columns:     []ColumnInfo{},
-			}
-		}
-
-		if columnName != "" {
-			// Detect vector columns and extract dimensions
-			isVector, dimensions := vectorColumnInfo(typeName, dataType)
-
-			table.Columns = append(table.Columns, ColumnInfo{
-				ColumnName:       columnName,
-				DataType:         dataType,
-				IsNullable:       isNullable,
-				Description:      columnDesc,
-				IsPrimaryKey:     isPrimaryKey,
-				IsUnique:         isUnique,
-				ForeignKeyRef:    fkReference,
-				IsIndexed:        isIndexed,
-				IsIdentity:       identityType,
-				DefaultValue:     defaultValue,
-				IsVectorColumn:   isVector,
-				VectorDimensions: dimensions,
-			})
+		schemaSet[r.schemaName] = true
+		if addMetadataRow(newMetadata, r) {
 			columnCount++
 		}
-
-		newMetadata[key] = table
 	}
 
 	if err := rows.Err(); err != nil {

@@ -166,6 +166,13 @@ project adheres to
   `1.48897792e+08` and `1.048576e+08`; both now print as exact integers,
   and fractional values keep their own digits without an exponent.
 
+- Connection info now reflects the caller's current access to the
+  selected connection. When the caller can no longer access it, the
+  `pg://connection_info` MCP resource, read directly or through the
+  `read_resource` tool, reports that the connection is no longer
+  accessible, clears the selection and records the refusal in the audit
+  log.
+
 - Stop the alert, server and query analyses in the web client from
   showing a report that the output token limit (`llm.max_tokens`) cut
   off as if it were complete. The client now asks the model to

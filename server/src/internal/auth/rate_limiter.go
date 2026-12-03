@@ -117,7 +117,7 @@ func (rl *RateLimiter) RecordFailedAttempt(ipAddress string) {
 // There is deliberately no way to clear every attempt for an address:
 // that would let anyone who can complete one login refill the whole
 // allowance as often as they liked (GHSA-3q79-mhp9-2pq2), so recorded
-// attempts leave only by ageing out of the window.
+// attempts leave only by expiring at the end of the window.
 func (rl *RateLimiter) Refund(ipAddress string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()

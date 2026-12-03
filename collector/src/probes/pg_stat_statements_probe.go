@@ -12,8 +12,10 @@ package probes
 import (
 	"context"
 	"fmt"
-	"github.com/pgedge/ai-workbench/pkg/logger"
 	"time"
+
+	"github.com/pgedge/ai-workbench/pkg/logger"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
@@ -123,7 +125,7 @@ func (p *PgStatStatementsProbe) GetQuery() string {
 // silently dropped every probe onto the PostgreSQL 12 query shape (#439).
 func (p *PgStatStatementsProbe) checkHasColumn(ctx context.Context, conn *pgxpool.Conn, column string) (bool, error) {
 	var hasColumn bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1
             FROM pg_catalog.pg_attribute a
@@ -135,7 +137,7 @@ func (p *PgStatStatementsProbe) checkHasColumn(ctx context.Context, conn *pgxpoo
               AND a.attnum > 0
               AND NOT a.attisdropped
         )
-    `, column).Scan(&hasColumn)
+    `), column).Scan(&hasColumn)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for %s column: %w", column, err)
@@ -165,7 +167,7 @@ func (p *PgStatStatementsProbe) checkHasBlkReadTime(ctx context.Context, conn *p
 // view unqualified.
 func (p *PgStatStatementsProbe) checkHasStatsInfoView(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var hasView bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1
             FROM pg_catalog.pg_class c
@@ -173,7 +175,7 @@ func (p *PgStatStatementsProbe) checkHasStatsInfoView(ctx context.Context, conn 
               AND c.relkind = 'v'
               AND pg_catalog.pg_table_is_visible(c.oid)
         )
-    `).Scan(&hasView)
+    `)).Scan(&hasView)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for pg_stat_statements_info view: %w", err)

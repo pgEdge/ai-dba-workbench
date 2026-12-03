@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -40,13 +42,13 @@ func (p *PgStatWalProbe) GetQuery() string {
 func (p *PgStatWalProbe) Execute(ctx context.Context, connectionName string, monitoredConn *pgxpool.Conn, pgVersion int) ([]map[string]any, error) {
 	// First check if the pg_stat_wal view exists (PG 14+)
 	var exists bool
-	err := monitoredConn.QueryRow(ctx, `
+	err := monitoredConn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1 FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_wal'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check if pg_stat_wal exists: %w", err)
 	}

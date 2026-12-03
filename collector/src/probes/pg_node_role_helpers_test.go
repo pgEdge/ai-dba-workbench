@@ -49,50 +49,25 @@ func TestPgNodeRoleProbe_GetLogicalReplicationStatus_WithSubscription(t *testing
 	conn := acquireConn(t, pool)
 	ctx := context.Background()
 
-	// Insert a synthetic row directly into pg_subscription so the
-	// helper exercises the "subscription_count > 0" path that pulls
-	// publisher conninfo. pg_subscription has no default for oid
-	// because in normal use the catalog allocates it; we generate a
-	// fresh OID using nextval on a temporary sequence.
-	if _, err := conn.Exec(ctx,
-		"CREATE TEMP SEQUENCE IF NOT EXISTS test_sub_oid_seq "+
-			"START 90000"); err != nil {
-		t.Fatalf("create temp seq: %v", err)
-	}
-	_, err := conn.Exec(ctx, `
-		INSERT INTO pg_subscription (
-			oid, subdbid, subskiplsn, subname, subowner,
-			subenabled, subbinary, substream, subtwophasestate,
-			subdisableonerr, subpasswordrequired, subrunasowner,
-			subconninfo, subslotname, subsynccommit,
-			subpublications, suborigin)
-		SELECT
-			nextval('test_sub_oid_seq')::oid,
-			(SELECT oid FROM pg_database
-				WHERE datname = current_database()),
-			'0/0'::pg_lsn,
-			'test_node_role_sub',
-			10,
-			false, false, 'p', 'd',
-			false, false, false,
-			'host=publisher.example port=5444 dbname=foo',
-			'test_node_role_slot', 'off',
-			ARRAY['test_pub']::text[], 'any'
-		WHERE NOT EXISTS (
-			SELECT 1 FROM pg_subscription
-			WHERE subname='test_node_role_sub')
-	`)
-	if err != nil {
-		// Some PG versions lack one or more of these columns; if
-		// the synthetic insert is unsupported, skip rather than
-		// fail.
-		t.Skipf("cannot synthesize pg_subscription row: %v", err)
+	// Create a disabled subscription that never contacts its
+	// publisher, so the helper exercises the "subscription_count > 0"
+	// path that pulls publisher conninfo. connect = false with
+	// slot_name = NONE is supported on every PostgreSQL version the
+	// Workbench monitors, unlike a synthetic catalog insert, which
+	// breaks whenever pg_subscription gains a column. The test
+	// database is created per process, so the name cannot collide.
+	if _, err := conn.Exec(ctx, `
+		CREATE SUBSCRIPTION test_node_role_sub
+			CONNECTION 'host=publisher.example port=5444 dbname=foo'
+			PUBLICATION test_pub
+			WITH (connect = false, slot_name = NONE, enabled = false)
+	`); err != nil {
+		t.Skipf("cannot create subscription: %v", err)
 	}
 	t.Cleanup(func() {
-		if _, cleanupErr := conn.Exec(ctx,
-			"DELETE FROM pg_subscription "+
-				"WHERE subname='test_node_role_sub'"); cleanupErr != nil {
-			t.Logf("cleanup pg_subscription: %v", cleanupErr)
+		if _, cleanupErr := conn.Exec(context.Background(),
+			"DROP SUBSCRIPTION IF EXISTS test_node_role_sub"); cleanupErr != nil {
+			t.Logf("cleanup subscription: %v", cleanupErr)
 		}
 	})
 

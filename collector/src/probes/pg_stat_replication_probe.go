@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -39,7 +41,7 @@ func (p *PgStatReplicationProbe) GetQuery() string {
 // checkIsInRecovery checks if the server is in recovery mode (standby)
 func (p *PgStatReplicationProbe) checkIsInRecovery(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var inRecovery bool
-	err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&inRecovery)
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`SELECT pg_is_in_recovery()`)).Scan(&inRecovery)
 	if err != nil {
 		return false, fmt.Errorf("failed to check recovery status: %w", err)
 	}

@@ -204,13 +204,13 @@ func CheckViewExists(
 	viewName string,
 ) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS(
             SELECT 1 FROM pg_catalog.pg_views
             WHERE schemaname = 'pg_catalog'
               AND viewname = $1
         )
-    `, viewName).Scan(&exists)
+    `), viewName).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf(
 			"failed to check if view %s exists: %w",

@@ -983,7 +983,7 @@ func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, pro
 		return allMetrics, currentDB, extStatus, true
 	}
 
-	if err := monitoredDB.QueryRow(ctx, "SELECT current_database()").Scan(&currentDB); err != nil {
+	if err := monitoredDB.QueryRow(ctx, sqlmarker.Tag("SELECT current_database()")).Scan(&currentDB); err != nil {
 		ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
 		logger.Errorf("Error querying current_database() for probe %s on %s: %v",
 			config.Name, conn.Name, err)

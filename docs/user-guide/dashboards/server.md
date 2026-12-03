@@ -438,9 +438,10 @@ so each change returns the pane to its first page.
 The `Hide monitoring queries` toggle filters out the Workbench's own monitoring
 queries from the list. The toggle is on by default to focus on application
 queries. The toggle does not hide every Workbench query: the server's own
-queries against the datastore, the collector's probe configuration queries, and
-most of the alerter's datastore queries carry no marker, so those queries stay
-in the list, under the datastore database, with the toggle on.
+queries against the datastore, most of the alerter's datastore queries, the
+collector's `BEGIN` and `COMMIT` statements, and the schema and ColdFront checks
+that the collector runs once at startup carry no marker, so those statements
+stay in the list, under the datastore database, with the toggle on.
 
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a
@@ -461,6 +462,13 @@ following example, the command resets the statistics for a role named
 ```sql
 SELECT pg_stat_statements_reset('workbench_monitor'::regrole::oid);
 ```
+
+The collector also runs marked queries against the datastore, as the role that
+it uses to connect to the datastore. If the datastore shares an instance with a
+monitored database, reset the statistics for that role too, in the same way;
+the reset also discards the statistics of the server's and the alerter's
+datastore queries, which belong to the Workbench rather than to your
+applications.
 
 The `regrole` cast stops the command with a `role does not exist` error when
 the name is wrong; without the cast, the function receives a NULL user and

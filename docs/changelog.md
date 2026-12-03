@@ -120,6 +120,24 @@ project adheres to
   Both listed every resource to every authenticated user and token,
   while reading one was refused without the matching privilege.
 
+- Hide the collector's capability checks with the `Hide monitoring
+  queries` toggle on the `Top Queries` pane. Statements such as
+  `SELECT pg_is_in_recovery()`, the server version, extension, view and
+  column checks, the connectivity check and the node role counts of
+  publications, subscriptions and replication slots carried no
+  Workbench marker, so they stayed in the list with the toggle on. Every
+  recurring query the collector runs now carries the marker. On an
+  existing installation, reset the monitoring role's
+  `pg_stat_statements` statistics once, as the server dashboard page
+  describes, to hide the entries recorded before the upgrade; where the
+  datastore shares an instance with a monitored database, reset the
+  datastore role's statistics as well. (#912)
+
+- Collect replication slot metrics from PostgreSQL 13 servers. The
+  `pg_replication_slots` probe's query for servers without
+  `pg_stat_replication_slots` referred to a table alias that it never
+  declared, so every collection on PostgreSQL 13 failed.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

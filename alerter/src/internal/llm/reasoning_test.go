@@ -82,8 +82,8 @@ func TestLibReasoningClassify(t *testing.T) {
 	if fc.gotReq.MaxTokens == nil || *fc.gotReq.MaxTokens != 4096 {
 		t.Fatalf("MaxTokens = %v, want 4096", fc.gotReq.MaxTokens)
 	}
-	if fc.gotReq.Temperature == nil || *fc.gotReq.Temperature != 0.1 {
-		t.Fatalf("Temperature = %v, want 0.1", fc.gotReq.Temperature)
+	if fc.gotReq.Temperature != nil {
+		t.Fatalf("request Temperature = %v, want it left to the client options", *fc.gotReq.Temperature)
 	}
 	if r.ModelName() != "claude-haiku-4-5" {
 		t.Fatalf("ModelName = %q", r.ModelName())
@@ -228,7 +228,7 @@ func TestNewLibReasoningMaxTokensResolution(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := newLibReasoning("openai", "test-key", "gpt-4o", "", tt.maxTokens, llmsettings.Settings{})
+			p, err := newLibReasoning("openai", "test-key", "gpt-4o", "", tt.maxTokens, nil, llmsettings.Settings{})
 			if err != nil {
 				t.Fatalf("newLibReasoning: %v", err)
 			}
@@ -308,7 +308,7 @@ func TestNewReasoningProviderPassesConfiguredMaxTokens(t *testing.T) {
 // accepted and that the default model (llama3.2) is applied when none is given.
 // No network is attempted: the library constructs the client without dialing.
 func TestNewLibReasoningOllamaExplicitBaseURL(t *testing.T) {
-	r, err := newLibReasoning("ollama", "", "", "http://localhost:11434", 0, llmsettings.Settings{})
+	r, err := newLibReasoning("ollama", "", "", "http://localhost:11434", 0, nil, llmsettings.Settings{})
 	if err != nil {
 		t.Fatalf("newLibReasoning: %v", err)
 	}
@@ -320,7 +320,7 @@ func TestNewLibReasoningOllamaExplicitBaseURL(t *testing.T) {
 // TestNewLibReasoningDefaultModel verifies that an empty model falls back
 // to the per-provider default and that the resulting client reports it.
 func TestNewLibReasoningDefaultModel(t *testing.T) {
-	r, err := newLibReasoning("openai", "test-key", "", "", 4096, llmsettings.Settings{})
+	r, err := newLibReasoning("openai", "test-key", "", "", 4096, nil, llmsettings.Settings{})
 	if err != nil {
 		t.Fatalf("newLibReasoning: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestNewLibReasoningDefaultModel(t *testing.T) {
 
 // TestNewLibReasoningExplicitModel verifies an explicit model is preserved.
 func TestNewLibReasoningExplicitModel(t *testing.T) {
-	r, err := newLibReasoning("openai", "test-key", "gpt-4o", "", 4096, llmsettings.Settings{})
+	r, err := newLibReasoning("openai", "test-key", "gpt-4o", "", 4096, nil, llmsettings.Settings{})
 	if err != nil {
 		t.Fatalf("newLibReasoning: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestNewLibReasoningExplicitModel(t *testing.T) {
 // TestNewLibReasoningUnknownProvider verifies NewClient errors propagate
 // through newLibReasoning as a wrapped error.
 func TestNewLibReasoningUnknownProvider(t *testing.T) {
-	if _, err := newLibReasoning("does-not-exist", "k", "m", "", 4096, llmsettings.Settings{}); err == nil {
+	if _, err := newLibReasoning("does-not-exist", "k", "m", "", 4096, nil, llmsettings.Settings{}); err == nil {
 		t.Fatal("expected error for unknown provider")
 	}
 }

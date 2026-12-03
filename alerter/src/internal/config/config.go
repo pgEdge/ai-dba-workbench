@@ -325,6 +325,11 @@ type LLMConfig struct {
 	// llm.DefaultReasoningMaxTokens. Default: 4096.
 	MaxTokens int `yaml:"max_tokens"`
 
+	// Temperature is the sampling temperature for reasoning calls:
+	// unset sends DefaultLLMTemperature, a number is sent as-is (0
+	// included), and "off" sends none, for models that reject one.
+	Temperature TemperatureSetting `yaml:"temperature"`
+
 	Ollama    OllamaConfig    `yaml:"ollama"`
 	OpenAI    OpenAIConfig    `yaml:"openai"`
 	Anthropic AnthropicConfig `yaml:"anthropic"`
@@ -764,6 +769,9 @@ func (c *Config) Validate() error {
 		window > MaxProviderFailureRateWindow {
 		return fmt.Errorf("anomaly.provider_health.failure_rate_window must be between 1 and %d",
 			MaxProviderFailureRateWindow)
+	}
+	if err := c.LLM.Temperature.validate(c.LLM.ReasoningProvider); err != nil {
+		return err
 	}
 	if err := c.validateRequestSettings(); err != nil {
 		return err

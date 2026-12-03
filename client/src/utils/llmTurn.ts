@@ -62,19 +62,23 @@ export function dropTruncatedToolUse(data: LLMResponse): LLMTurn {
  */
 export function openFenceCloser(text: string): string {
     let open = '';
+    let indent = '';
     for (const line of text.split('\n')) {
-        const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-        if (!fence) {
+        const match = /^( {0,3})(`{3,}|~{3,})/.exec(line);
+        if (!match) {
             continue;
         }
+        const fence = match[2];
         if (!open) {
+            // Keep the indent: a column-0 closer would end a list item.
+            indent = match[1];
             open = fence;
         } else if (fence[0] === open[0] && fence.length >= open.length
             && line.trim() === fence) {
             open = '';
         }
     }
-    return open;
+    return open && indent + open;
 }
 
 /**

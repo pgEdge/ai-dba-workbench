@@ -36,8 +36,8 @@ func hasOffsetClause(sql string) bool {
 }
 
 // isSelectQuery reports whether sql is a read-only, SELECT-like
-// statement that can safely receive LIMIT/OFFSET injection and
-// should run inside a read-only transaction. It recognizes SELECT,
+// statement that should run inside a read-only transaction and,
+// except for SHOW, can receive LIMIT/OFFSET injection. It recognizes SELECT,
 // WITH ... SELECT (CTEs), EXPLAIN, SHOW, VALUES, and TABLE as
 // SELECT-like. Leading whitespace, line comments (--), and block
 // comments (/* ... */) are stripped before the check.

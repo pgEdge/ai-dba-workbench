@@ -160,9 +160,19 @@ count_rows for a total.
 			limit, offset := parseLimitOffset(args)
 			sqlQuery, _, ownOffset := injectLimitOffset(sqlQuery, limit, offset)
 
-			qr, errResp := executeReadOnlyQuery(ctx, resolved.Pool, sqlQuery, limit, "")
+			// SHOW cannot take a LIMIT, so it is paged here: read up to
+			// the end of the page, then skip to it.
+			pagedInGo := isShowStatement(sqlQuery)
+			readCap := limit
+			if pagedInGo {
+				readCap = readCapWithOffset(limit, offset)
+			}
+			qr, errResp := executeReadOnlyQuery(ctx, resolved.Pool, sqlQuery, readCap, "")
 			if errResp != nil {
 				return *errResp, nil
+			}
+			if pagedInGo {
+				qr.Rows = skipRows(qr.Rows, offset)
 			}
 
 			var sb strings.Builder

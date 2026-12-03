@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -80,12 +81,25 @@ func TestInjectLimitOffset_SelectQueries(t *testing.T) {
 			wantHadLimit: false,
 		},
 		{
-			name:         "show gets limit",
-			query:        "SHOW work_mem",
+			name:         "show gets no limit",
+			query:        "SHOW work_mem;",
+			limit:        100,
+			offset:       10,
+			wantModified: "SHOW work_mem;",
+		},
+		{
+			name:         "values gets limit",
+			query:        "VALUES (1), (2)",
 			limit:        100,
 			offset:       0,
-			wantModified: "SHOW work_mem\nLIMIT 101",
-			wantHadLimit: false,
+			wantModified: "VALUES (1), (2)\nLIMIT 101",
+		},
+		{
+			name:         "table gets limit and offset",
+			query:        "TABLE users",
+			limit:        100,
+			offset:       5,
+			wantModified: "TABLE users\nLIMIT 101\nOFFSET 5",
 		},
 		{
 			name:         "trailing line comment",
@@ -181,6 +195,78 @@ func TestInjectLimitOffset_NonSelectQueries(t *testing.T) {
 			}
 			if hadOffset {
 				t.Error("injectLimitOffset() hadOffset should be false for non-SELECT query")
+			}
+		})
+	}
+}
+
+func TestIsShowStatement(t *testing.T) {
+	tests := []struct {
+		query string
+		want  bool
+	}{
+		{"SHOW work_mem", true},
+		{"show all", true},
+		{"/* setting */ SHOW ALL", true},
+		{"-- note\nSHOW work_mem;", true},
+		{"SELECT 1", false},
+		{"WITH c AS (SELECT 1) SELECT * FROM c", false},
+		{"VALUES (1), (2)", false},
+		{"TABLE pg_class", false},
+		{"SELECT 'SHOW'", false},
+		{"showx", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			if got := isShowStatement(tt.query); got != tt.want {
+				t.Errorf("isShowStatement(%q) = %v, want %v", tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReadCapWithOffset(t *testing.T) {
+	tests := []struct {
+		name          string
+		limit, offset int
+		want          int
+	}{
+		{"no offset", 100, 0, 100},
+		{"offset adds to the cap", 10, 20, 30},
+		{"saturates instead of overflowing", 10, math.MaxInt - 5, math.MaxInt},
+		{"largest offset that fits", 10, math.MaxInt - 10, math.MaxInt},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := readCapWithOffset(tt.limit, tt.offset); got != tt.want {
+				t.Errorf("readCapWithOffset(%d, %d) = %d, want %d", tt.limit, tt.offset, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSkipRows(t *testing.T) {
+	rows := [][]any{{1}, {2}, {3}}
+	tests := []struct {
+		name   string
+		offset int
+		want   int
+		first  any
+	}{
+		{"no offset", 0, 3, 1},
+		{"skips to the page", 2, 1, 3},
+		{"offset at the end", 3, 0, nil},
+		{"offset past the end", 10, 0, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := skipRows(rows, tt.offset)
+			if len(got) != tt.want {
+				t.Fatalf("skipRows(rows, %d) has %d rows, want %d", tt.offset, len(got), tt.want)
+			}
+			if tt.want > 0 && got[0][0] != tt.first {
+				t.Errorf("first row = %v, want %v", got[0][0], tt.first)
 			}
 		})
 	}

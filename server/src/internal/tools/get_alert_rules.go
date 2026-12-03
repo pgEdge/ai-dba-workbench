@@ -215,13 +215,13 @@ Returns TSV data with:
 				}
 
 				// Format row
-				fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%v\t%s\t%t\t%s\n",
+				fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
 					id,
 					tsv.FormatValue(name),
 					cat,
 					metricName,
 					operator,
-					threshold,
+					tsv.FormatValue(threshold),
 					severity,
 					enabled,
 					tsv.FormatValue(description))

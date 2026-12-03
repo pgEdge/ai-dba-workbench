@@ -155,6 +155,12 @@ project adheres to
   `pg_stat_replication_slots` referred to a table alias that it never
   declared, so every collection on PostgreSQL 13 failed.
 
+- Print alert values and thresholds in plain decimal in the
+  `get_alert_history` and `get_alert_rules` tools. A replication lag of
+  148897792 bytes against a 104857600-byte threshold read as
+  `1.48897792e+08` and `1.048576e+08`; both now print as exact integers,
+  and fractional values keep their own digits without an exponent.
+
 - Stop the alert, server and query analyses in the web client from
   showing a report that the output token limit (`llm.max_tokens`) cut
   off as if it were complete. The client now asks the model to

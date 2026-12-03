@@ -103,8 +103,8 @@ func skipRows(rows [][]any, offset int) [][]any {
 // the query is a SELECT-like statement that isPagedInGo does not claim
 // and does not already contain them. Other statements are returned
 // unchanged, because LIMIT/OFFSET is not valid SQL for them or, for
-// EXPLAIN, would change the statement explained. The injected LIMIT is limit+1 so the
-// caller can detect whether additional rows exist.
+// EXPLAIN, would change the statement explained. The injected LIMIT
+// is limit+1 so the caller can detect whether additional rows exist.
 func injectLimitOffset(sqlQuery string, limit, offset int) (modified string, hadLimit, hadOffset bool) {
 	if !isSelectQuery(sqlQuery) || isPagedInGo(sqlQuery) {
 		return sqlQuery, false, false

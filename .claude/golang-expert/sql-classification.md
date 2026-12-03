@@ -95,8 +95,9 @@ already knows the session's string reading; it fails closed.
   does not depend on the pgx exec mode (the extended protocol's
   one-command rule) or the read-only transaction, and
   `injectLimitOffset` injects no `LIMIT` into a refused statement.
-  Nor does it for `SHOW`, which rejects one (`isShowStatement`);
-  `query_database` pages `SHOW` in Go (`readCapWithOffset`, `skipRows`).
+  Nor does it for `SHOW`, which rejects one, or `EXPLAIN`, where one
+  would change the plan (`isPagedInGo`); `query_database` pages both in
+  Go (`readCapWithOffset`, `skipRows`).
 - `tools.explainGuardError` (`execute_explain.go`):
   `ClassifyReadStatement` with SELECT, WITH, VALUES and TABLE; the
   handler then refuses a side-effecting call only when `analyze` is

@@ -72,18 +72,18 @@ func TestQueryDatabaseExplainsUnmodifiedQueryIntegration(t *testing.T) {
 
 	t.Run("plan rows are paged", func(t *testing.T) {
 		full := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query})
-		if !strings.Contains(full, "Results (") || strings.Contains(full, "more available") {
+		if !strings.Contains(full, "Result: rows 1-7; no more rows.") {
 			t.Fatalf("expected the whole plan on one page: %q", full)
 		}
 
 		first := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query, "limit": 1})
-		if !strings.Contains(first, "Results (1 rows shown, more available - use offset=1") {
+		if !strings.Contains(first, "Result: row 1; more rows exist. Next page: offset=1.") {
 			t.Errorf("expected a truncated first page: %q", first)
 		}
 
 		second := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query,
 			"limit": 1, "offset": 1})
-		if !strings.Contains(second, "Results (rows 2-2") {
+		if !strings.Contains(second, "Result: row 2; more rows exist. Next page: offset=2.") {
 			t.Errorf("expected the second plan row: %q", second)
 		}
 		line := func(text string) string {
@@ -94,8 +94,14 @@ func TestQueryDatabaseExplainsUnmodifiedQueryIntegration(t *testing.T) {
 			t.Errorf("pages repeat the same row %q", line(first))
 		}
 
+		tail := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query,
+			"limit": 3, "offset": 5})
+		if !strings.Contains(tail, "Result: rows 6-7; no more rows.") {
+			t.Errorf("expected the last two plan rows: %q", tail)
+		}
+
 		beyond := run(t, map[string]any{"query": "EXPLAIN " + query, "offset": 1000})
-		if !strings.HasSuffix(beyond, "Results (rows 1001-1000):\nQUERY PLAN") {
+		if !strings.Contains(beyond, "Result: 0 rows.") {
 			t.Errorf("expected no plan rows past the end: %q", beyond)
 		}
 	})

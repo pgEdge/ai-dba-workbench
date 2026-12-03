@@ -231,7 +231,7 @@ project adheres to
 - Explain the statement as written in the `query_database` MCP tool.
   The tool appended its `LIMIT` and `OFFSET` to an `EXPLAIN` statement,
   which limited the statement being explained and so changed its plan;
-  it now pages the rows of the `EXPLAIN` output instead.
+  it now pages the rows of the `EXPLAIN` output instead. (#943)
 
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on

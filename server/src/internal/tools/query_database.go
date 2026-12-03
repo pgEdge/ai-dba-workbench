@@ -17,7 +17,6 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
-	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
 
 // queryDatabaseReadOnlyError is returned for a statement that does not
@@ -188,7 +187,6 @@ count_rows for a total.
 			}
 			if pagedInGo {
 				qr.Rows = skipRows(qr.Rows, offset)
-				qr.ResultsTSV = tsv.FormatResults(qr.ColumnNames, qr.Rows)
 			}
 
 			var sb strings.Builder

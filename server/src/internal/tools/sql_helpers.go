@@ -64,10 +64,10 @@ func queryDatabaseGuardError(sql string) string {
 }
 
 // isSelectQuery reports whether query_database may run sql (see
-// queryDatabaseGuardError), which is also when it can, except for SHOW,
-// receive LIMIT/OFFSET injection. A statement that calls a side-effecting
-// function gets no injected LIMIT, which would silently cap how many
-// rows the function acts on.
+// queryDatabaseGuardError), which is also when it can, except for SHOW
+// and EXPLAIN (isPagedInGo), receive LIMIT/OFFSET injection. A
+// statement that calls a side-effecting function gets no injected
+// LIMIT, which would silently cap how many rows the function acts on.
 func isSelectQuery(sql string) bool {
 	return queryDatabaseGuardError(sql) == ""
 }

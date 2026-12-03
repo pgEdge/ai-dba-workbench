@@ -707,6 +707,18 @@ with `GetMCPPrivilege` first refuses the wildcard (finding C9). Branch on
 individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
 `groupHoldsMCPWildcard` and says the privilege is held through `*`
 (`TestRevokeMCPPrivilegeHeldThroughWildcard`).
+`ContextAwareProvider.Execute` checks, in order: the builtins switch,
+the token hash, then `canAccessTool`; only after those does it dispatch,
+and the hidden registry (tools left out of every listing) is the first
+place it looks. A hidden tool therefore needs a privilege or an
+`rbacExemptTools` entry like any other; nothing registers one in
+production, and `TestExecute_HiddenToolsFollowToolAuthorization` locks
+in the order. `canAccessTool` reads exemptions through
+`ContextAwareProvider.isExempt`, which uses the provider's
+`exemptTools` when set and `rbacExemptTools` otherwise; a test that
+needs an extra exempt tool sets `exemptTools` on its own provider and
+never writes the package-global map, which would race any parallel
+test reaching `canAccessTool`.
 Both tool listings go through
 `ListForContext`: the REST bridge (`/api/v1/mcp/tools`, the chat's
 source) and the MCP JSON-RPC `tools/list`, which passes the request

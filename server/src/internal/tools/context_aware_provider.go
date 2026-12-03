@@ -47,8 +47,13 @@ type ContextAwareProvider struct {
 	mu               sync.RWMutex
 	clientRegistries map[*database.Client]*Registry
 
-	// Hidden tools registry (not advertised to LLM but available for execution)
+	// Hidden tools registry: not listed, but executed through the same
+	// authentication and privilege checks as listed tools
 	hiddenRegistry *Registry
+
+	// exemptTools replaces rbacExemptTools when non-nil, so a test can
+	// exempt a tool without writing to the package-global map.
+	exemptTools map[string]bool
 }
 
 // authSessionAdapter adapts auth.AuthStore to database.SessionProvider
@@ -356,11 +361,20 @@ var rbacCompanionTools = map[string]string{
 // canAccessTool reports whether the caller in ctx may list and run the
 // tool called name.
 func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) bool {
-	if IsRBACExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
+	if p.isExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
 		return true
 	}
 	companion, ok := rbacCompanionTools[name]
 	return ok && p.rbacChecker.CanAccessMCPItem(ctx, companion)
+}
+
+// isExempt reports whether the tool called name bypasses MCP tool RBAC
+// for this provider.
+func (p *ContextAwareProvider) isExempt(name string) bool {
+	if p.exemptTools != nil {
+		return p.exemptTools[name]
+	}
+	return IsRBACExempt(name)
 }
 
 // toolDenialTarget names a refused tool as a denial target: tools/ and
@@ -370,6 +384,11 @@ func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) b
 func (p *ContextAwareProvider) toolDenialTarget(name string) string {
 	if tool, ok := p.baseRegistry.Get(name); ok {
 		return "tools/" + tool.Definition.Name
+	}
+	if p.hiddenRegistry != nil {
+		if tool, ok := p.hiddenRegistry.Get(name); ok {
+			return "tools/" + tool.Definition.Name
+		}
 	}
 	return unmatchedToolTarget
 }
@@ -489,17 +508,6 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 		return response, err
 	}
 
-	// Check if this is a hidden tool
-	// Hidden tools don't require authentication and are not advertised to LLM
-	if p.hiddenRegistry != nil {
-		if _, exists := p.hiddenRegistry.Get(name); exists {
-			// Tool found in hidden registry - execute it without auth validation
-			// Note: AuthStore uses SQLite which persists automatically
-			response, err := p.hiddenRegistry.Execute(ctx, name, args)
-			return logAndReturn(response, err)
-		}
-	}
-
 	// Check if this tool is enabled in the builtins configuration
 	// read_resource is always enabled as it's used to list resources
 	if name != "read_resource" && !p.cfg.Builtins.Tools.IsToolEnabled(name) {
@@ -514,7 +522,7 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 		}, nil)
 	}
 
-	// Validate token for ALL non-hidden tools
+	// Validate token for every tool, hidden ones included
 	if tokenHash == "" {
 		return logAndReturn(mcp.ToolResponse{}, fmt.Errorf("no authentication token found in request context"))
 	}
@@ -534,6 +542,15 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 			},
 			IsError: true,
 		}, nil)
+	}
+
+	// Hidden only means unlisted: the token and privilege checks above
+	// apply, since tokenless login moved to /api/auth/login.
+	if p.hiddenRegistry != nil {
+		if _, exists := p.hiddenRegistry.Get(name); exists {
+			response, err := p.hiddenRegistry.Execute(ctx, name, args)
+			return logAndReturn(response, err)
+		}
 	}
 
 	// Check if this is a stateless tool that doesn't require a per-token database client

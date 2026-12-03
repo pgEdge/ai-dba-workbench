@@ -11,6 +11,7 @@ package tools
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,18 +67,138 @@ func enableTracing(t *testing.T) {
 	}
 }
 
-func TestExecute_HiddenToolBypassesAuth(t *testing.T) {
-	provider := newExecuteProvider(t, &config.Config{})
-	provider.hiddenRegistry.Register("hidden_ping",
-		hiddenTool(mcp.ContentItem{Type: "text", Text: "pong"}))
-
-	// No token hash: a hidden tool must run without authentication.
-	resp, err := provider.Execute(context.Background(), "hidden_ping", map[string]any{})
-	if err != nil {
-		t.Fatalf("Execute returned error: %v", err)
+// hiddenUserContext returns a token context for a new non-superuser whose
+// group holds the given MCP privileges.
+func hiddenUserContext(t *testing.T, store *auth.AuthStore, username string,
+	grants ...string) context.Context {
+	t.Helper()
+	actor := store.AsActor(auth.SystemActor())
+	if err := store.CreateUser(username, "Password1234", "", "", ""); err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
-	if resp.IsError || len(resp.Content) != 1 || resp.Content[0].Text != "pong" {
-		t.Fatalf("unexpected response: %+v", resp)
+	userID, err := store.GetUserID(username)
+	if err != nil {
+		t.Fatalf("GetUserID: %v", err)
+	}
+	groupID, err := actor.CreateGroup(username+"_group", "test group")
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if err := actor.AddUserToGroup(groupID, userID); err != nil {
+		t.Fatalf("AddUserToGroup: %v", err)
+	}
+	for _, name := range grants {
+		if err := actor.GrantMCPPrivilegeByName(groupID, name); err != nil {
+			t.Fatalf("GrantMCPPrivilegeByName(%s): %v", name, err)
+		}
+	}
+	ctx := context.WithValue(context.Background(), auth.TokenHashContextKey,
+		username+"-token-hash")
+	ctx = context.WithValue(ctx, auth.IsSuperuserContextKey, false)
+	return context.WithValue(ctx, auth.UserIDContextKey, userID)
+}
+
+// TestExecute_HiddenToolsFollowToolAuthorization verifies that a hidden
+// tool goes through the same token and privilege checks as a listed
+// one, and that the listed tool's own answers are unchanged.
+func TestExecute_HiddenToolsFollowToolAuthorization(t *testing.T) {
+	provider := newExecuteProvider(t, &config.Config{})
+	store := provider.authStore
+
+	const (
+		gated  = "hidden_gated"
+		exempt = "hidden_exempt"
+	)
+	if _, err := store.RegisterMCPPrivilege(gated, auth.MCPPrivilegeTypeTool,
+		gated, false); err != nil {
+		t.Fatalf("RegisterMCPPrivilege: %v", err)
+	}
+	provider.exemptTools = maps.Clone(rbacExemptTools)
+	provider.exemptTools[exempt] = true
+
+	calls := map[string]int{}
+	for _, name := range []string{gated, exempt} {
+		provider.hiddenRegistry.Register(name, Tool{
+			Definition: mcp.Tool{Name: name},
+			Handler: func(map[string]any) (mcp.ToolResponse, error) {
+				calls[name]++
+				return mcp.ToolResponse{Content: []mcp.ContentItem{
+					{Type: "text", Text: "ran " + name},
+				}}, nil
+			},
+		})
+	}
+
+	granted := hiddenUserContext(t, store, "granted", gated)
+	ungranted := hiddenUserContext(t, store, "ungranted")
+
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		tool    string
+		wantErr bool // refused for want of a token
+		denied  bool // refused by the privilege check
+		ran     bool // the hidden handler ran
+	}{
+		{name: "hidden without token", ctx: context.Background(),
+			tool: gated, wantErr: true},
+		{name: "exempt hidden without token", ctx: context.Background(),
+			tool: exempt, wantErr: true},
+		{name: "hidden as superuser", ctx: superuserTokenContext(),
+			tool: gated, ran: true},
+		{name: "hidden with grant", ctx: granted, tool: gated, ran: true},
+		{name: "hidden without grant", ctx: ungranted, tool: gated,
+			denied: true},
+		{name: "exempt hidden without grant", ctx: ungranted, tool: exempt,
+			ran: true},
+		{name: "listed without token", ctx: context.Background(),
+			tool: "read_resource", wantErr: true},
+		{name: "listed without grant", ctx: ungranted,
+			tool: "read_resource", denied: true},
+		{name: "listed as superuser", ctx: superuserTokenContext(),
+			tool: "read_resource"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls[tc.tool]
+			resp, err := provider.Execute(tc.ctx, tc.tool, map[string]any{})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(),
+					"no authentication token") {
+					t.Fatalf("expected the missing-token error, got %v (%+v)",
+						err, resp)
+				}
+			} else if err != nil {
+				t.Fatalf("Execute returned error: %v", err)
+			}
+			if got := refused(resp); got != tc.denied {
+				t.Errorf("refused = %v, want %v (%+v)", got, tc.denied,
+					resp.Content)
+			}
+			if got := calls[tc.tool] > before; got != tc.ran {
+				t.Errorf("handler ran = %v, want %v", got, tc.ran)
+			}
+			if tc.ran && (len(resp.Content) != 1 ||
+				resp.Content[0].Text != "ran "+tc.tool) {
+				t.Errorf("expected the hidden tool's answer, got %+v",
+					resp.Content)
+			}
+		})
+	}
+}
+
+// TestToolDenialTargetNamesHiddenTool verifies that a refused hidden tool
+// is audited under its own name rather than as an unmatched tool.
+func TestToolDenialTargetNamesHiddenTool(t *testing.T) {
+	provider := newExecuteProvider(t, &config.Config{})
+	provider.hiddenRegistry.Register("hidden_audit",
+		Tool{Definition: mcp.Tool{Name: "hidden_audit"}})
+
+	if got := provider.toolDenialTarget("hidden_audit"); got != "tools/hidden_audit" {
+		t.Errorf("toolDenialTarget = %q, want tools/hidden_audit", got)
+	}
+	if got := provider.toolDenialTarget("no_such_tool"); got != unmatchedToolTarget {
+		t.Errorf("toolDenialTarget = %q, want %q", got, unmatchedToolTarget)
 	}
 }
 
@@ -146,7 +267,7 @@ func TestExecute_TracingLogsResults(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			provider.hiddenRegistry.Register("hidden_trace", hiddenTool(tc.content...))
-			resp, err := provider.Execute(context.Background(), "hidden_trace", map[string]any{})
+			resp, err := provider.Execute(superuserTokenContext(), "hidden_trace", map[string]any{})
 			if err != nil {
 				t.Fatalf("Execute returned error: %v", err)
 			}

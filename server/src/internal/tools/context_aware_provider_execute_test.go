@@ -67,7 +67,7 @@ func newExecuteTestProvider(t *testing.T, cfg *config.Config) (*ContextAwareProv
 }
 
 // tokenContext returns a context carrying a token hash, which every
-// non-hidden tool execution requires.
+// tool execution requires.
 func tokenContext() context.Context {
 	return context.WithValue(context.Background(), auth.TokenHashContextKey,
 		"execute-test-token-hash")
@@ -154,35 +154,6 @@ func TestGetOrCreateRegistryForClientWithoutClient(t *testing.T) {
 	if len(provider.clientRegistries) != 0 {
 		t.Errorf("Expected no cached registries, got %d",
 			len(provider.clientRegistries))
-	}
-}
-
-// TestExecuteHiddenToolSkipsAuthentication verifies that a hidden tool
-// runs without a token, which is what the login tools depend on.
-func TestExecuteHiddenToolSkipsAuthentication(t *testing.T) {
-	provider, _ := newExecuteTestProvider(t, &config.Config{})
-
-	called := false
-	provider.hiddenRegistry.Register("hidden_login", Tool{
-		Definition: mcp.Tool{Name: "hidden_login", Description: "hidden"},
-		Handler: func(map[string]any) (mcp.ToolResponse, error) {
-			called = true
-			return mcp.ToolResponse{
-				Content: []mcp.ContentItem{{Type: "text", Text: "hidden result"}},
-			}, nil
-		},
-	})
-
-	response, err := provider.Execute(context.Background(), "hidden_login", nil)
-	if err != nil {
-		t.Fatalf("Execute: %v", err)
-	}
-	if !called {
-		t.Fatal("Expected the hidden tool to run without a token")
-	}
-	if len(response.Content) == 0 || response.Content[0].Text != "hidden result" {
-		t.Errorf("Expected the hidden tool's own response, got %+v",
-			response.Content)
 	}
 }
 

@@ -112,6 +112,11 @@ project adheres to
   relation is now listed with no columns, and the rest of the schema
   loads as before.
 
+- Render a single-line fenced code block with no language tag in the
+  chat panel as a code block, with its own horizontal scroll and copy
+  button. The client rendered it as inline code, so a long line
+  widened the whole chat panel.
+
 - Return archive and recovery commands, such as `archive_command` and
   `restore_command`, with their program name from
   `GET /api/v1/metrics/latest`, the latest-rows mode of

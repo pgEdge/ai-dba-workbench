@@ -401,13 +401,13 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
                 node?: { position?: unknown };
                 [key: string]: unknown;
             }) => {
-                // In react-markdown v10+, inline code is NOT wrapped in <pre>.
-                // Fenced code blocks are rendered as <pre><code>...</code></pre>.
-                // We detect inline by checking if there's no language class and
-                // the content doesn't contain newlines.
+                // react-markdown v10 passes no `inline` prop. A non-empty
+                // fenced block's text ends in '\n', which inline code
+                // cannot contain, so test before stripping it.
                 const language = extractLanguage(className);
-                const codeString = String(children).replace(/\n$/, '');
-                const isInline = !language && !codeString.includes('\n');
+                const rawCode = String(children);
+                const codeString = rawCode.replace(/\n$/, '');
+                const isInline = !language && !rawCode.includes('\n');
 
                 if (isInline) {
                     return (

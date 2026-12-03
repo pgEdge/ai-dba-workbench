@@ -373,6 +373,32 @@ describe('ChatMessage', () => {
 
             expect(screen.getByText('SELECT')).toBeInTheDocument();
         });
+
+        it('keeps inline code inline with no copy button', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: 'Use the `SELECT` statement',
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const code = screen.getByText('SELECT');
+            expect(code.tagName).toBe('CODE');
+            expect(screen.queryByTestId('copy-button')).not.toBeInTheDocument();
+        });
+
+        it('renders a single-line untagged fence as a code block', () => {
+            const line = 'x'.repeat(300);
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: '```\n' + line + '\n```',
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByTestId('copy-button')).toBeInTheDocument();
+            expect(screen.getByText(line).closest('code')).toHaveClass(
+                'language-text',
+            );
+        });
     });
 
     describe('long unbroken tokens', () => {

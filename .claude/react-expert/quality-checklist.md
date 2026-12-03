@@ -1080,6 +1080,12 @@ string-match the notice to detect this.
   `connectionId/databaseName` key, never by index, and keys the inner
   `RunnableCodeBlock` on it so results never show under another
   target's label. Pass `requireSelection` where no default is safe.
+- react-markdown v10 passes no `inline` prop to a `code` renderer.
+  Treat code as inline only when it has no `language-*` class and its
+  raw children contain no `'\n'`: a non-empty fenced block's text ends
+  in a newline, so strip it only after that test, or a one-line
+  untagged fence renders inline and widens the chat panel. An empty
+  fence has no text and renders as an empty inline span.
 
 ## Coverage Requirements
 

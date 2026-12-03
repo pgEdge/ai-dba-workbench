@@ -126,7 +126,7 @@ func TestResourceReaderAdapter(t *testing.T) {
 
 	adapter := provider.createResourceAdapter()
 
-	listed := adapter.List()
+	listed := adapter.ListForContext(superuserTokenContext())
 	if len(listed) == 0 {
 		t.Fatal("Expected the adapter to list the registry's resources")
 	}

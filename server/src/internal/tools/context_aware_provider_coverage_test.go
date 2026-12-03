@@ -74,8 +74,11 @@ func TestContextAwareProvider_Accessors(t *testing.T) {
 	}
 
 	adapter := provider.createResourceAdapter()
-	if len(adapter.List()) == 0 {
+	if len(adapter.ListForContext(superuserContext())) == 0 {
 		t.Error("expected the resource adapter to list the built-in resources")
+	}
+	if got := adapter.ListForContext(restrictedUserContext()); len(got) != 0 {
+		t.Errorf("expected a caller with no privileges to list no resources, got %v", got)
 	}
 	// A caller with no privileges is refused by the resource registry.
 	content, err := adapter.Read(restrictedUserContext(), resources.URISystemInfo)

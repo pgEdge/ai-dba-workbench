@@ -38,7 +38,7 @@ type mockResourceProvider struct {
 	readFunc  func(ctx context.Context, uri string) (ResourceContent, error)
 }
 
-func (m *mockResourceProvider) List() []Resource {
+func (m *mockResourceProvider) ListForContext(context.Context) []Resource {
 	return m.resources
 }
 
@@ -189,7 +189,7 @@ func TestMockResourceProvider(t *testing.T) {
 		},
 	}
 
-	resources := provider.List()
+	resources := provider.ListForContext(context.Background())
 	if len(resources) != 1 {
 		t.Errorf("expected 1 resource, got %d", len(resources))
 	}

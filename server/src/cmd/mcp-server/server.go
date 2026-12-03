@@ -540,11 +540,17 @@ func (s *Server) initMCPServer() error {
 	s.mcpServer = mcp.NewServer(contextAwareToolProvider)
 	s.mcpServer.SetResourceProvider(contextAwareResourceProvider)
 
-	// Register prompts (infrastructure in place for future prompts)
-	promptRegistry := prompts.NewRegistry()
-	s.mcpServer.SetPromptProvider(promptRegistry)
+	s.mcpServer.SetPromptProvider(newPromptRegistry())
 
 	return nil
+}
+
+// newPromptRegistry builds the MCP prompt registry, where production
+// prompts are registered. It registers none: prompts/list and
+// prompts/get carry no privilege check, which
+// TestProductionRegistersNoUngatedPrompts enforces.
+func newPromptRegistry() *prompts.Registry {
+	return prompts.NewRegistry()
 }
 
 // initConversationStore initializes the conversation store

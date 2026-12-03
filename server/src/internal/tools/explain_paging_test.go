@@ -11,6 +11,9 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -71,9 +74,16 @@ func TestQueryDatabaseExplainsUnmodifiedQueryIntegration(t *testing.T) {
 	}
 
 	t.Run("plan rows are paged", func(t *testing.T) {
+		// The plan's row count depends on server settings: VERBOSE adds a
+		// Query Identifier row only when compute_query_id is on.
 		full := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query})
-		if !strings.Contains(full, "Result: rows 1-7; no more rows.") {
+		m := regexp.MustCompile(`Result: rows 1-(\d+); no more rows\.`).FindStringSubmatch(full)
+		if m == nil {
 			t.Fatalf("expected the whole plan on one page: %q", full)
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n < 3 {
+			t.Fatalf("expected a plan of at least 3 rows to page through, got %q: %q", m[1], full)
 		}
 
 		first := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query, "limit": 1})
@@ -95,8 +105,8 @@ func TestQueryDatabaseExplainsUnmodifiedQueryIntegration(t *testing.T) {
 		}
 
 		tail := run(t, map[string]any{"query": "EXPLAIN (VERBOSE) " + query,
-			"limit": 3, "offset": 5})
-		if !strings.Contains(tail, "Result: rows 6-7; no more rows.") {
+			"limit": 3, "offset": n - 2})
+		if want := fmt.Sprintf("Result: rows %d-%d; no more rows.", n-1, n); !strings.Contains(tail, want) {
 			t.Errorf("expected the last two plan rows: %q", tail)
 		}
 

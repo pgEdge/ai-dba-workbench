@@ -97,6 +97,11 @@ project adheres to
 
 ### Fixed
 
+- Wrap long identifiers, URLs and inline code in chat replies, error
+  messages and system notices inside the message bubble rather than
+  letting them run past its right edge. Fenced code blocks and tables
+  still scroll horizontally.
+
 - Return archive and recovery commands, such as `archive_command` and
   `restore_command`, with their program name from
   `GET /api/v1/metrics/latest`, the latest-rows mode of

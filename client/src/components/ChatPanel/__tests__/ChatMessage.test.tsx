@@ -375,6 +375,86 @@ describe('ChatMessage', () => {
         });
     });
 
+    describe('long unbroken tokens', () => {
+        const longToken = 'a'.repeat(120);
+
+        const wordBreakOf = (el: Element) =>
+            window.getComputedStyle(el).getPropertyValue('word-break');
+
+        it('sets break-word once on the assistant bubble', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: `See ${longToken} and \`code_${longToken}\`.`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(
+                wordBreakOf(screen.getByTestId('chat-assistant-bubble')),
+            ).toBe('break-word');
+        });
+
+        it.each([
+            ['paragraph', longToken, 'P'],
+            ['inline code', `See \`${longToken}\``, 'CODE'],
+            ['unordered list', `- ${longToken}`, 'LI'],
+            ['ordered list', `1. ${longToken}`, 'LI'],
+            ['h1', `# ${longToken}`, 'H5'],
+            ['h2', `## ${longToken}`, 'H6'],
+            ['h3', `### ${longToken}`, 'H6'],
+            ['h4', `#### ${longToken}`, 'H4'],
+        ])('lets %s inherit break-word', (_kind, content, tag) => {
+            const message: ChatMessageData = { role: 'assistant', content };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const el = screen.getByText(longToken);
+            expect(el.tagName).toBe(tag);
+            expect(
+                el.closest('[data-testid="chat-assistant-bubble"]'),
+            ).not.toBeNull();
+            // No ancestor below the bubble may reset the inherited value.
+            for (
+                let node: Element | null = el;
+                node && node.getAttribute('data-testid')
+                    !== 'chat-assistant-bubble';
+                node = node.parentElement
+            ) {
+                expect(wordBreakOf(node)).not.toBe('normal');
+            }
+        });
+
+        it.each([
+            ['error', { role: 'assistant', isError: true }],
+            ['system', { role: 'system' }],
+        ] as const)('lets %s bubbles break long words', (_kind, extra) => {
+            const message: ChatMessageData = {
+                ...extra,
+                content: `Request failed: https://example.com/${longToken}`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const text = screen.getByText(/^Request failed: /);
+            expect(wordBreakOf(text)).toBe('break-word');
+        });
+
+        it('keeps a table nested in a list scrolling', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [
+                    `- item`,
+                    '',
+                    `  | col_${longToken} |`,
+                    '  |---|',
+                    '  | 1 |',
+                ].join('\n'),
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const wrapper = screen.getByTestId('chat-table-container');
+            expect(wrapper.closest('ul')).not.toBeNull();
+            expect(wordBreakOf(wrapper)).toBe('normal');
+        });
+    });
+
     // Regression coverage for issue #185. Wide markdown tables produced by
     // MCP tools (get_alert_history, get_alert_rules, query_datastore, ...)
     // used to overflow the narrow chat bubble and clip the right-side

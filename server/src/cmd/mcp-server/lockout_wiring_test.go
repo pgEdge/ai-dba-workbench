@@ -168,8 +168,8 @@ func TestInitAuthStoreReportsExistingStore(t *testing.T) {
 // TestInitRateLimiterReportsLockoutState covers both halves of the
 // start-up report. Lockout is the only per-account protection against
 // password guessing, since the rate limiter it sits beside is keyed on
-// the client address, is reset by any successful login and is not
-// shared between replicas, so a deployment running without it has to be
+// the client address, so it does not stop guesses spread across many
+// addresses, and is not shared between replicas, so a deployment running without it has to be
 // told at every start rather than left to notice a missing line.
 func TestInitRateLimiterReportsLockoutState(t *testing.T) {
 	tests := map[string]struct {

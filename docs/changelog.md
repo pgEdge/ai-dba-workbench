@@ -763,6 +763,14 @@ project adheres to
 
 ### Security
 
+- [GHSA-3q79-mhp9-2pq2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-3q79-mhp9-2pq2)
+  (Medium): stop a successful password login clearing the client
+  address's count of failed login attempts. Anyone holding a valid
+  account could interleave their own logins with password guesses
+  against other accounts, so the per-address failure limit (by default
+  10 failures in 15 minutes) never tripped; failures now expire only
+  when the rate-limit window passes. OIDC logins were not affected.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

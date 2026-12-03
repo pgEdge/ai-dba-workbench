@@ -112,10 +112,12 @@ func (rl *RateLimiter) RecordFailedAttempt(ipAddress string) {
 }
 
 // Refund hands back one unit of an IP address's allowance by removing
-// its most recent recorded attempt. A successful login calls this rather
-// than Reset so that it returns only what it spent: Reset would clear
-// every attempt for the address, letting anyone who can complete one
-// login refill the whole allowance as often as they liked.
+// its most recent recorded attempt. A successful login that was charged
+// for its own request calls this so that it returns only what it spent.
+// There is deliberately no way to clear every attempt for an address:
+// that would let anyone who can complete one login refill the whole
+// allowance as often as they liked (GHSA-3q79-mhp9-2pq2), so recorded
+// attempts leave only by ageing out of the window.
 func (rl *RateLimiter) Refund(ipAddress string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -129,15 +131,6 @@ func (rl *RateLimiter) Refund(ipAddress string) {
 	default:
 		rl.attempts[ipAddress] = attempts[:len(attempts)-1]
 	}
-}
-
-// Reset clears all failed attempts for an IP address
-// This can be called after a successful authentication
-func (rl *RateLimiter) Reset(ipAddress string) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	delete(rl.attempts, ipAddress)
 }
 
 // cleanupLoop periodically removes old entries that are outside the time window

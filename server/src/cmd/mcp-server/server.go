@@ -285,8 +285,9 @@ func (s *Server) initRateLimiter() error {
 	fmt.Fprintf(os.Stderr, "Rate limiting enabled: %d attempts per %d minutes per IP\n",
 		s.cfg.HTTP.Auth.RateLimitMaxAttempts, s.cfg.HTTP.Auth.RateLimitWindowMinutes)
 	// Lockout is the only per-account protection against password guessing:
-	// the rate limiter above is keyed on the client address, is reset by
-	// any single successful login, and is not shared between replicas.
+	// the rate limiter above is keyed on the client address, so it does
+	// not stop guesses spread across many addresses, and is not shared
+	// between replicas.
 	// A deployment that has switched lockout off should say so out loud
 	// at every start, in the same way an empty trusted proxy list does,
 	// rather than leaving the operator to infer it from a line that is

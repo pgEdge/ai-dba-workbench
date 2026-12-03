@@ -199,14 +199,15 @@ func TestReadOnlyToolsStillReadIntegration(t *testing.T) {
 		text := run(t, queryDatabase, map[string]any{
 			"query": "SELECT g AS n FROM generate_series(1, 3) AS g ORDER BY g",
 		})
-		if !strings.Contains(text, "Results (3 rows):\nn\n1\n2\n3") {
+		if !strings.Contains(text, "Result: rows 1-3; no more rows.") ||
+			!strings.Contains(text, "Results:\nn\n1\n2\n3") {
 			t.Errorf("unexpected result: %q", text)
 		}
 	})
 
 	t.Run("query_database EXPLAIN", func(t *testing.T) {
 		text := run(t, queryDatabase, map[string]any{"query": "EXPLAIN SELECT 1"})
-		if !strings.Contains(text, "Result") || strings.Contains(text, "actual") {
+		if !strings.Contains(text, "Result  (cost=") || strings.Contains(text, "actual") {
 			t.Errorf("expected a plan without run-time figures, got %q", text)
 		}
 	})

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -203,16 +204,17 @@ func pg18Settings(groups, minProtocol string) map[string]string {
 func insertTLSSnapshots(t *testing.T, pool *pgxpool.Pool, connID int,
 	now time.Time, snaps []tlsSnapshot) {
 	t.Helper()
+	var rows [][]any
 	for _, snap := range snaps {
 		for name, setting := range snap.settings {
-			if _, err := pool.Exec(context.Background(), `
-				INSERT INTO metrics.pg_settings
-				    (connection_id, name, setting, collected_at)
-				VALUES ($1, $2, $3, $4)
-			`, connID, name, setting, now.Add(-snap.age)); err != nil {
-				t.Fatalf("failed to insert %s: %v", name, err)
-			}
+			rows = append(rows, []any{connID, name, setting, now.Add(-snap.age)})
 		}
+	}
+	if _, err := pool.CopyFrom(context.Background(),
+		pgx.Identifier{"metrics", "pg_settings"},
+		[]string{"connection_id", "name", "setting", "collected_at"},
+		pgx.CopyFromRows(rows)); err != nil {
+		t.Fatalf("failed to insert pg_settings snapshots: %v", err)
 	}
 }
 
@@ -264,9 +266,29 @@ func TestTLSSettingsFlagsLatest(t *testing.T) {
 		{"pg18 hybrid first", []tlsSnapshot{
 			{time.Hour, pg18Settings("X25519MLKEM768:X25519", "TLSv1.3")}},
 			[3]float64{0, 0, 0}},
-		{"pg18 lower case with prefixes", []tlsSnapshot{
-			{time.Hour, pg18Settings("?*x25519mlkem768:X25519", "tlsv1.3")}},
+		{"pg18 lower case with key share prefix", []tlsSnapshot{
+			{time.Hour, pg18Settings("*x25519mlkem768:X25519", "tlsv1.3")}},
 			[3]float64{0, 0, 0}},
+		// A '?' group is dropped by OpenSSL 3.3 and 3.4, which have no
+		// ML-KEM, so only a group listed without '?' confirms support.
+		{"pg18 optional hybrid group", []tlsSnapshot{
+			{time.Hour, pg18Settings("?X25519MLKEM768:X25519", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 optional hybrid group with key share prefix", []tlsSnapshot{
+			{time.Hour, pg18Settings("*?x25519mlkem768:?*SecP256r1MLKEM768:X25519", "tlsv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 optional and required hybrid groups", []tlsSnapshot{
+			{time.Hour, pg18Settings("?X25519MLKEM768:SecP384r1MLKEM1024:X25519", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 optional DEFAULT", []tlsSnapshot{
+			{time.Hour, pg18Settings("?DEFAULT", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 DEFAULT with the hybrid group removed by ?-", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:?-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 DEFAULT with the hybrid group removed by -?", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-?x25519mlkem768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
 		{"pg18 tuple syntax with spaces", []tlsSnapshot{
 			{time.Hour, pg18Settings("*X25519 / *SecP256r1MLKEM768:prime256v1", "TLSv1.3")}},
 			[3]float64{0, 0, 0}},

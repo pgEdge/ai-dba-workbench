@@ -138,21 +138,32 @@ var replicationLagBytesExpr = anomaly.ReplicationLagBytesExpr
 //     pg_monitor includes) sees no row for either, whilst ssl and
 //     server_version_num stay visible. A missing row means the value is
 //     unknown, not misconfigured, and the flags that read it report 0.
-//   - hybrid_group: whether ssl_groups names X25519MLKEM768,
+//   - hybrid_group: whether ssl_groups requires X25519MLKEM768,
 //     SecP256r1MLKEM768 or SecP384r1MLKEM1024. The value is lower-cased
-//     and stripped of spaces and of OpenSSL 3.5's '?' (ignore if
-//     unknown) and '*' (send a key share) prefixes, and its '/' tuple
-//     separators become ':' like the group separators, so each group is
-//     matched as a whole ':'-delimited token. A group removed with a '-'
-//     prefix stays '-name' and so does not count as present. A DEFAULT
+//     and stripped of spaces and of OpenSSL 3.5's '*' (send a key share)
+//     prefix, and its '/' tuple separators become ':' like the group
+//     separators, so each group is matched as a whole ':'-delimited
+//     token. A group removed with a '-' prefix stays '-name' and so does
+//     not count as present; a '?' on a removal is dropped, since OpenSSL
+//     ignores the removal of a group it does not know either way. A
+//     group with OpenSSL's '?' prefix (ignore if no implementation,
+//     added in OpenSSL 3.3) keeps it, and so does not count: PostgreSQL
+//     passes ssl_groups straight to SSL_CTX_set1_groups_list, and
+//     OpenSSL 3.3 and 3.4, which have no built-in ML-KEM, silently drop
+//     an optional hybrid group and leave only classical key exchange.
+//     The collector records nothing that shows the server's OpenSSL
+//     version or the group negotiated, so an optional hybrid group is
+//     unconfirmed and the flag still reports it. A group listed without
+//     '?' is confirmed, because OpenSSL rejects an unknown one. A DEFAULT
 //     token counts as X25519MLKEM768 unless the list also holds
 //     -X25519MLKEM768: the DEFAULT pseudo-group, like tuples and the
 //     '*', '/' and '-' syntax, arrived in OpenSSL 3.5, whose built-in
 //     list starts with X25519MLKEM768, and older OpenSSL rejects it, so
-//     a server running with it offers the hybrid group. Two edge cases
-//     are accepted: a group both listed and removed counts as present,
-//     and DEFAULT with -X25519MLKEM768 counts as absent even though the
-//     built-in list also holds the other two hybrid groups.
+//     a server running with it offers the hybrid group; '?DEFAULT',
+//     which OpenSSL 3.3 and 3.4 would ignore, does not count. Two edge
+//     cases are accepted: a group both listed and removed counts as
+//     present, and DEFAULT with -X25519MLKEM768 counts as absent even
+//     though the built-in list also holds the other two hybrid groups.
 //   - min_protocol_known: whether the snapshot holds an
 //     ssl_min_protocol_version row (see groups_known). An empty value
 //     that is present still counts as below TLSv1.3.
@@ -188,9 +199,9 @@ const pgSettingsTLSSQL = `
 				       MAX(CASE WHEN s.name = 'ssl'
 				                THEN lower(s.setting) END) as ssl,
 				       MAX(CASE WHEN s.name = 'ssl_groups'
-				                THEN ':' || replace(replace(replace(replace(
-				                         lower(s.setting), ' ', ''), '?', ''),
-				                         '*', ''), '/', ':') || ':'
+				                THEN ':' || replace(replace(replace(replace(replace(
+				                         lower(s.setting), ' ', ''), '*', ''),
+				                         '?-', '-'), '-?', '-'), '/', ':') || ':'
 				           END) as groups,
 				       MAX(CASE WHEN s.name = 'ssl_min_protocol_version'
 				                THEN lower(s.setting) END) as min_protocol,

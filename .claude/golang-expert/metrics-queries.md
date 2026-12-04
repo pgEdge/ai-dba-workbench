@@ -1663,7 +1663,10 @@ that follow from that, most learned the hard way in #406 and #407:
   `clearWhenAbsent`. Superuser-only settings such as `ssl_groups` and
   `ssl_min_protocol_version` have no row in a snapshot taken by a role
   without `pg_read_all_settings`; treat a missing row as unknown (flag 0),
-  never as a misconfiguration.
+  never as a misconfiguration. An `ssl_groups` hybrid group with
+  OpenSSL's `?` prefix is unconfirmed (OpenSSL 3.3 and 3.4 drop it
+  silently, and nothing collected shows the OpenSSL version), so the
+  normalisation keeps `?` and only an unprefixed group counts.
 
 - Counter deltas are windowed, and the window must comfortably exceed the
   probe interval. Summing positive per-sample deltas over an hour is the

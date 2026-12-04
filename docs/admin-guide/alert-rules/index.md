@@ -208,9 +208,19 @@ whose `ssl_groups` setting names none of the hybrid groups `X25519MLKEM768`,
 `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`. The alerter matches the group
 names without regard to case. The value `DEFAULT` counts as including
 `X25519MLKEM768`, because the `DEFAULT` keyword exists only in OpenSSL 3.5 and
-later, whose default group list starts with `X25519MLKEM768`. The hybrid
-groups require a server built against OpenSSL 3.5 or later; on such a server,
-add a hybrid group ahead of the classical groups in `postgresql.conf`:
+later, whose default group list starts with `X25519MLKEM768`.
+
+A hybrid group listed with the OpenSSL `?` prefix, as in
+`?X25519MLKEM768:X25519`, does not count. OpenSSL ignores a `?` group that it
+cannot implement, so a server built against OpenSSL 3.3 or 3.4 accepts that
+value but offers only classical key exchange. The alerter cannot see the
+server's OpenSSL version, so the rule reports the server until a hybrid group
+appears without the prefix; OpenSSL rejects an unknown group listed that way,
+so the server's acceptance of the value confirms support.
+
+The hybrid groups require a server built against OpenSSL 3.5 or later; on such
+a server, add a hybrid group ahead of the classical groups in
+`postgresql.conf`:
 
 ```ini
 ssl_groups = 'X25519MLKEM768:X25519:prime256v1'

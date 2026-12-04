@@ -203,17 +203,18 @@ Each metric reports 0 when the server has `ssl` off, so the rules stay quiet
 on a server that does not accept TLS connections. Each alert clears through
 the normal threshold path once the configuration is fixed.
 
-The `tls_hybrid_key_exchange_missing` rule reports a PostgreSQL 18 server
-whose `ssl_groups` setting names none of the hybrid groups `X25519MLKEM768`,
+The `tls_hybrid_key_exchange_missing` rule reports a PostgreSQL 18 server whose
+`ssl_groups` setting names none of the hybrid groups `X25519MLKEM768`,
 `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`. The alerter matches the group
 names without regard to case. The value `DEFAULT` counts as including
 `X25519MLKEM768`, because the `DEFAULT` keyword exists only in OpenSSL 3.5 and
-later, whose default group list starts with `X25519MLKEM768`. OpenSSL marks
-every group in that default list as optional, however, so an OpenSSL build
-without ML-KEM support accepts `DEFAULT` but offers only classical groups.
-Standard OpenSSL 3.5 builds include ML-KEM; on a custom or vendor build,
-confirm that ML-KEM is available before relying on `DEFAULT`, or list a hybrid
-group explicitly.
+later, whose default group list starts with `X25519MLKEM768`; a value that also
+removes that group, such as `DEFAULT:-X25519MLKEM768`, counts as having no
+hybrid group, and the rule reports it. OpenSSL marks every group in that
+default list as optional, however, so an OpenSSL build without ML-KEM support
+accepts `DEFAULT` but offers only classical groups. Standard OpenSSL 3.5 builds
+include ML-KEM; on a custom or vendor build, confirm that ML-KEM is available
+before relying on `DEFAULT`, or list a hybrid group explicitly.
 
 A hybrid group listed with the OpenSSL `?` prefix, as in
 `?X25519MLKEM768:X25519`, does not count. OpenSSL ignores a `?` group that it

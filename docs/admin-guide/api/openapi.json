@@ -13897,11 +13897,11 @@
           },
           "bucket_seconds": {
             "type": "integer",
-            "description": "Width of one bucket in whole seconds, as the query used it, with a one second floor"
+            "description": "Width of one bucket in whole seconds, as the query used it: the window over the bucket count, rounded up, with a one second floor"
           },
           "buckets": {
             "type": "integer",
-            "description": "Number of buckets the window was divided into: the requested count, reduced when the probe's collection interval is too wide to fill that many"
+            "description": "Number of buckets covering the window from time_start up to but excluding time_end, and so the most points a series holds: the requested count, reduced when the probe's collection interval is too wide to fill that many, or when rounding the width up to whole seconds covers the window in fewer"
           },
           "connection_ids": {
             "type": "array",
@@ -13933,7 +13933,7 @@
           "time_start": {
             "type": "string",
             "format": "date-time",
-            "description": "Start of the resolved window"
+            "description": "Start of the first bucket: the resolved window start, or up to one bucket earlier when the bucket width does not divide the window, so that every bucket is full and the last ends at time_end"
           }
         },
         "required": [

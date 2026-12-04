@@ -168,7 +168,8 @@ func TestQueryTimeSeries_ViewRatesPerEntity(t *testing.T) {
 			t.Fatalf("QueryTimeSeries on the view: %v", err)
 		}
 		s := seriesByMetric(t, series, "xact_commit_per_sec")
-		for offset := -5; offset <= 0; offset++ {
+		// The window ends at base, so its last bucket is a minute before.
+		for offset := -5; offset < 0; offset++ {
 			at := base.Add(time.Duration(offset) * time.Minute)
 			if got := pointAt(t, s, at); got != 3 {
 				t.Errorf("rate at %d min = %v, want 3 (1/s + 2/s, nothing from archivedb's arrival)", offset, got)

@@ -53,6 +53,16 @@ project adheres to
   set `llm.temperature: 0.7` to restore the previous chat behaviour. An
   explicit value, 0 included, now applies to all four features.
 
+- Check `execute_explain` and `query_database` queries with one
+  shared statement guard. `execute_explain` now accepts a query that
+  starts with a comment, a `VALUES` or `TABLE` statement, and a `WITH`
+  query whose strings or comments contain words such as `delete`.
+  `query_database` now refuses input with more than one statement, and
+  a `WITH` query containing `INSERT`, `UPDATE`, `DELETE` or `MERGE`,
+  before it connects, rather than leaving both to the database. A
+  trailing semicolon is still accepted, and each refusal states the
+  form the tool accepts.
+
 - Reorganise the documentation by task. Configuration reference pages
   for the server, collector, alerter and web client moved from
   `getting-started/configuration/` to a new top-level Configuration

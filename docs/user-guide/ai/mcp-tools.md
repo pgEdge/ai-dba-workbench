@@ -68,6 +68,14 @@ schema. The tool accepts the following arguments:
 - `limit` sets the number of tables per page (at most 100, or 10 with
   column detail), and `offset` skips tables for paging.
 
+The `execute_explain` and `query_database` tools each run exactly one
+statement. A trailing semicolon is allowed, and input that holds a second
+statement is refused before the tool connects. The `execute_explain` tool
+accepts a `SELECT`, `WITH`, `VALUES` or `TABLE` statement, and
+`query_database` also accepts `SHOW` and `EXPLAIN`; both ignore leading
+comments. Both refuse a `WITH` query that contains `INSERT`, `UPDATE`,
+`DELETE` or `MERGE` outside a string, quoted identifier or comment.
+
 A `SELECT` that calls a function with side effects, such as
 `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `set_config` or
 `nextval`, counts as a write; this includes a call written in field-selection

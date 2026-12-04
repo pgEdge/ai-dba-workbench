@@ -78,7 +78,7 @@ READ ONLY transaction to prevent side effects. However, be cautious with:
 - Very long-running queries
 - Queries on production systems during peak load
 </safety>`,
-			CompactDescription: `Run EXPLAIN ANALYZE on SELECT queries to diagnose performance. Specify connection_id to target a database; use list_connections to discover IDs. Returns execution plan with timing and buffer statistics.`,
+			CompactDescription: `Run EXPLAIN ANALYZE on a SELECT, WITH, VALUES or TABLE query to diagnose performance. Specify connection_id to target a database; use list_connections to discover IDs. Returns execution plan with timing and buffer statistics.`,
 			InputSchema: mcp.InputSchema{
 				Type: "object",
 				Properties: map[string]any{
@@ -92,7 +92,7 @@ READ ONLY transaction to prevent side effects. However, be cautious with:
 					},
 					"query": map[string]any{
 						"type":        "string",
-						"description": "The SQL query to analyze (SELECT queries only)",
+						"description": "The SQL query to analyze: one SELECT, WITH, VALUES or TABLE statement",
 					},
 					"analyze": map[string]any{
 						"type":        "boolean",
@@ -136,32 +136,8 @@ READ ONLY transaction to prevent side effects. However, be cautious with:
 				format = val
 			}
 
-			// Validate query is a SELECT (or a WITH/CTE that resolves to a SELECT)
-			trimmedQuery := strings.TrimSpace(query)
-			upper := strings.ToUpper(trimmedQuery)
-
-			if strings.HasPrefix(upper, "SELECT") {
-				// Simple SELECT query; allowed
-			} else if strings.HasPrefix(upper, "WITH") {
-				// CTE query: reject if the body contains DML keywords,
-				// since CTEs can perform data modification (e.g.,
-				// WITH cte AS (DELETE FROM t RETURNING *) SELECT * FROM cte).
-				// The read-only transaction provides the real protection;
-				// this is defense-in-depth.
-				dmlKeywords := []string{
-					"INSERT", "UPDATE", "DELETE",
-					"DROP", "ALTER", "TRUNCATE", "CREATE",
-				}
-				for _, kw := range dmlKeywords {
-					if containsSQLKeyword(upper, kw) {
-						return mcp.NewToolError(fmt.Sprintf(
-							"CTE queries containing %s are not allowed. "+
-								"Only pure SELECT CTEs are supported for EXPLAIN.",
-							kw))
-					}
-				}
-			} else {
-				return mcp.NewToolError("Only SELECT queries are supported. EXPLAIN ANALYZE executes the query, which could have side effects for INSERT/UPDATE/DELETE/DDL statements.")
+			if msg := explainGuardError(query); msg != "" {
+				return mcp.NewToolError(msg)
 			}
 
 			// EXPLAIN ANALYZE runs the query, and a read-only
@@ -350,33 +326,29 @@ func analyzeExplainOutput(explainText string) string {
 	return analysis.String()
 }
 
-// containsSQLKeyword checks whether a SQL keyword appears as a standalone word
-// in the given uppercase SQL string. This prevents false positives from table
-// or column names that happen to contain a keyword as a substring (e.g.,
-// "updated_at" should not match "UPDATE").
-func containsSQLKeyword(upperSQL, keyword string) bool {
-	idx := 0
-	for {
-		pos := strings.Index(upperSQL[idx:], keyword)
-		if pos < 0 {
-			return false
-		}
-		pos += idx
-		start := pos
-		end := pos + len(keyword)
+// explainKeywords are the first keywords execute_explain explains.
+var explainKeywords = []string{"SELECT", "WITH", "VALUES", "TABLE"}
 
-		// Check that the character before the keyword (if any) is not
-		// a letter, digit, or underscore.
-		startOK := start == 0 || !isIdentChar(upperSQL[start-1])
-		// Check that the character after the keyword (if any) is not
-		// a letter, digit, or underscore.
-		endOK := end >= len(upperSQL) || !isIdentChar(upperSQL[end])
-
-		if startOK && endOK {
-			return true
-		}
-
-		idx = end
+// explainGuardError returns the refusal for a query execute_explain must
+// not explain, or an empty string for one it may: a single statement
+// (sqllex.ClassifyReadStatement) starting with one of explainKeywords
+// after any leading comments, and for WITH one that does not modify
+// data. EXPLAIN ANALYZE runs the query, so this is the guard in front
+// of the read-only transaction.
+func explainGuardError(query string) string {
+	c := sqllex.ClassifyReadStatement(query, explainKeywords...)
+	switch c.Refusal {
+	case sqllex.Accepted:
+		return ""
+	case sqllex.RefusedMultipleStatements:
+		return "execute_explain explains exactly one statement per call. Send a single " +
+			"SELECT, WITH, VALUES or TABLE statement (a trailing semicolon is allowed)."
+	case sqllex.RefusedModifyingWith:
+		return fmt.Sprintf("WITH queries containing %s are not allowed. Use a WITH query "+
+			"whose common table expressions and main statement are all SELECT queries.", c.Keyword)
+	default:
+		return "Only SELECT, WITH, VALUES and TABLE queries are supported. EXPLAIN ANALYZE " +
+			"executes the query, which could have side effects for INSERT/UPDATE/DELETE/DDL statements."
 	}
 }
 
@@ -397,13 +369,4 @@ func buildExplainCommand(query string, analyze, buffers bool, format string) str
 		options = append(options, "FORMAT JSON")
 	}
 	return "EXPLAIN (" + strings.Join(options, ", ") + ") " + query
-}
-
-// isIdentChar returns true if the byte is a valid SQL identifier character
-// (letter, digit, or underscore).
-func isIdentChar(b byte) bool {
-	return (b >= 'A' && b <= 'Z') ||
-		(b >= 'a' && b <= 'z') ||
-		(b >= '0' && b <= '9') ||
-		b == '_'
 }

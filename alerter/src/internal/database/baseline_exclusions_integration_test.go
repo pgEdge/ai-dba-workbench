@@ -168,15 +168,9 @@ var tlsFlagMetrics = [3]string{
 	"pg_settings.tls_hybrid_kex_needs_upgrade",
 }
 
-// insertTLSSettingSQL and insertTLSProbeAvailabilitySQL seed the TLS flag
-// tests; every value is bound as a parameter.
+// insertTLSProbeAvailabilitySQL seeds the TLS sample-time tests; every
+// value is bound as a parameter.
 const (
-	insertTLSSettingSQL = `
-        INSERT INTO metrics.pg_settings
-            (connection_id, name, setting, collected_at)
-        VALUES ($1, $2, $3, $4)
-    `
-
 	insertTLSProbeAvailabilitySQL = `
         INSERT INTO probe_availability
             (connection_id, database_name, probe_name, is_available,
@@ -211,8 +205,11 @@ func insertTLSSnapshots(t *testing.T, pool *pgxpool.Pool, connID int,
 	t.Helper()
 	for _, snap := range snaps {
 		for name, setting := range snap.settings {
-			if _, err := pool.Exec(context.Background(), insertTLSSettingSQL,
-				connID, name, setting, now.Add(-snap.age)); err != nil {
+			if _, err := pool.Exec(context.Background(), `
+				INSERT INTO metrics.pg_settings
+				    (connection_id, name, setting, collected_at)
+				VALUES ($1, $2, $3, $4)
+			`, connID, name, setting, now.Add(-snap.age)); err != nil {
 				t.Fatalf("failed to insert %s: %v", name, err)
 			}
 		}

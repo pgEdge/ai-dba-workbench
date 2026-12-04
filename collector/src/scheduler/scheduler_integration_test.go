@@ -820,9 +820,9 @@ func TestSchedulerStoreMetrics(t *testing.T) {
 	metrics := []map[string]any{
 		{"response_time_ms": 1.5},
 	}
-	got := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics)
-	if got != 1 {
-		t.Errorf("storeMetrics = %d, want 1", got)
+	got, err := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics)
+	if got != 1 || err != nil {
+		t.Errorf("storeMetrics = %d, %v, want 1, nil", got, err)
 	}
 }
 
@@ -857,8 +857,8 @@ func TestSchedulerStoreMetrics_DatastoreClosed(t *testing.T) {
 	}
 	probe := probes.NewPgConnectivityProbe(cfg)
 	metrics := []map[string]any{{"response_time_ms": 1.0}}
-	if got := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics); got != 0 {
-		t.Errorf("storeMetrics with closed pool = %d, want 0", got)
+	if got, err := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics); got != 0 || err == nil {
+		t.Errorf("storeMetrics with closed pool = %d, %v, want 0 and an error", got, err)
 	}
 }
 
@@ -1385,9 +1385,9 @@ func TestSchedulerStoreMetrics_StoreFailure(t *testing.T) {
 	// connection_id 999_999 doesn't exist; the FK constraint will
 	// reject the insert and storeMetrics should report 0.
 	metrics := []map[string]any{{"response_time_ms": 1.0}}
-	got := ps.storeMetrics(context.Background(), probe, 999_999, time.Now(), metrics)
-	if got != 0 {
-		t.Errorf("storeMetrics with bad connection_id = %d, want 0", got)
+	got, err := ps.storeMetrics(context.Background(), probe, 999_999, time.Now(), metrics)
+	if got != 0 || err == nil {
+		t.Errorf("storeMetrics with bad connection_id = %d, %v, want 0 and an error", got, err)
 	}
 }
 

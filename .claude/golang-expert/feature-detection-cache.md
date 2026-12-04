@@ -76,6 +76,12 @@ only means every execution failed (each logged at `Errorf`), records
 Unit tests for the verdict and the mixed-database cases live in
 `scheduler/probe_availability_verdict_test.go`.
 
+A run whose `storeMetrics` returns an error (no datastore connection,
+or `probe.Store` failed) records no availability at all, so neither
+`last_collected` advances nor `is_available` flips; the alerter reads
+`last_collected` as the probe's data being current.
+`scheduler/probe_availability_store_test.go` pins this.
+
 ## Database Enumeration
 
 `databaseListQuery` in `collector/src/scheduler/scheduler.go` filters

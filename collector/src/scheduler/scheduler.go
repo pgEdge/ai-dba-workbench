@@ -705,13 +705,18 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 
 	// If we have metrics, store them all at once
 	metricsStored := 0
+	var storeErr error
 	if len(allMetrics) > 0 {
-		metricsStored = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
+		metricsStored, storeErr = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
 	}
 
 	// Log a single comprehensive message
 	duration := time.Since(startTime)
-	if metricsStored > 0 {
+	switch {
+	case storeErr != nil:
+		logger.Infof("Probe %s on %s completed in %.2fms (%d metrics collected, none stored)",
+			config.Name, conn.Name, float64(duration.Microseconds())/1000.0, len(allMetrics))
+	case metricsStored > 0:
 		if probe.IsDatabaseScoped() && len(databases) > 0 {
 			logger.Infof("Probe %s on %s in databases %v stored %d metrics in %.2fms",
 				config.Name, conn.Name, databases, metricsStored, float64(duration.Microseconds())/1000.0)
@@ -719,7 +724,7 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 			logger.Infof("Probe %s on %s stored %d metrics in %.2fms",
 				config.Name, conn.Name, metricsStored, float64(duration.Microseconds())/1000.0)
 		}
-	} else {
+	default:
 		logger.Infof("Probe %s on %s completed in %.2fms (no metrics collected)",
 			config.Name, conn.Name, float64(duration.Microseconds())/1000.0)
 	}
@@ -763,8 +768,18 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		}
 	}
 
-	// Record probe availability (skip if we already recorded a connection error)
-	if !connectionError {
+	// Record probe availability, unless a connection error was already
+	// recorded or the run's metrics could not be stored. Recording the
+	// run as available would advance probe_availability.last_collected,
+	// which the alerter reads as "this probe's data is current": the
+	// staleness check and the absence-driven recoveries rely on it, and
+	// the pg_settings TLS flags read it as the newest snapshot being
+	// re-confirmed. A store failure is a datastore fault rather than the
+	// probe becoming unavailable on the monitored server, so it must not
+	// record is_available = false either, which would raise
+	// probe_unavailable on a transient datastore error. Leaving the row
+	// as it was lets the staleness check report a failure that persists.
+	if !connectionError && storeErr == nil {
 		var extName *string
 		if ep, ok := probe.(probes.ExtensionProbe); ok {
 			name := ep.GetExtensionName()
@@ -1199,8 +1214,11 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 	return metrics, false, "", extStatus
 }
 
-// storeMetrics stores collected metrics to the datastore and returns the number of metrics stored
-func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) int {
+// storeMetrics stores collected metrics to the datastore and returns the
+// number of metrics stored. It returns an error, already logged, when no
+// datastore connection could be had or the probe's Store failed, so that
+// the caller can tell a failed store from a run with nothing to store.
+func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) (int, error) {
 	config := probe.GetConfig()
 
 	// Get datastore connection with configured timeout
@@ -1219,7 +1237,7 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 		} else {
 			logger.Errorf("Error getting datastore connection for probe %s: %v", config.Name, err)
 		}
-		return 0
+		return 0, fmt.Errorf("get datastore connection for probe %s: %w", config.Name, err)
 	}
 	defer ps.datastore.ReturnConnection(datastoreDB)
 
@@ -1227,10 +1245,10 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 	err = probe.Store(ctx, datastoreDB, connectionID, timestamp, metrics)
 	if err != nil {
 		logger.Errorf("Error storing metrics for probe %s: %v", config.Name, err)
-		return 0
+		return 0, fmt.Errorf("store metrics for probe %s: %w", config.Name, err)
 	}
 
-	return len(metrics)
+	return len(metrics), nil
 }
 
 // createProbe creates a probe instance based on the configuration

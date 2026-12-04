@@ -1655,7 +1655,8 @@ that follow from that, most learned the hard way in #406 and #407:
   `probe_availability.last_collected` for `probe_name = 'pg_settings'`
   and `database_name = ''` when it is newer than the snapshot, which the
   collector advances on every successful run whether or not it stores a
-  new snapshot; `TestTLSSettingsFlagsSampleTime` pins it.
+  new snapshot, and not on a run whose store fails;
+  `TestTLSSettingsFlagsSampleTime` pins it.
   `pg_settings.max_connections` still reports the snapshot time and so
   has this defect. The flags also emit 0 or 1 for every connection with
   a snapshot, rather than only offending rows, so the seeded `== 1`

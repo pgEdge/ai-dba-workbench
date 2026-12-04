@@ -127,7 +127,7 @@ hold data, followed by these parts:
   gives the peak (the highest single sample) and its
   bucket.
 - When the series is returned, a TSV table with a
-  `bucket_time` column and one column per metric.
+  `bucket_time` column (UTC) and one column per metric.
 - When the series is left out, a note that names how to
   request the series.
 

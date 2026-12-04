@@ -98,7 +98,8 @@ bucket values, so a spike shorter than a bucket shows diluted; unless
 aggregation is max, peak and peak_at give the highest single sample and its
 bucket. The summary usually answers "was there a spike, when and how big"
 alone. Then, when series is on, TSV with bucket_time and one column per
-metric. Values have 6 significant digits; interval metrics are in seconds.
+metric. Times are UTC; values have 6 significant digits; interval metrics
+are in seconds.
 </output>
 
 <examples>
@@ -388,8 +389,8 @@ window rather than raising buckets.
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "Probe: %s | Connection: %d | Time: %s to %s | Buckets: %d x %s | Aggregation: %s\n",
 				probeName, connectionID,
-				timeStart.Format(time.RFC3339),
-				timeEnd.Format(time.RFC3339),
+				formatUTC(timeStart),
+				formatUTC(timeEnd),
 				len(times), shortDuration(width), aggregation)
 			sb.WriteString(metricsSummaryIntro(withData, len(times), width, aggregation,
 				peaks != nil, hasIntervalMetric(metricCols, colTypes)))
@@ -408,7 +409,7 @@ window rather than raising buckets.
 			}
 			sb.WriteString("\n")
 			for r, row := range values {
-				sb.WriteString(bucketTimeText(times[r]))
+				sb.WriteString(formatUTC(times[r]))
 				for _, v := range row {
 					sb.WriteString("\t")
 					sb.WriteString(roundedMetricValue(v))

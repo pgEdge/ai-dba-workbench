@@ -13,6 +13,7 @@ package mcp
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -172,6 +173,14 @@ func TestLoadTLSConfigHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadTLSConfig returned %v", err)
 	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatalf("failed to read the certificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to add the test certificate to the root pool")
+	}
 
 	tests := []struct {
 		name       string
@@ -196,8 +205,10 @@ func TestLoadTLSConfigHandshake(t *testing.T) {
 			}()
 
 			client := tls.Client(clientConn, &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec // self-signed test certificate
-				MaxVersion:         tt.maxVersion,
+				ServerName: "localhost",
+				RootCAs:    roots,
+				MinVersion: tls.VersionTLS12,
+				MaxVersion: tt.maxVersion,
 			})
 			clientErr := client.Handshake()
 			serverErr := <-serverDone

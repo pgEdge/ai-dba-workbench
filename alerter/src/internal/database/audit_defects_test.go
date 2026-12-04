@@ -53,6 +53,7 @@ import (
 const auditDefectsSchema = `
 DROP SCHEMA IF EXISTS metrics CASCADE;
 DROP TABLE IF EXISTS metric_baselines CASCADE;
+DROP TABLE IF EXISTS probe_availability CASCADE;
 DROP TABLE IF EXISTS connections CASCADE;
 
 CREATE TABLE connections (
@@ -78,6 +79,16 @@ CREATE TABLE metric_baselines (
     sample_count BIGINT NOT NULL DEFAULT 0,
     last_calculated TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     earliest_sample_at TIMESTAMPTZ
+);
+
+CREATE TABLE probe_availability (
+    id BIGSERIAL PRIMARY KEY,
+    connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    database_name TEXT,
+    probe_name TEXT NOT NULL,
+    is_available BOOLEAN NOT NULL DEFAULT FALSE,
+    last_collected TIMESTAMPTZ,
+    UNIQUE(connection_id, database_name, probe_name)
 );
 
 CREATE SCHEMA metrics;
@@ -155,6 +166,7 @@ CREATE TABLE metrics.pg_sys_cpu_usage_info (
 const auditDefectsTeardown = `
 DROP SCHEMA IF EXISTS metrics CASCADE;
 DROP TABLE IF EXISTS metric_baselines CASCADE;
+DROP TABLE IF EXISTS probe_availability CASCADE;
 DROP TABLE IF EXISTS connections CASCADE;
 `
 
@@ -424,6 +436,9 @@ func TestAuditC7HistoricalSQLCoverage(t *testing.T) {
 		"pg_replication_slots.inactive_count",
 		"pg_replication_slots.retained_bytes",
 		"pg_settings.max_connections",
+		"pg_settings.tls_hybrid_kex_missing",
+		"pg_settings.tls_hybrid_kex_needs_upgrade",
+		"pg_settings.tls_min_protocol_below_13",
 		"pg_stat_all_tables.dead_tuple_percent",
 		"pg_stat_archiver.failed_count_delta",
 		"pg_stat_replication.replay_lag_seconds",
@@ -888,6 +903,10 @@ func TestMetricRegistryLatestSQLFreshnessCutoff(t *testing.T) {
 		// is not meaningful for a value that only changes on a
 		// configuration reload.
 		"pg_settings.max_connections": "change-tracked probe with no heartbeat",
+		// The TLS flags read the same change-tracked probe (#950).
+		"pg_settings.tls_hybrid_kex_missing":       "change-tracked probe with no heartbeat",
+		"pg_settings.tls_hybrid_kex_needs_upgrade": "change-tracked probe with no heartbeat",
+		"pg_settings.tls_min_protocol_below_13":    "change-tracked probe with no heartbeat",
 	}
 	cutoff := regexp.MustCompile(
 		`collected_at > NOW\(\) - INTERVAL '\d+ (minute|minutes|hour|hours)'`)

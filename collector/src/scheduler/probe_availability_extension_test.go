@@ -437,7 +437,7 @@ func TestExecuteProbeForAllDatabases_ServerWideViewReadOnce(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			metrics, dbs, connErr, _, status := ps.executeProbeForAllDatabases(ctx, probe, makeMonitoredConn(f))
+			metrics, dbs, connErr, _, status, _ := ps.executeProbeForAllDatabases(ctx, probe, makeMonitoredConn(f))
 			if connErr {
 				t.Fatal("unexpected connection error")
 			}

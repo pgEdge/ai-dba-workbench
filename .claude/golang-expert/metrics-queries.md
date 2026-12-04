@@ -1645,6 +1645,35 @@ that follow from that, most learned the hard way in #406 and #407:
   and remember that a LEFT JOIN onto settings with COALESCE defaults hides
   the failure by silently substituting the shipped defaults.
 
+- A threshold metric read from a change-tracked snapshot must not report
+  the snapshot's own `collected_at` as its sample time. Threshold
+  hysteresis (#614, `alerter/src/internal/engine/hysteresis.go`) counts
+  only a distinct `collected_at`, so with the default trigger count of 2
+  and clear count of 3 a time that never moves can neither raise nor
+  clear an alert. The `pg_settings.tls_*` flags (#950, the shared
+  `pgSettingsTLSSQL` head in `metric_registry.go`) report
+  `probe_availability.last_collected` for `probe_name = 'pg_settings'`
+  and `database_name = ''` when it is newer than the snapshot, which the
+  collector advances on every successful run whether or not it stores a
+  new snapshot, and not on a run whose store fails;
+  `TestTLSSettingsFlagsSampleTime` pins it.
+  `pg_settings.max_connections` still reports the snapshot time and so
+  has this defect. The flags also emit 0 or 1 for every connection with
+  a snapshot, rather than only offending rows, so the seeded `== 1`
+  rules clear through the ordinary threshold path without
+  `clearWhenAbsent`. Superuser-only settings such as `ssl_groups` and
+  `ssl_min_protocol_version` have no row in a snapshot taken by a role
+  without `pg_read_all_settings`; treat a missing row as unknown (flag 0),
+  never as a misconfiguration. An `ssl_groups` hybrid group with
+  OpenSSL's `?` prefix is unconfirmed (OpenSSL 3.3 and 3.4 drop it
+  silently, and nothing collected shows the OpenSSL version), so the
+  normalisation keeps `?` and only an unprefixed group counts. OpenSSL
+  applies the list in order and a `-NAME` removes only a group listed
+  before it, so each hybrid group (and `DEFAULT`, for X25519MLKEM768) is
+  present only when its last addition follows its last removal; the SQL
+  finds the last token with `strpos` on the `reverse`d list, which works
+  on DuckDB too.
+
 - Counter deltas are windowed, and the window must comfortably exceed the
   probe interval. Summing positive per-sample deltas over an hour is the
   pattern to copy (see the archiver, checkpointer, `deadlocks_delta` and
@@ -1700,8 +1729,8 @@ that follow from that, most learned the hard way in #406 and #407:
 - Every `latestSQL` bounds `collected_at` with a `NOW() - INTERVAL`
   cutoff, or is named on the allowlist in
   `TestMetricRegistryLatestSQLFreshnessCutoff` with a reason
-  (`pg_settings.max_connections` is the only entry, for the change-tracked
-  reason above). Without a cutoff a metric keeps reporting the newest row
+  (`pg_settings.max_connections` and the three `pg_settings.tls_*` flags
+  are the only entries, for the change-tracked reason above). Without a cutoff a metric keeps reporting the newest row
   the table still holds, so an alert raised before the collector stopped
   fires on days-old data until retention purges the partition; #407 found
   `pg_replication_slots.inactive_count` and `.max_retained_bytes` doing
@@ -1855,16 +1884,17 @@ conventions from that change hold across both:
   runs once per `calculateBaselines` cycle, binding
   `BaselineSupportedMetrics()` as a `text[]` and deleting
   `metric_name <> ALL($1)`, so rows the old fallback wrote disappear.
-  `TestAuditC7HistoricalSQLCoverage` pins by name the eleven registry
+  `TestAuditC7HistoricalSQLCoverage` pins by name the fourteen registry
   entries that have no historical query, and any entry gaining one must
-  be removed from that list. All eleven are excluded on purpose, with
-  the reason for each in the Supported Metrics section of
-  `docs/developer-guide/alerter/anomaly-detection.md` (#490), so adding
+  be removed from that list. All are excluded on purpose, with the
+  reason for most in the Supported Metrics section of
+  `docs/developer-guide/alerter/anomaly-detection.md` (#490; the three
+  `pg_settings.tls_*` flags of #950 are not listed there yet), so adding
   one is a design decision, not a gap to fill.
   `pg_settings.max_connections` (a configuration value that exists for
-  the `high_max_connections` threshold rule) and
-  `pg_replication_slots.inactive_count` (a presence count that is almost
-  always zero) are also pinned by
+  the `high_max_connections` threshold rule), the three
+  `pg_settings.tls_*` flags and `pg_replication_slots.inactive_count` (a
+  presence count that is almost always zero) are also pinned by
   `baseline_exclusions_integration_test.go` (#576).
 
 - A historical query must compute the statistic its `latestSQL` computes,

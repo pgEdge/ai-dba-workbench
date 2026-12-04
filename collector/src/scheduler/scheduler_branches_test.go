@@ -319,9 +319,12 @@ func TestExecuteProbeOnDatabase_ConnectionFailures(t *testing.T) {
 			ps := NewProbeScheduler(nil, pm, testConfig{monitoredMaxWait: 1}, "")
 			t.Cleanup(ps.cancel)
 
-			metrics, status := ps.executeProbeOnDatabase(tc.ctx, &failingProbe{dbScoped: true}, tc.conn, "postgres", 0)
+			metrics, status, executed := ps.executeProbeOnDatabase(tc.ctx, &failingProbe{dbScoped: true}, tc.conn, "postgres", 0)
 			if metrics != nil {
 				t.Errorf("expected no metrics, got %v", metrics)
+			}
+			if executed {
+				t.Error("executed = true, want false for a failed connection")
 			}
 			if status != extensionUnknown {
 				t.Errorf("extension status: got %v, want extensionUnknown", status)
@@ -362,7 +365,10 @@ func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 			ps := NewProbeScheduler(nil, pm, testConfig{monitoredMaxWait: 1}, "")
 			t.Cleanup(ps.cancel)
 
-			metrics, connErr, msg, status := ps.executeProbeForServerWide(tc.ctx(), &failingProbe{}, tc.conn)
+			metrics, connErr, msg, status, executed := ps.executeProbeForServerWide(tc.ctx(), &failingProbe{}, tc.conn)
+			if executed {
+				t.Error("executed = true, want false for a failed connection")
+			}
 			if !connErr {
 				t.Error("expected a connection error")
 			}
@@ -382,7 +388,10 @@ func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 			ps := NewProbeScheduler(nil, pm, testConfig{monitoredMaxWait: 1}, "")
 			t.Cleanup(ps.cancel)
 
-			metrics, databases, connErr, msg, status := ps.executeProbeForAllDatabases(tc.ctx(), &failingProbe{dbScoped: true}, tc.conn)
+			metrics, databases, connErr, msg, status, executed := ps.executeProbeForAllDatabases(tc.ctx(), &failingProbe{dbScoped: true}, tc.conn)
+			if executed {
+				t.Error("executed = true, want false for a failed connection")
+			}
 			if !connErr {
 				t.Error("expected a connection error")
 			}

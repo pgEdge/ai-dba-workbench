@@ -16,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // thresholdOnlyMetrics are registry metrics that are available to
@@ -24,10 +27,15 @@ import (
 // configuration value read by the seeded high_max_connections rule, and
 // inactive_count is a presence count that is almost always zero, whose
 // condition the seeded replication_slot_inactive rule on
-// pg_replication_slots.inactive already covers.
+// pg_replication_slots.inactive already covers. The pg_settings.tls_*
+// metrics are configuration flags read by the seeded TLS rules (GitHub
+// issue #950).
 var thresholdOnlyMetrics = []string{
 	"pg_replication_slots.inactive_count",
 	"pg_settings.max_connections",
+	"pg_settings.tls_hybrid_kex_missing",
+	"pg_settings.tls_hybrid_kex_needs_upgrade",
+	"pg_settings.tls_min_protocol_below_13",
 }
 
 // TestThresholdOnlyMetrics_NotBaselined pins the exclusion: each metric
@@ -150,6 +158,319 @@ func TestMaxConnectionsLatest_NewestSnapshot(t *testing.T) {
 	}
 	if len(found) != 1 || found[0].Value != 600 {
 		t.Errorf("latest max_connections = %+v, want one row with value 600", found)
+	}
+}
+
+// tlsFlagMetrics are the three pg_settings TLS flags of GitHub issue
+// #950, in the order the expectations below list them.
+var tlsFlagMetrics = [3]string{
+	"pg_settings.tls_hybrid_kex_missing",
+	"pg_settings.tls_min_protocol_below_13",
+	"pg_settings.tls_hybrid_kex_needs_upgrade",
+}
+
+// insertTLSProbeAvailabilitySQL seeds the TLS sample-time tests; every
+// value is bound as a parameter.
+const (
+	insertTLSProbeAvailabilitySQL = `
+        INSERT INTO probe_availability
+            (connection_id, database_name, probe_name, is_available,
+             last_collected)
+        VALUES ($1, $2, 'pg_settings', TRUE, $3)
+    `
+)
+
+// tlsSnapshot is one pg_settings snapshot: the settings it holds, and
+// how long before the test's reference time it was collected.
+type tlsSnapshot struct {
+	age      time.Duration
+	settings map[string]string
+}
+
+// pg18Settings returns a PostgreSQL 18 snapshot with ssl on and the given
+// ssl_groups and ssl_min_protocol_version, plus an unrelated setting the
+// queries must ignore.
+func pg18Settings(groups, minProtocol string) map[string]string {
+	return map[string]string{
+		"server_version_num":       "180001",
+		"ssl":                      "on",
+		"ssl_groups":               groups,
+		"ssl_min_protocol_version": minProtocol,
+		"shared_buffers":           "16384",
+	}
+}
+
+// insertTLSSnapshots writes each snapshot for connID, relative to now.
+func insertTLSSnapshots(t *testing.T, pool *pgxpool.Pool, connID int,
+	now time.Time, snaps []tlsSnapshot) {
+	t.Helper()
+	var rows [][]any
+	for _, snap := range snaps {
+		for name, setting := range snap.settings {
+			rows = append(rows, []any{connID, name, setting, now.Add(-snap.age)})
+		}
+	}
+	if _, err := pool.CopyFrom(context.Background(),
+		pgx.Identifier{"metrics", "pg_settings"},
+		[]string{"connection_id", "name", "setting", "collected_at"},
+		pgx.CopyFromRows(rows)); err != nil {
+		t.Fatalf("failed to insert pg_settings snapshots: %v", err)
+	}
+}
+
+// latestByConnection reads metric's latest values keyed by connection,
+// failing on a connection that has more than one row.
+func latestByConnection(t *testing.T, ds *Datastore, metric string) map[int]MetricValue {
+	t.Helper()
+	values, err := ds.GetLatestMetricValues(context.Background(), metric)
+	if err != nil {
+		t.Fatalf("GetLatestMetricValues(%s) failed: %v", metric, err)
+	}
+	out := make(map[int]MetricValue, len(values))
+	for _, v := range values {
+		if _, dup := out[v.ConnectionID]; dup {
+			t.Errorf("%s returned more than one row for connection %d",
+				metric, v.ConnectionID)
+		}
+		out[v.ConnectionID] = v
+	}
+	return out
+}
+
+// TestTLSSettingsFlagsLatest covers the three TLS flags of GitHub issue
+// #950 against each server configuration they must tell apart. Every
+// connection with a snapshot gets a row from every flag, 1 whilst its
+// condition holds and 0 otherwise, so that the seeded "== 1" rules clear
+// once the configuration is fixed.
+func TestTLSSettingsFlagsLatest(t *testing.T) {
+	ds, pool, cleanup := newAuditDefectsDatastore(t)
+	defer cleanup()
+
+	now := time.Now().UTC()
+	pg17 := map[string]string{
+		"server_version_num":       "170005",
+		"ssl":                      "on",
+		"ssl_min_protocol_version": "TLSv1.2",
+	}
+
+	cases := []struct {
+		name  string
+		snaps []tlsSnapshot
+		// want holds the hybrid-missing, below-1.3 and needs-upgrade
+		// flags, in the order of tlsFlagMetrics.
+		want [3]float64
+	}{
+		{"pg18 classical groups", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519:prime256v1", "TLSv1.2")}},
+			[3]float64{1, 1, 0}},
+		{"pg18 hybrid first", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:X25519", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 lower case with key share prefix", []tlsSnapshot{
+			{time.Hour, pg18Settings("*x25519mlkem768:X25519", "tlsv1.3")}},
+			[3]float64{0, 0, 0}},
+		// A '?' group is dropped by OpenSSL 3.3 and 3.4, which have no
+		// ML-KEM, so only a group listed without '?' confirms support.
+		{"pg18 optional hybrid group", []tlsSnapshot{
+			{time.Hour, pg18Settings("?X25519MLKEM768:X25519", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 optional hybrid group with key share prefix", []tlsSnapshot{
+			{time.Hour, pg18Settings("*?x25519mlkem768:?*SecP256r1MLKEM768:X25519", "tlsv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 optional and required hybrid groups", []tlsSnapshot{
+			{time.Hour, pg18Settings("?X25519MLKEM768:SecP384r1MLKEM1024:X25519", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 optional DEFAULT", []tlsSnapshot{
+			{time.Hour, pg18Settings("?DEFAULT", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 DEFAULT with the hybrid group removed by ?-", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:?-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 DEFAULT with the hybrid group removed by -?", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-?x25519mlkem768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 tuple syntax with spaces", []tlsSnapshot{
+			{time.Hour, pg18Settings("*X25519 / *SecP256r1MLKEM768:prime256v1", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 last listed group", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519:secp384r1mlkem1024", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 hybrid group removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519:-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 DEFAULT includes the hybrid group", []tlsSnapshot{
+			{time.Hour, pg18Settings("default", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT with classical additions", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519:DEFAULT:-prime256v1", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT with the hybrid group removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-x25519mlkem768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		// OpenSSL applies ssl_groups in order: a removal takes out only a
+		// group added before it, and a later addition restores it.
+		{"pg18 hybrid group removed after it was listed", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:X25519:-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group removed across a tuple", []tlsSnapshot{
+			{time.Hour, pg18Settings("*SecP256r1MLKEM768 / X25519:-secp256r1mlkem768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group listed again after removal", []tlsSnapshot{
+			{time.Hour, pg18Settings("SecP384r1MLKEM1024:-SecP384r1MLKEM1024:SecP384r1MLKEM1024", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 hybrid group listed optionally after removal", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:-X25519MLKEM768:?X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group removed before it was listed", []tlsSnapshot{
+			{time.Hour, pg18Settings("-X25519MLKEM768:X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT after the hybrid group was removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("-X25519MLKEM768:DEFAULT", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT removed then listed explicitly", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-X25519MLKEM768:X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT with another hybrid group removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-SecP256r1MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 one hybrid group removed and another kept", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:SecP256r1MLKEM768:-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT only inside a longer token", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519:DEFAULTS", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 settings hidden from the role", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num": "180001",
+			"ssl":                "on",
+		}}}, [3]float64{0, 0, 0}},
+		{"pg18 empty groups present", []tlsSnapshot{
+			{time.Hour, pg18Settings("", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg17 min protocol hidden", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num": "170005",
+			"ssl":                "on",
+		}}}, [3]float64{0, 0, 1}},
+		{"pg18 hybrid name inside a longer token", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM7680:X25519", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 empty min protocol", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768", "")}},
+			[3]float64{0, 1, 0}},
+		{"pg17", []tlsSnapshot{{time.Hour, pg17}}, [3]float64{0, 1, 1}},
+		{"pg17 ssl off", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num":       "170005",
+			"ssl":                      "off",
+			"ssl_min_protocol_version": "TLSv1.2",
+		}}}, [3]float64{0, 0, 0}},
+		{"pg18 ssl off", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num":       "180001",
+			"ssl":                      "off",
+			"ssl_groups":               "X25519:prime256v1",
+			"ssl_min_protocol_version": "TLSv1.2",
+		}}}, [3]float64{0, 0, 0}},
+		{"malformed version", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num":       "18.1",
+			"ssl":                      "on",
+			"ssl_groups":               "X25519",
+			"ssl_min_protocol_version": "TLSv1.3",
+		}}}, [3]float64{0, 0, 0}},
+		{"newer good snapshot wins", []tlsSnapshot{
+			{72 * time.Hour, pg18Settings("X25519", "TLSv1.2")},
+			{48 * time.Hour, pg18Settings("X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"newer bad snapshot wins", []tlsSnapshot{
+			{72 * time.Hour, pg18Settings("X25519MLKEM768", "TLSv1.3")},
+			{48 * time.Hour, pg18Settings("X25519", "TLSv1.2")}},
+			[3]float64{1, 1, 0}},
+	}
+
+	ids := make([]int, len(cases))
+	for i, tc := range cases {
+		ids[i] = insertAuditConnection(t, pool, "tls-"+tc.name)
+		insertTLSSnapshots(t, pool, ids[i], now, tc.snaps)
+	}
+	// A connection with no snapshot must not appear at all.
+	bare := insertAuditConnection(t, pool, "tls-no-snapshot")
+
+	for m, metric := range tlsFlagMetrics {
+		got := latestByConnection(t, ds, metric)
+		if _, ok := got[bare]; ok {
+			t.Errorf("%s returned a row for a connection with no snapshot", metric)
+		}
+		for i, tc := range cases {
+			v, ok := got[ids[i]]
+			if !ok {
+				t.Errorf("%s / %s: no row", metric, tc.name)
+				continue
+			}
+			if v.Value != tc.want[m] {
+				t.Errorf("%s / %s: value = %v, want %v",
+					metric, tc.name, v.Value, tc.want[m])
+			}
+		}
+	}
+}
+
+// TestTLSSettingsFlagsSampleTime verifies the sample time the TLS flags
+// report. The change-tracked probe writes no new snapshot on a stable
+// server, so the flags report the probe's last run from
+// probe_availability whenever it is newer than the snapshot; otherwise
+// the threshold engine would count one sample for ever and could neither
+// raise nor clear an alert under the default trigger and clear counts.
+func TestTLSSettingsFlagsSampleTime(t *testing.T) {
+	ds, pool, cleanup := newAuditDefectsDatastore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	// Microsecond precision matches what timestamptz stores.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	snapAt := now.Add(-48 * time.Hour)
+	settings := pg18Settings("X25519", "TLSv1.2")
+
+	confirmed := insertAuditConnection(t, pool, "tls-confirmed")
+	unrecorded := insertAuditConnection(t, pool, "tls-unrecorded")
+	older := insertAuditConnection(t, pool, "tls-older-run")
+	perDB := insertAuditConnection(t, pool, "tls-per-database-row")
+	for _, id := range []int{confirmed, unrecorded, older, perDB} {
+		insertTLSSnapshots(t, pool, id, now, []tlsSnapshot{{48 * time.Hour, settings}})
+	}
+
+	lastRun := now.Add(-time.Minute)
+	for _, row := range []struct {
+		id     int
+		dbName string
+		at     time.Time
+	}{
+		{confirmed, "", lastRun},
+		{older, "", now.Add(-72 * time.Hour)},
+		// Only the server-level row (database_name '') counts.
+		{perDB, "postgres", lastRun},
+	} {
+		if _, err := pool.Exec(ctx, insertTLSProbeAvailabilitySQL,
+			row.id, row.dbName, row.at); err != nil {
+			t.Fatalf("failed to insert probe_availability: %v", err)
+		}
+	}
+
+	want := map[int]time.Time{
+		confirmed:  lastRun,
+		unrecorded: snapAt,
+		older:      snapAt,
+		perDB:      snapAt,
+	}
+	for _, metric := range tlsFlagMetrics {
+		got := latestByConnection(t, ds, metric)
+		for id, at := range want {
+			v, ok := got[id]
+			if !ok {
+				t.Errorf("%s: no row for connection %d", metric, id)
+				continue
+			}
+			if !v.CollectedAt.Equal(at) {
+				t.Errorf("%s: connection %d collected_at = %s, want %s",
+					metric, id, v.CollectedAt, at)
+			}
+		}
 	}
 }
 

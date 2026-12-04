@@ -12,6 +12,17 @@ project adheres to
 
 ### Added
 
+- Add three built-in `connections` alert rules, enabled by default at
+  info severity, that follow NSA's December 2026 post-quantum guidance:
+  `tls_hybrid_key_exchange_missing` reports a PostgreSQL 18 server whose
+  `ssl_groups` names no hybrid post-quantum group such as
+  `X25519MLKEM768`, or names one only with the optional `?` prefix;
+  `tls_min_protocol_below_1_3` reports a server whose
+  `ssl_min_protocol_version` is below TLS 1.3; and
+  `tls_hybrid_key_exchange_needs_upgrade` reports a PostgreSQL 17 or
+  earlier server, which cannot use hybrid key exchange. All three stay
+  quiet on servers with `ssl` off. (#950)
+
 - Add a top-level `make test-changed` target that runs `test-all` only
   in the sub-projects a branch changes, including those that depend on
   a changed shared package, collector schema, or example

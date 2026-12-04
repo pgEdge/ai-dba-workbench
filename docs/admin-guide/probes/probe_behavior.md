@@ -84,7 +84,7 @@ stays active, because the alerter does not report a condition resolved on data
 it cannot see. As a rule of thumb, an interval of a third of the window or less
 is safe; the shipped defaults follow this rule.
 
-The `high_max_connections` rule is the exception. Its
-`pg_settings.max_connections` metric comes from the change-tracked
-`pg_settings` probe, and the rule reads each server's newest snapshot whatever
-its age, so the `pg_settings` interval does not limit it.
+The `high_max_connections` rule and the three TLS connection security rules
+are the exceptions. Their metrics come from the change-tracked `pg_settings`
+probe, and the rules read each server's newest snapshot whatever its age, so
+the `pg_settings` interval does not limit them.

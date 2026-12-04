@@ -116,8 +116,8 @@ one onto the matching registry entry when the package initialises.
 The `SupportsBaselines` helper in the `database` package makes
 that check, and both the
 baseline calculator and the detector skip any rule whose metric
-fails the check. Of the 31 registry metrics, 20 carry a historical
-query and 11 do not. Each historical query computes the same
+fails the check. Of the 34 registry metrics, 20 carry a historical
+query and 14 do not. Each historical query computes the same
 statistic as the metric's latest query, so a live value is always
 scored against a baseline of like values. GitHub issue #490 added
 historical queries for `pg_stat_replication.lag_bytes`,
@@ -154,6 +154,11 @@ are therefore never baselined or scored:
   only double the anomaly candidates.
 - `pg_settings.max_connections`: it is a configuration value that
   exists for the `high_max_connections` threshold rule.
+- `pg_settings.tls_hybrid_kex_missing`,
+  `pg_settings.tls_min_protocol_below_13` and
+  `pg_settings.tls_hybrid_kex_needs_upgrade`: each is a 0 or 1 flag
+  derived from configuration values, and exists for the matching
+  TLS post-quantum threshold rule (GitHub issue #950).
 - `pg_stat_all_tables.dead_tuple_percent`: it is reported per
   table, which `metric_baselines` cannot store, it only emits rows
   above the dead tuple floors, and it is a sawtooth that vacuum

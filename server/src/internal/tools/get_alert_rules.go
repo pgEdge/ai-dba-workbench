@@ -57,6 +57,7 @@ Returns TSV data with:
 - name: Rule name
 - category: Rule category
 - metric_name: Name of the monitored metric
+- query_metrics_source: The probe:metrics query_metrics returns for that metric (explained in the output)
 - operator: Comparison operator (>, >=, <, <=, ==, !=)
 - threshold: Threshold value
 - severity: Alert severity (info, warning, critical)
@@ -188,11 +189,11 @@ Returns TSV data with:
 			if category != nil {
 				catInfo = fmt.Sprintf("category: %s", *category)
 			}
-			fmt.Fprintf(&sb, "Alert Rules | %s | %s | enabled_only: %t\n\n",
-				connInfo, catInfo, enabledOnly)
+			fmt.Fprintf(&sb, "Alert Rules | %s | %s | enabled_only: %t\n%s\n\n",
+				connInfo, catInfo, enabledOnly, alertMetricSourceLegend)
 
 			// Header
-			sb.WriteString("rule_id\tname\tcategory\tmetric_name\toperator\tthreshold\tseverity\tenabled\tdescription\n")
+			sb.WriteString("rule_id\tname\tcategory\tmetric_name\tquery_metrics_source\toperator\tthreshold\tseverity\tenabled\tdescription\n")
 
 			// Data rows
 			rowCount := 0
@@ -215,11 +216,12 @@ Returns TSV data with:
 				}
 
 				// Format row
-				fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+				fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
 					id,
 					tsv.FormatValue(name),
 					cat,
 					metricName,
+					alertMetricSource(metricName),
 					operator,
 					tsv.FormatValue(threshold),
 					severity,

@@ -60,7 +60,8 @@ period_type='hourly', order_by='mean_desc', limit=5
 
 <output>
 A count line, then TSV: [connection_id, connection_name,] metric_name,
-period_type, day_of_week, hour_of_day, mean, stddev, min, max, sample_count.
+period_type, day_of_week, hour_of_day, mean, stddev, min, max, sample_count,
+then each metric's query_metrics_source.
 </output>`,
 			CompactDescription: `Query statistical baselines (mean, stddev, min, max, sample count) used in anomaly detection. Omit connection_id for all accessible connections. metric_name is a partial, case-insensitive match on view.metric names. For a highest or lowest value, filter and sort instead of paging, e.g. period_type='hourly', order_by='mean_desc', limit=5. Returns 100 rows by default (limit, max 100); the line after the title gives the total and the next offset.`,
 			InputSchema: mcp.InputSchema{
@@ -391,6 +392,7 @@ func baselinesSingleConnection(
 
 	// Data rows
 	var data strings.Builder
+	var names []string
 	rowCount := 0
 	total := 0
 	for rows.Next() {
@@ -423,6 +425,7 @@ func baselinesSingleConnection(
 			minVal,
 			maxVal,
 			sampleCount)
+		names = append(names, metricNameVal)
 		rowCount++
 	}
 
@@ -449,7 +452,8 @@ func baselinesSingleConnection(
 					"No metric baselines matched %s for connection %d. "+
 						"Stored metric names are fully-qualified (view.metric); "+
 						"available metric names for this connection are: %s. "+
-						"Retry with one of these (partial, case-insensitive matching is supported).",
+						"Retry with one of these (partial, case-insensitive matching is supported). "+
+						alertMetricNamesNote,
 					baselinesNoMatchFilter(*metricName, view), connectionID, strings.Join(available, ", ")))
 			}
 			if lookupErr == nil && view.periodType != nil {
@@ -467,6 +471,7 @@ func baselinesSingleConnection(
 	// Header
 	sb.WriteString("metric_name\tperiod_type\tday_of_week\thour_of_day\tmean\tstddev\tmin\tmax\tsample_count\n")
 	sb.WriteString(data.String())
+	sb.WriteString(alertMetricSourcesSection(names))
 
 	return mcp.NewToolSuccess(sb.String())
 }
@@ -516,6 +521,7 @@ func baselinesAllConnections(
 
 	// Data rows
 	var data strings.Builder
+	var names []string
 	rowCount := 0
 	total := 0
 	for rows.Next() {
@@ -551,6 +557,7 @@ func baselinesAllConnections(
 			minVal,
 			maxVal,
 			sampleCount)
+		names = append(names, metricNameVal)
 		rowCount++
 	}
 
@@ -576,7 +583,8 @@ func baselinesAllConnections(
 					"No metric baselines matched %s across accessible connections. "+
 						"Stored metric names are fully-qualified (view.metric); "+
 						"available metric names are: %s. "+
-						"Retry with one of these (partial, case-insensitive matching is supported).",
+						"Retry with one of these (partial, case-insensitive matching is supported). "+
+						alertMetricNamesNote,
 					baselinesNoMatchFilter(*metricName, view), strings.Join(available, ", ")))
 			}
 			if lookupErr == nil && view.periodType != nil {
@@ -594,6 +602,7 @@ func baselinesAllConnections(
 	// Header - includes connection columns
 	sb.WriteString("connection_id\tconnection_name\tmetric_name\tperiod_type\tday_of_week\thour_of_day\tmean\tstddev\tmin\tmax\tsample_count\n")
 	sb.WriteString(data.String())
+	sb.WriteString(alertMetricSourcesSection(names))
 
 	return mcp.NewToolSuccess(sb.String())
 }

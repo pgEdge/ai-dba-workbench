@@ -241,6 +241,18 @@ project adheres to
   than stored, and the error now says so. More than 40 valid names are
   cut to the 10 closest, with the total.
 
+- Show where each alert metric's data comes from in the
+  `get_alert_rules` and `get_metric_baselines` MCP tools, so an
+  assistant analysing an alert queries the right columns first. Alert
+  metric names such as `pg_stat_database.deadlocks_delta` look like a
+  probe and a column, but the alerter computes them; a new
+  `query_metrics_source` column or section gives the probe and columns
+  to pass to `query_metrics` (for example `pg_stat_database:deadlocks`),
+  a stand-in marked `~`, or `none` when `query_metrics` cannot return
+  the value. The `query_metrics` tool's `metrics` parameter and its
+  unknown-metric error say the same, in the server and in the web
+  client's analysis flows.
+
 - Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
   configuration that the RPM and Debian packages install as
   `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120

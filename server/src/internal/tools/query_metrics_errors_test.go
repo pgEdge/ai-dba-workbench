@@ -137,17 +137,40 @@ func TestMetricNamesError(t *testing.T) {
 		{"derived alert metric", []string{"lag_bytes"}, "pg_stat_replication", replicationCols,
 			[]string{
 				"Metric 'lag_bytes' not found in probe 'pg_stat_replication'. ",
-				"pg_stat_replication.lag_bytes is an alert metric the alerter computes from probe rows, not a stored column, so query_metrics cannot return it; get_metric_baselines reports its baselines. ",
+				"pg_stat_replication.lag_bytes is an alert metric the alerter computes, not a stored column; query its source ~pg_stat_replication:replay_lag (sent_lsn - replay_lsn, not stored) instead (~ a stand-in, not the same value). ",
 				"Valid metrics for pg_stat_replication, closest first: flush_lag, replay_lag, write_lag, ",
 				"Omit metrics to query every column.",
 			}, []string{"prefix"}},
+		{"baselined alert metric with a source", []string{"deadlocks_delta"}, "pg_stat_database", databaseCols,
+			[]string{"pg_stat_database.deadlocks_delta is an alert metric the alerter computes, not a stored column; " +
+				"query its source pg_stat_database:deadlocks (hourly increase) instead. "},
+			[]string{"cannot return", "stand-in"}},
+		{"alert metric whose source has no query", []string{"max_query_duration_seconds"}, "pg_stat_activity", []string{"leader_pid"},
+			[]string{"pg_stat_activity.max_query_duration_seconds is an alert metric the alerter computes from probe rows, " +
+				"not a stored column, so query_metrics cannot return it; use get_metric_baselines or get_alert_history."},
+			[]string{"query its source"}},
+		{"non-baselined alert metric with a source", []string{"dead_tuple_percent"}, "pg_stat_all_tables", []string{"n_dead_tup", "n_live_tup"},
+			[]string{"pg_stat_all_tables.dead_tuple_percent is an alert metric", "query its source pg_stat_all_tables:n_dead_tup,n_live_tup instead."},
+			nil},
+		{"non-baselined alert metric with no source", []string{"standby_disconnected"}, "pg_stat_replication", replicationCols,
+			[]string{"pg_stat_replication.standby_disconnected is an alert metric", "cannot return it"}, nil},
+		{"several alert metrics with sources", []string{"deadlocks_delta", "temp_files_delta"}, "pg_stat_database", databaseCols,
+			[]string{"These are alert metrics the alerter computes, not stored columns; query their sources instead: " +
+				"pg_stat_database.deadlocks_delta from pg_stat_database:deadlocks (hourly increase); " +
+				"pg_stat_database.temp_files_delta from pg_stat_database:temp_files (hourly increase)."},
+			[]string{"stand-in"}},
+		{"several alert metrics with no source", []string{"blocked_count", "max_lock_wait_seconds"}, "pg_stat_activity", []string{"leader_pid"},
+			[]string{"pg_stat_activity.blocked_count, pg_stat_activity.max_lock_wait_seconds are alert metrics the alerter computes " +
+				"from probe rows, not stored columns, so query_metrics cannot return them; use get_metric_baselines or get_alert_history."},
+			nil},
 		{"plain unknown column", []string{"lag_seconds"}, "pg_stat_replication", replicationCols,
 			[]string{"Metric 'lag_seconds' not found", "closest first: flush_lag, replay_lag, write_lag"},
 			[]string{"alert metric"}},
 		{"every unknown column at once", []string{"count", "blocked_count"}, "pg_stat_activity", []string{"leader_pid", "query_id"},
 			[]string{
 				"Metrics 'count', 'blocked_count' not found in probe 'pg_stat_activity'. ",
-				"pg_stat_activity.count, pg_stat_activity.blocked_count are alert metrics the alerter computes from probe rows, not stored columns, so query_metrics cannot return them; get_metric_baselines reports their baselines.",
+				"pg_stat_activity.count is an alert metric the alerter computes, not a stored column; query its source ~pg_stat_database:numbackends (count of pg_stat_activity client backends) instead (~ a stand-in, not the same value). ",
+				"pg_stat_activity.blocked_count is an alert metric the alerter computes from probe rows, not a stored column, so query_metrics cannot return it; use get_metric_baselines or get_alert_history. ",
 				"Valid metrics for pg_stat_activity, closest first: ",
 			}, nil},
 		{"prefixed name whose column exists", []string{"pg_stat_database.deadlocks"}, "pg_stat_database", databaseCols,
@@ -286,7 +309,11 @@ func TestInvalidProbeNameMessage(t *testing.T) {
 		want  string
 	}{
 		{"pg_stat_replication.lag_bytes",
-			`Invalid probe name "pg_stat_replication.lag_bytes". Probe names must contain only letters, numbers, and underscores: pass the probe and the column separately, e.g. probe_name="pg_stat_replication", metrics="lag_bytes".`},
+			`Invalid probe name "pg_stat_replication.lag_bytes". Probe names must contain only letters, numbers, and underscores. ` +
+				`pg_stat_replication.lag_bytes is an alert metric the alerter computes, not a stored column; ` +
+				`query its source ~pg_stat_replication:replay_lag (sent_lsn - replay_lsn, not stored) instead (~ a stand-in, not the same value).`},
+		{"pg_stat_statements.calls",
+			`Invalid probe name "pg_stat_statements.calls". Probe names must contain only letters, numbers, and underscores: pass the probe and the column separately, e.g. probe_name="pg_stat_statements", metrics="calls".`},
 		{"pg stat",
 			`Invalid probe name "pg stat". Probe names must contain only letters, numbers, and underscores.`},
 		{"a.b.c",

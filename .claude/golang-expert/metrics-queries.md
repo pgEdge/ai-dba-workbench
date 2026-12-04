@@ -1593,10 +1593,26 @@ entry has no registry entry (the baselined lists differ in length), or
 when a baselined metric's SQL, scan kind or probe name differs; a
 registry entry with no `metricDefs` entry is simply not baselined, and
 is allowed (several exist). The registry entry's comment still
-explains both queries. `historicalScanType` and its constants are
-aliases of `anomaly.HistoricalScan`, whose `PerDatabase()` is the only
-source of a definition's `PerDatabase`. A query error there is
-swallowed by `evaluateRuleForAllConnections` in
+explains both queries.
+
+Every registry metric (and the engine's own `probe_available` and
+`probe_staleness_ratio`) also needs a `metricSources` entry in
+`pkg/anomaly/sources.go`: the probe and `query_metrics` columns its value
+comes from, a `Nearest` stand-in, or none. `get_alert_rules` prints it as
+the `query_metrics_source` column and `get_metric_baselines` as a section
+after the rows (`server/src/internal/tools/alert_metric_sources.go`),
+because models passed the bare `probe.metric` name to `query_metrics`.
+`TestRegistryMetricsHaveSources` (alerter) fails on a registry metric
+without one, and `TestMetricSourcesAreQueryMetricsColumns_Integration`
+(server metrics package) on a column `query_metrics` would reject. The
+`query_metrics` unknown-metric error (`metricNamesError`) names the same
+source for an alert metric, or says `query_metrics` cannot return one
+with no `Query`; so does the invalid-probe error
+(`invalidProbeNameMessage`) when the alert metric is passed as
+`probe_name`. `historicalScanType` and its constants are aliases of
+`anomaly.HistoricalScan`, whose `PerDatabase()` is the only source of a
+definition's `PerDatabase`. A query error there is swallowed by
+`evaluateRuleForAllConnections` in
 `alerter/src/internal/engine/thresholds.go`, which logs at debug level and
 moves on, so a broken metric looks exactly like an idle one. The rules
 that follow from that, most learned the hard way in #406 and #407:

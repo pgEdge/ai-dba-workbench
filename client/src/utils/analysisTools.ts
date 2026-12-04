@@ -101,7 +101,7 @@ export const TOOL_QUERY_METRICS: AnalysisTool = {
             probe_name: { type: "string", description: "Name of the probe to query" },
             connection_id: { type: "integer", description: "Connection ID" },
             time_start: { type: "string", description: "Start of time range" },
-            metrics: { type: "string", description: "Comma-separated metric columns" },
+            metrics: { type: "string", description: "Comma-separated metric columns. Alert metric names such as pg_stat_database.deadlocks_delta are not columns; get_alert_rules and get_metric_baselines give each one's query_metrics_source." },
             buckets: { type: "integer", description: "Number of time buckets" },
         },
         required: ["probe_name"],

@@ -50,7 +50,7 @@ project adheres to
   Go's hybrid post-quantum key exchanges (X25519MLKEM768,
   SecP256r1MLKEM768 and SecP384r1MLKEM1024) to clients that support
   them. Clients limited to TLS 1.2 must upgrade or connect through a
-  reverse proxy. The commented HTTPS example in the packaged
+  reverse proxy configured to accept TLS 1.2. The commented HTTPS example in the packaged
   nginx configuration now uses TLS 1.3 only, with an optional
   `ssl_ecdh_curve` line for post-quantum key exchange when nginx loads
   OpenSSL 3.5 or later at runtime. SMTP connections still accept TLS 1.2

@@ -122,6 +122,113 @@ const (
 // (GitHub issue #755).
 var replicationLagBytesExpr = anomaly.ReplicationLagBytesExpr
 
+// pgSettingsTLSSQL is the common head of the three pg_settings.tls_*
+// latest queries (GitHub issue #950). It leaves a relation named tls
+// holding one row per connection with a pg_settings snapshot, pivoted
+// from that connection's newest snapshot, with these columns:
+//
+//   - ssl_on: whether ssl is on.
+//   - version_num: server_version_num as an integer, or NULL when the
+//     setting is missing or not a plain run of at most nine digits, so
+//     that a malformed value can never fail the cast; NULL makes every
+//     version comparison false, and the flags then report 0.
+//   - groups_known: whether the snapshot holds an ssl_groups row.
+//     ssl_groups and ssl_min_protocol_version are superuser-only
+//     settings, so a monitoring role without pg_read_all_settings (which
+//     pg_monitor includes) sees no row for either, whilst ssl and
+//     server_version_num stay visible. A missing row means the value is
+//     unknown, not misconfigured, and the flags that read it report 0.
+//   - hybrid_group: whether ssl_groups names X25519MLKEM768,
+//     SecP256r1MLKEM768 or SecP384r1MLKEM1024. The value is lower-cased
+//     and stripped of spaces and of OpenSSL 3.5's '?' (ignore if
+//     unknown) and '*' (send a key share) prefixes, and its '/' tuple
+//     separators become ':' like the group separators, so each group is
+//     matched as a whole ':'-delimited token. A group removed with a '-'
+//     prefix stays '-name' and so does not count as present. A DEFAULT
+//     token counts as X25519MLKEM768 unless the list also holds
+//     -X25519MLKEM768: the DEFAULT pseudo-group, like tuples and the
+//     '*', '/' and '-' syntax, arrived in OpenSSL 3.5, whose built-in
+//     list starts with X25519MLKEM768, and older OpenSSL rejects it, so
+//     a server running with it offers the hybrid group. Two edge cases
+//     are accepted: a group both listed and removed counts as present,
+//     and DEFAULT with -X25519MLKEM768 counts as absent even though the
+//     built-in list also holds the other two hybrid groups.
+//   - min_protocol_known: whether the snapshot holds an
+//     ssl_min_protocol_version row (see groups_known). An empty value
+//     that is present still counts as below TLSv1.3.
+//   - min_protocol_13: whether ssl_min_protocol_version is TLSv1.3.
+//   - collected_at: the sample time, described below.
+//
+// The pg_settings probe is change-tracked and writes a snapshot only
+// when a setting changes, so the newest snapshot is read with no time
+// cutoff, as for pg_settings.max_connections. Its collected_at would
+// then never advance on a stable server, and the threshold engine,
+// which counts distinct sample times towards trigger_count and
+// clear_count (GitHub issue #614), could neither raise nor clear an
+// alert on these flags under the default counts. Each run of the probe
+// that finds nothing changed re-confirms the snapshot, and records that
+// run in probe_availability.last_collected, so the sample time is the
+// later of the two; a connection with no probe_availability row falls
+// back to the snapshot's own time. The comparison is written as a CASE
+// rather than GREATEST so that a NULL last_collected gives the same
+// answer on PostgreSQL and on a ColdFront datastore's DuckDB.
+//
+// Every function used (lower, replace, strpos, ltrim with a character
+// set, length) exists in both PostgreSQL and DuckDB, and the
+// probe_availability join is to an ordinary table, which DuckDB reads
+// through its postgres scanner (GitHub issue #755).
+const pgSettingsTLSSQL = `
+			WITH latest AS (
+				SELECT connection_id, MAX(collected_at) as collected_at
+				FROM metrics.pg_settings
+				GROUP BY connection_id
+			),
+			snap AS (
+				SELECT s.connection_id, l.collected_at,
+				       MAX(CASE WHEN s.name = 'ssl'
+				                THEN lower(s.setting) END) as ssl,
+				       MAX(CASE WHEN s.name = 'ssl_groups'
+				                THEN ':' || replace(replace(replace(replace(
+				                         lower(s.setting), ' ', ''), '?', ''),
+				                         '*', ''), '/', ':') || ':'
+				           END) as groups,
+				       MAX(CASE WHEN s.name = 'ssl_min_protocol_version'
+				                THEN lower(s.setting) END) as min_protocol,
+				       MAX(CASE WHEN s.name = 'server_version_num'
+				                 AND length(s.setting) BETWEEN 1 AND 9
+				                 AND ltrim(s.setting, '0123456789') = ''
+				                THEN CAST(s.setting AS integer) END) as version_num
+				FROM metrics.pg_settings s
+				JOIN latest l
+				  ON l.connection_id = s.connection_id
+				 AND l.collected_at = s.collected_at
+				WHERE s.name IN ('ssl', 'ssl_groups',
+				                 'ssl_min_protocol_version', 'server_version_num')
+				GROUP BY s.connection_id, l.collected_at
+			),
+			tls AS (
+				SELECT snap.connection_id,
+				       COALESCE(snap.ssl = 'on', FALSE) as ssl_on,
+				       snap.version_num,
+				       snap.groups IS NOT NULL as groups_known,
+				       (strpos(COALESCE(snap.groups, ''), ':x25519mlkem768:') > 0
+				        OR strpos(COALESCE(snap.groups, ''), ':secp256r1mlkem768:') > 0
+				        OR strpos(COALESCE(snap.groups, ''), ':secp384r1mlkem1024:') > 0
+				        OR (strpos(COALESCE(snap.groups, ''), ':default:') > 0
+				            AND strpos(COALESCE(snap.groups, ''), ':-x25519mlkem768:') = 0))
+				           as hybrid_group,
+				       snap.min_protocol IS NOT NULL as min_protocol_known,
+				       COALESCE(snap.min_protocol = 'tlsv1.3', FALSE) as min_protocol_13,
+				       CASE WHEN pa.last_collected > snap.collected_at
+				            THEN pa.last_collected
+				            ELSE snap.collected_at END as collected_at
+				FROM snap
+				LEFT JOIN probe_availability pa
+				  ON pa.connection_id = snap.connection_id
+				 AND pa.probe_name = 'pg_settings'
+				 AND pa.database_name = ''
+			)`
+
 // metricRegistry maps metric names to their query configurations.
 // Each entry contains the SQL for the latest query and the scan type that
 // determines how to parse its rows. The historical query and its scan
@@ -149,6 +256,66 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 			FROM metrics.pg_settings
 			WHERE name = 'max_connections'
 			ORDER BY connection_id, collected_at DESC
+		`,
+		scan: scanBasic,
+	},
+
+	// The three TLS flags below follow NSA's December 2026 post-quantum
+	// guidance (TLS 1.3 with hybrid post-quantum key exchange such as
+	// X25519MLKEM768); see GitHub issue #950 and pgSettingsTLSSQL. Each
+	// reports 1 whilst its condition holds and 0 otherwise, for every
+	// connection with a pg_settings snapshot, so the seeded "== 1" rules
+	// clear through the ordinary threshold path once the configuration
+	// is fixed, and clearWhenAbsent stays false. Like max_connections
+	// they read the newest snapshot with no freshness cutoff and are
+	// threshold-only, with no historical query. All three report 0 when
+	// ssl is not on: hardening TLS is moot on a server without it.
+
+	// pg_settings.tls_hybrid_kex_missing is 1 for a PostgreSQL 18 or
+	// later server whose ssl_groups names none of the hybrid groups, and
+	// 0 when the monitoring role cannot see ssl_groups.
+	"pg_settings.tls_hybrid_kex_missing": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND groups_known
+			                  AND version_num >= 180000
+			                  AND NOT hybrid_group
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
+		`,
+		scan: scanBasic,
+	},
+
+	// pg_settings.tls_min_protocol_below_13 is 1 when
+	// ssl_min_protocol_version is anything but TLSv1.3, including an
+	// empty value, which the server treats as allowing older versions,
+	// and 0 when the monitoring role cannot see the setting.
+	"pg_settings.tls_min_protocol_below_13": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND min_protocol_known
+			                  AND NOT min_protocol_13
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
+		`,
+		scan: scanBasic,
+	},
+
+	// pg_settings.tls_hybrid_kex_needs_upgrade is 1 for PostgreSQL 17 and
+	// earlier, which have no ssl_groups setting able to select a hybrid
+	// group, so the only remedy is an upgrade to PostgreSQL 18.
+	"pg_settings.tls_hybrid_kex_needs_upgrade": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND version_num < 180000
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
 		`,
 		scan: scanBasic,
 	},

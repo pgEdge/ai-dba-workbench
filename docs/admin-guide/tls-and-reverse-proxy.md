@@ -143,8 +143,11 @@ The server accepts TLS 1.3 connections only, and offers Go's hybrid
 post-quantum key exchanges (X25519MLKEM768, SecP256r1MLKEM768 and
 SecP384r1MLKEM1024) to clients that support them; other clients negotiate a
 classical key exchange. Clients limited to TLS 1.2 cannot connect
-to the server directly, so upgrade those clients or place a reverse proxy in
-front of the server.
+to the server directly, so upgrade those clients where possible. Otherwise,
+place a reverse proxy in front of the server and configure the proxy to
+accept TLS 1.2 as well as TLS 1.3; the nginx examples in this guide accept
+TLS 1.3 only. Accepting TLS 1.2 on the proxy gives up the stronger protocol
+and the post-quantum key exchange for those clients.
 
 Operators who terminate TLS on the server must still
 serve the static web client bundle from a separate web

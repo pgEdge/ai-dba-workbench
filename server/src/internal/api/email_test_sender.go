@@ -172,8 +172,9 @@ func (s *notificationTestSender) sendWithImplicitTLS(
 	tlsConfig := &tls.Config{
 		ServerName: smtpHost,
 		// The TLS 1.2 floor is deliberate, for compatibility with mail
-		// servers; Go still negotiates TLS 1.3 and X25519MLKEM768 where
-		// the server supports them.
+		// servers. Go negotiates TLS 1.3 when the server supports it, and
+		// offers X25519MLKEM768 by default, but the server may still pick
+		// a classical group.
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    s.rootCAs,
 	}
@@ -236,8 +237,9 @@ func (s *notificationTestSender) sendWithSTARTTLS(
 		tlsConfig := &tls.Config{
 			ServerName: smtpHost,
 			// The TLS 1.2 floor is deliberate, for compatibility with mail
-			// servers; Go still negotiates TLS 1.3 and X25519MLKEM768 where
-			// the server supports them.
+			// servers. Go negotiates TLS 1.3 when the server supports it, and
+			// offers X25519MLKEM768 by default, but the server may still pick
+			// a classical group.
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    s.rootCAs,
 		}

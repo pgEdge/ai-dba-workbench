@@ -208,15 +208,19 @@ whose `ssl_groups` setting names none of the hybrid groups `X25519MLKEM768`,
 `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`. The alerter matches the group
 names without regard to case. The value `DEFAULT` counts as including
 `X25519MLKEM768`, because the `DEFAULT` keyword exists only in OpenSSL 3.5 and
-later, whose default group list starts with `X25519MLKEM768`.
+later, whose default group list starts with `X25519MLKEM768`. OpenSSL marks
+every group in that default list as optional, however, so an OpenSSL build
+without ML-KEM support accepts `DEFAULT` but offers only classical groups.
+Standard OpenSSL 3.5 builds include ML-KEM; on a custom or vendor build,
+confirm that ML-KEM is available before relying on `DEFAULT`, or list a hybrid
+group explicitly.
 
 A hybrid group listed with the OpenSSL `?` prefix, as in
 `?X25519MLKEM768:X25519`, does not count. OpenSSL ignores a `?` group that it
 cannot implement, so a server built against OpenSSL 3.3 or 3.4 accepts that
 value but offers only classical key exchange. The alerter cannot see the
 server's OpenSSL version, so the rule reports the server until a hybrid group
-appears without the prefix; OpenSSL rejects an unknown group listed that way,
-so the server's acceptance of the value confirms support.
+appears without the prefix; OpenSSL rejects an unknown group listed that way.
 
 The hybrid groups require a server built against OpenSSL 3.5 or later; on such
 a server, add a hybrid group ahead of the classical groups in
@@ -235,6 +239,12 @@ hybrid key exchange. Raise the minimum version in `postgresql.conf`:
 ```ini
 ssl_min_protocol_version = 'TLSv1.3'
 ```
+
+Both settings take effect on a configuration reload, such as
+`SELECT pg_reload_conf();`, without a restart. Check the server log after the
+reload: if OpenSSL rejects the new values, PostgreSQL logs the error and keeps
+the previous TLS configuration in effect, whilst `pg_settings` shows the new
+values, so the rules can clear even though the change has not taken effect.
 
 The `tls_hybrid_key_exchange_needs_upgrade` rule reports a server running
 PostgreSQL 17 or earlier. These releases configure key exchange through

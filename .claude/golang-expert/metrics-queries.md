@@ -1666,7 +1666,12 @@ that follow from that, most learned the hard way in #406 and #407:
   never as a misconfiguration. An `ssl_groups` hybrid group with
   OpenSSL's `?` prefix is unconfirmed (OpenSSL 3.3 and 3.4 drop it
   silently, and nothing collected shows the OpenSSL version), so the
-  normalisation keeps `?` and only an unprefixed group counts.
+  normalisation keeps `?` and only an unprefixed group counts. OpenSSL
+  applies the list in order and a `-NAME` removes only a group listed
+  before it, so each hybrid group (and `DEFAULT`, for X25519MLKEM768) is
+  present only when its last addition follows its last removal; the SQL
+  finds the last token with `strpos` on the `reverse`d list, which works
+  on DuckDB too.
 
 - Counter deltas are windowed, and the window must comfortably exceed the
   probe interval. Summing positive per-sample deltas over an hour is the

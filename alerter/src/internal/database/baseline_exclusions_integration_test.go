@@ -307,6 +307,35 @@ func TestTLSSettingsFlagsLatest(t *testing.T) {
 		{"pg18 DEFAULT with the hybrid group removed", []tlsSnapshot{
 			{time.Hour, pg18Settings("DEFAULT:-x25519mlkem768", "TLSv1.3")}},
 			[3]float64{1, 0, 0}},
+		// OpenSSL applies ssl_groups in order: a removal takes out only a
+		// group added before it, and a later addition restores it.
+		{"pg18 hybrid group removed after it was listed", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:X25519:-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group removed across a tuple", []tlsSnapshot{
+			{time.Hour, pg18Settings("*SecP256r1MLKEM768 / X25519:-secp256r1mlkem768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group listed again after removal", []tlsSnapshot{
+			{time.Hour, pg18Settings("SecP384r1MLKEM1024:-SecP384r1MLKEM1024:SecP384r1MLKEM1024", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 hybrid group listed optionally after removal", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:-X25519MLKEM768:?X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{1, 0, 0}},
+		{"pg18 hybrid group removed before it was listed", []tlsSnapshot{
+			{time.Hour, pg18Settings("-X25519MLKEM768:X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT after the hybrid group was removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("-X25519MLKEM768:DEFAULT", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT removed then listed explicitly", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-X25519MLKEM768:X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 DEFAULT with another hybrid group removed", []tlsSnapshot{
+			{time.Hour, pg18Settings("DEFAULT:-SecP256r1MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
+		{"pg18 one hybrid group removed and another kept", []tlsSnapshot{
+			{time.Hour, pg18Settings("X25519MLKEM768:SecP256r1MLKEM768:-X25519MLKEM768", "TLSv1.3")}},
+			[3]float64{0, 0, 0}},
 		{"pg18 DEFAULT only inside a longer token", []tlsSnapshot{
 			{time.Hour, pg18Settings("X25519:DEFAULTS", "TLSv1.3")}},
 			[3]float64{1, 0, 0}},

@@ -210,7 +210,10 @@ names without regard to case. The value `DEFAULT` counts as including
 `X25519MLKEM768`, because the `DEFAULT` keyword exists only in OpenSSL 3.5 and
 later, whose default group list starts with `X25519MLKEM768`; a value that also
 removes that group, such as `DEFAULT:-X25519MLKEM768`, counts as having no
-hybrid group, and the rule reports it. OpenSSL marks every group in that
+hybrid group, and the rule reports it. OpenSSL applies the list in order, and a
+removal takes out only a group added before it, so the alerter does the same:
+`X25519MLKEM768:X25519:-X25519MLKEM768` has no hybrid group, whilst
+`-X25519MLKEM768:DEFAULT` keeps `X25519MLKEM768`. OpenSSL marks every group in that
 default list as optional, however, so an OpenSSL build without ML-KEM support
 accepts `DEFAULT` but offers only classical groups. Standard OpenSSL 3.5 builds
 include ML-KEM; on a custom or vendor build, confirm that ML-KEM is available

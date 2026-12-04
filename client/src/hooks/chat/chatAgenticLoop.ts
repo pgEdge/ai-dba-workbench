@@ -16,7 +16,10 @@
  * response is produced or the iteration limit is reached.
  */
 
-import type { ChatMessageData } from '../../components/ChatPanel/ChatMessage';
+import type {
+    ChatMessageData,
+    ContentBlock,
+} from '../../components/ChatPanel/ChatMessage';
 import type { ToolActivity } from '../../components/ChatPanel/ToolStatus';
 import { extractToolTarget } from '../../components/ChatPanel/chatSqlTarget';
 import type {
@@ -25,9 +28,14 @@ import type {
     ToolResult,
 } from '../../types/llm';
 import { LLM_CHAT_PATH, buildChatRequestInit } from '../../utils/llmChat';
-import { dropTruncatedToolUse, joinText } from '../../utils/llmTurn';
+import {
+    closeOpenFence,
+    dropTruncatedToolUse,
+    joinText,
+} from '../../utils/llmTurn';
 import type { LLMTurn } from '../../utils/llmTurn';
 import type { APIMessage, ToolDefinition } from './chatTypes';
+import { ChatLoopError, errorReplyContent } from './chatLoopError';
 
 /**
  * Type alias for the fetch function signature used by the agentic
@@ -184,7 +192,11 @@ export function buildRepeatedToolFailureMessage(
  *    token limit is retried once, and an empty reply becomes an error.
  * 2. The maximum iteration count is reached (returns error message).
  * 3. The abort signal is triggered (throws AbortError).
- * 4. An unrecoverable error occurs (throws Error).
+ * 4. An unrecoverable error occurs (throws Error, or ChatLoopError if
+ *    the model had already written text).
+ *
+ * An error reply, returned or thrown, keeps the text of earlier turns
+ * ahead of the error.
  *
  * @param params - The loop parameters.
  * @returns The final assistant message and updated API messages.
@@ -238,6 +250,33 @@ export async function runAgenticLoop(
         return dropTruncatedToolUse(await response.json());
     };
 
+    const requestTurnKeepingText = async (): Promise<LLMTurn> => {
+        try {
+            return await requestTurn();
+        } catch (err) {
+            if ((err as Error).name === 'AbortError'
+                || interimTexts.length === 0) {
+                throw err;
+            }
+            throw new ChatLoopError(
+                (err as Error).message,
+                interimTexts.join('\n\n'),
+                collectedActivity.length > 0
+                    ? [...collectedActivity]
+                    : undefined,
+            );
+        }
+    };
+
+    /** An error reply, after any text the model already wrote. */
+    const withInterimText = (
+        message: string,
+        turnText = '',
+    ): string | ContentBlock[] => errorReplyContent(
+        [...interimTexts, turnText].filter(Boolean).join('\n\n'),
+        message,
+    );
+
     while (iterations < maxIterations) {
         if (abortSignal.aborted) {
             const abortError = new Error('Aborted');
@@ -246,11 +285,11 @@ export async function runAgenticLoop(
         }
         iterations++;
 
-        let turn = await requestTurn();
+        let turn = await requestTurnKeepingText();
         // Retried once, outside the iteration budget, as the analysis
         // loop does.
         if (isCutOff(turn)) {
-            turn = await requestTurn();
+            turn = await requestTurnKeepingText();
         }
         const { data } = turn;
 
@@ -273,7 +312,10 @@ export async function runAgenticLoop(
             if (allUnknown) {
                 const finalMessage: ChatMessageData = {
                     role: 'assistant',
-                    content: UNKNOWN_TOOL_MESSAGE,
+                    content: withInterimText(
+                        UNKNOWN_TOOL_MESSAGE,
+                        joinText(data).trim(),
+                    ),
                     timestamp: new Date().toISOString(),
                     isError: true,
                     activity:
@@ -309,7 +351,8 @@ export async function runAgenticLoop(
                     : NO_REPLY_MESSAGE;
                 isError = true;
             } else if (cutOff) {
-                content = [...parts, REPLY_CUT_OFF_NOTE].join('\n\n');
+                content = `${closeOpenFence(parts.join('\n\n'))}\n\n`
+                    + REPLY_CUT_OFF_NOTE;
             } else {
                 content = parts.join('\n\n');
             }
@@ -472,7 +515,7 @@ export async function runAgenticLoop(
             );
             const finalMessage: ChatMessageData = {
                 role: 'assistant',
-                content: breakerMessage,
+                content: withInterimText(breakerMessage),
                 timestamp: new Date().toISOString(),
                 isError: true,
                 activity:
@@ -491,7 +534,7 @@ export async function runAgenticLoop(
     // Loop exhausted iterations without a final text response
     const errorMessage: ChatMessageData = {
         role: 'assistant',
-        content: ITERATION_LIMIT_MESSAGE,
+        content: withInterimText(ITERATION_LIMIT_MESSAGE),
         timestamp: new Date().toISOString(),
         isError: true,
         activity:

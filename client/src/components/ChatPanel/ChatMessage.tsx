@@ -46,6 +46,10 @@ export interface ContentBlock {
 
 export interface ChatMessageData {
     role: 'user' | 'assistant' | 'system';
+    /**
+     * In an error reply, the last text block is the error and any
+     * earlier ones are text the model wrote before it.
+     */
     content: string | ContentBlock[];
     timestamp?: string;
     isError?: boolean;
@@ -125,6 +129,8 @@ const getSystemBubbleSx = (theme: Theme) => ({
     bgcolor: alpha(theme.palette.grey[500], 0.08),
 });
 
+const sxErrorAfterReply = { mt: 0.75 };
+
 const getErrorBubbleSx = (theme: Theme) => ({
     maxWidth: '85%',
     px: 2,
@@ -151,6 +157,7 @@ const getSystemTextSx = (theme: Theme) => ({
 
 const getErrorTextSx = (theme: Theme) => ({
     lineHeight: 1.6,
+    whiteSpace: 'pre-wrap',
     color: theme.palette.mode === 'dark'
         ? theme.palette.error.light
         : theme.palette.error.dark,
@@ -330,6 +337,22 @@ const getContentText = (content: string | ContentBlock[]): string => {
         .filter((block) => block.type === 'text' && block.text)
         .map((block) => block.text)
         .join('\n');
+};
+
+/** Split an error reply into the model's text and the error. */
+const splitErrorContent = (
+    content: string | ContentBlock[],
+): { modelText: string; errorText: string } => {
+    if (typeof content === 'string') {
+        return { modelText: '', errorText: content };
+    }
+    const texts = content
+        .filter((block) => block.type === 'text' && block.text)
+        .map((block) => block.text as string);
+    return {
+        modelText: texts.slice(0, -1).join('\n\n'),
+        errorText: texts[texts.length - 1] ?? '',
+    };
 };
 
 // ---------------------------------------------------------------------------
@@ -562,13 +585,33 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
         });
     };
 
-    // Error message rendering
+    const renderMarkdown = (text: string) => (
+        <ReplyTargetsContext.Provider value={replyTargets}>
+            <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={markdownComponents as Record<string, React.ComponentType>}
+            >
+                {text}
+            </ReactMarkdown>
+        </ReplyTargetsContext.Provider>
+    );
+
+    // Error message rendering, after any text the model wrote first
     if (message.isError) {
+        const { modelText, errorText } = splitErrorContent(message.content);
         return (
             <Box sx={getMessageContainerSx('assistant')}>
-                <Box sx={getErrorBubbleSx(theme)}>
+                {modelText && (
+                    <Box sx={getAssistantBubbleSx(theme)}>
+                        {renderMarkdown(modelText)}
+                    </Box>
+                )}
+                <Box sx={{
+                    ...getErrorBubbleSx(theme),
+                    ...(modelText ? sxErrorAfterReply : {}),
+                }}>
                     <Typography sx={getErrorTextSx(theme)}>
-                        {textContent}
+                        {errorText}
                     </Typography>
                 </Box>
                 {message.timestamp && (
@@ -616,14 +659,7 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
                 sx={getAssistantBubbleSx(theme)}
                 data-testid="chat-assistant-bubble"
             >
-                <ReplyTargetsContext.Provider value={replyTargets}>
-                    <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={markdownComponents as Record<string, React.ComponentType>}
-                    >
-                        {textContent}
-                    </ReactMarkdown>
-                </ReplyTargetsContext.Provider>
+                {renderMarkdown(textContent)}
                 {renderToolActivity()}
             </Box>
             {message.timestamp && (

@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/pgedge/ai-workbench/collector/src/database"
 	"github.com/pgedge/ai-workbench/collector/src/probes"
 )
 
@@ -206,6 +208,73 @@ func TestExecutedOK(t *testing.T) {
 				t.Errorf("executedOK = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// versionProbe is an outcomeProbe that records the server version the
+// scheduler passed to Execute.
+type versionProbe struct {
+	outcomeProbe
+	pgVersion int
+}
+
+func (p *versionProbe) Execute(ctx context.Context, name string, conn *pgxpool.Conn, pgVersion int) ([]map[string]any, error) {
+	p.pgVersion = pgVersion
+	return p.outcomeProbe.Execute(ctx, name, conn, pgVersion)
+}
+
+// TestExecuteProbeForServerWide_VersionUnknown covers a server whose
+// version cannot be read: the probe still runs, with version 0, and the
+// run counts as executed. The version query is made to fail by leaving
+// the pool's only connection with a search_path that finds a
+// current_setting(text) returning text that is not a number before
+// pg_catalog's. A pool manager of its own keeps both that session and
+// the version cache away from other tests.
+func TestExecuteProbeForServerWide_VersionUnknown(t *testing.T) {
+	f := setupIntegration(t)
+	pm := database.NewMonitoredConnectionPoolManager(1, 5)
+	defer func() { _ = pm.Close() }()
+	ps := NewProbeScheduler(f.ds, pm, integrationTestConfig(), testServerSecret)
+	defer ps.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mc := makeMonitoredConn(f)
+	schema := pgx.Identifier{fmt.Sprintf("version_unknown_%d", time.Now().UnixNano())}.Sanitize()
+
+	session, err := pm.GetConnection(ctx, mc, testServerSecret)
+	if err != nil {
+		t.Fatalf("GetConnection: %v", err)
+	}
+	_, err = session.Exec(ctx, "CREATE SCHEMA "+schema+
+		"; CREATE FUNCTION "+schema+".current_setting(text) RETURNS text"+
+		" LANGUAGE sql AS $$SELECT 'unknown'$$"+
+		"; SET search_path = "+schema+", pg_catalog")
+	pm.ReturnConnection(mc.ID, session)
+	if err != nil {
+		t.Fatalf("prepare session: %v", err)
+	}
+	defer func() {
+		cleanup, err := pm.GetConnection(context.Background(), mc, testServerSecret)
+		if err != nil {
+			t.Errorf("GetConnection for cleanup: %v", err)
+			return
+		}
+		defer pm.ReturnConnection(mc.ID, cleanup)
+		if _, err := cleanup.Exec(context.Background(),
+			"RESET search_path; DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop schema %s: %v", schema, err)
+		}
+	}()
+
+	probe := &versionProbe{outcomeProbe: outcomeProbe{probeName: "version-unknown"}, pgVersion: -1}
+	metrics, connErr, _, _, executed := ps.executeProbeForServerWide(ctx, probe, mc)
+	if connErr || !executed || len(metrics) != 1 {
+		t.Errorf("connection error, executed, rows = %v, %v, %d, want false, true, 1",
+			connErr, executed, len(metrics))
+	}
+	if probe.pgVersion != 0 {
+		t.Errorf("Execute saw version %d, want 0 for an unknown version", probe.pgVersion)
 	}
 }
 

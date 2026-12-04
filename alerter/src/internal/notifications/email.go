@@ -261,6 +261,9 @@ func (n *emailNotifier) sendWithTLS(
 	// Create TLS config
 	tlsConfig := &tls.Config{
 		ServerName: smtpHost,
+		// The TLS 1.2 floor is deliberate, for compatibility with mail
+		// servers; Go still negotiates TLS 1.3 and X25519MLKEM768 where
+		// the server supports them.
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    n.rootCAs,
 	}
@@ -324,6 +327,9 @@ func (n *emailNotifier) sendWithStartTLS(
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsConfig := &tls.Config{
 			ServerName: smtpHost,
+			// The TLS 1.2 floor is deliberate, for compatibility with mail
+			// servers; Go still negotiates TLS 1.3 and X25519MLKEM768 where
+			// the server supports them.
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    n.rootCAs,
 		}

@@ -78,6 +78,26 @@ the operator must also configure the proxy correctly.
   `127.0.0.1` or to a private interface that the proxy
   alone can reach.
 
+The proxy should accept TLS 1.3 only, and should offer hybrid post-quantum key
+exchange where its TLS library supports it. The following nginx directives
+match the commented HTTPS example in the nginx configuration that the Linux
+packages install (`/etc/nginx/sites-available/pgedge-ai-dba-client` on
+Debian-based systems, `/etc/nginx/conf.d/pgedge-ai-dba-client.conf` on
+RPM-based systems):
+
+```nginx
+ssl_protocols TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1:prime256v1;
+```
+
+The `ssl_ecdh_curve` line keeps classical X25519, P-384 and P-256 groups as
+fallbacks for clients without post-quantum support. The directive requires
+the OpenSSL library that nginx loads at runtime to be version 3.5 or later;
+the runtime library can differ from the version nginx was built against.
+Omit the directive on older OpenSSL releases, because nginx refuses to start
+when the group list names a group that OpenSSL does not recognise.
+
 The server's `http.trusted_proxies` list pairs with the operator's network
 controls; configure the list with the CIDR ranges of the reverse proxies that
 send `X-Forwarded-For` headers. See the
@@ -118,6 +138,13 @@ http:
     key_file: "/etc/pgedge/certs/key.pem"
     chain_file: "/etc/pgedge/certs/chain.pem"
 ```
+
+The server accepts TLS 1.3 connections only, and offers Go's hybrid
+post-quantum key exchanges (X25519MLKEM768, SecP256r1MLKEM768 and
+SecP384r1MLKEM1024) to clients that support them; other clients negotiate a
+classical key exchange. Clients limited to TLS 1.2 cannot connect
+to the server directly, so upgrade those clients or place a reverse proxy in
+front of the server.
 
 Operators who terminate TLS on the server must still
 serve the static web client bundle from a separate web

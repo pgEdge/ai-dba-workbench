@@ -263,6 +263,14 @@ func TestTLSSettingsFlagsLatest(t *testing.T) {
 		{"pg18 classical groups", []tlsSnapshot{
 			{time.Hour, pg18Settings("X25519:prime256v1", "TLSv1.2")}},
 			[3]float64{1, 1, 0}},
+		// 18.0 itself is PostgreSQL 18, so it can be missing a hybrid
+		// group but never needs an upgrade.
+		{"pg18.0 classical groups", []tlsSnapshot{{time.Hour, map[string]string{
+			"server_version_num":       "180000",
+			"ssl":                      "on",
+			"ssl_groups":               "X25519:prime256v1",
+			"ssl_min_protocol_version": "TLSv1.2",
+		}}}, [3]float64{1, 1, 0}},
 		{"pg18 hybrid first", []tlsSnapshot{
 			{time.Hour, pg18Settings("X25519MLKEM768:X25519", "TLSv1.3")}},
 			[3]float64{0, 0, 0}},

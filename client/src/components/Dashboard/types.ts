@@ -106,6 +106,8 @@ export interface MetricsWindow {
     end: string;
     /** Width of one bucket in seconds, as used by the server's SQL. */
     bucketSeconds: number;
+    /** Number of buckets the server returned, when it reported one. */
+    buckets?: number;
 }
 
 /**

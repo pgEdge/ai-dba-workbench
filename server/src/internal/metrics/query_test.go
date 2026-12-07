@@ -2631,7 +2631,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 				t.Errorf("rate_samples must exclude pre-window rows:\n%s", query)
 			}
 			// The upper bound and the argument layout are untouched.
-			if !strings.Contains(query, "collected_at <= $4") {
+			if !strings.Contains(query, "collected_at < $4") {
 				t.Error("query missing the window upper bound")
 			}
 			// The gap bound is $5 and the lookback's lower bound $6,
@@ -2709,7 +2709,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 		if strings.Contains(query, "MAX(collected_at)") {
 			t.Errorf("ratio-only query must not look back:\n%s", query)
 		}
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("ratio query missing the plain window bounds:\n%s", query)
 		}
 	})
@@ -2729,7 +2729,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 			t.Errorf("expected exactly 1 lookback subquery, got %d:\n%s", n, query)
 		}
 		// The ratio CTE still uses the unwidened lower bound.
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("ratio CTE lost its plain window bounds:\n%s", query)
 		}
 	})
@@ -2747,7 +2747,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 		if strings.Contains(query, "MAX(collected_at)") {
 			t.Errorf("raw query must not look back:\n%s", query)
 		}
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("raw query missing the plain window bounds:\n%s", query)
 		}
 		if len(args) != 4 {
@@ -2780,7 +2780,7 @@ func TestMetricQueryParts(t *testing.T) {
 		}
 		for _, want := range []string{
 			"connection_id = $2",
-			"collected_at <= $4",
+			"collected_at < $4",
 			`FROM metrics."pg_stat_all_tables"`,
 		} {
 			if !strings.Contains(got, want) {
@@ -2800,7 +2800,7 @@ func TestMetricQueryParts(t *testing.T) {
 			t.Errorf("filterClauses mutated: %v", parts.filterClauses)
 		}
 		if got := parts.where(); got !=
-			"connection_id = $2 AND collected_at >= $3 AND collected_at <= $4 AND schemaname = $5" {
+			"connection_id = $2 AND collected_at >= $3 AND collected_at < $4 AND schemaname = $5" {
 			t.Errorf("second where() differs: %q", got)
 		}
 	})
@@ -3187,6 +3187,163 @@ func TestBucketWidth(t *testing.T) {
 			if got != tt.want {
 				t.Errorf("BucketWidth(%v, %d) = %v, want %v",
 					tt.span, tt.buckets, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBucketCountLongWindow(t *testing.T) {
+	// A window of a century or more overflowed the count's ceiling into
+	// a negative count and an aligned start after the end. Past about
+	// 292 years the span saturates at the longest Duration.
+	tests := []struct {
+		name       string
+		start, end time.Time
+		buckets    int
+	}{
+		{"206 years in 1 bucket",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1},
+		{"206 years in 2 buckets",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 2},
+		{"a saturated span in 1 bucket",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 1},
+		{"a saturated span in 2 buckets",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			width := BucketWidth(tt.start, tt.end, tt.buckets)
+			if width <= 0 || width%time.Second != 0 {
+				t.Errorf("width = %v, want a positive whole number of seconds", width)
+			}
+			if count := BucketCount(tt.start, tt.end, tt.buckets); count < 1 {
+				t.Errorf("count = %d, want at least one", count)
+			}
+			if first := AlignedWindowStart(tt.start, tt.end, tt.buckets); first.After(tt.end) {
+				t.Errorf("aligned start %s is after the end %s", first, tt.end)
+			}
+		})
+	}
+}
+
+// bucketCountCases are the windows and requested counts the bucket count
+// tests run over, shared by the unit and database tests so that both pin
+// the same widths and counts. A width that is not a whole number of
+// seconds is rounded up, so the count may fall below the request but
+// never exceeds it. wantLead is how far before the requested start the
+// buckets begin, so that the last one ends at the window end: zero when
+// the width divides the span, as it does for the dashboard presets.
+var bucketCountCases = []struct {
+	name      string
+	span      time.Duration
+	buckets   int
+	wantWidth time.Duration
+	wantCount int
+	wantLead  time.Duration
+}{
+	{"an hour in 500 buckets", time.Hour, 500, 8 * time.Second, 450, 0},
+	{"an hour in 7 buckets", time.Hour, 7, 515 * time.Second, 7, 5 * time.Second},
+	{"an hour in 1 bucket", time.Hour, 1, time.Hour, 1, 0},
+	{"an hour in the default 60 buckets", time.Hour, 60, time.Minute, 60, 0},
+	{"a week in the default 56 buckets", 7 * 24 * time.Hour, 56, 3 * time.Hour, 56, 0},
+	{"a week in 500 buckets", 7 * 24 * time.Hour, 500, 1210 * time.Second, 500, 200 * time.Second},
+	{"a minute floored at one second", time.Minute, 150, time.Second, 60, 0},
+	{"76 minutes in 150 buckets", 4560 * time.Second, 150, 31 * time.Second, 148, 28 * time.Second},
+}
+
+func TestBucketWidthAndCount(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	for _, tt := range bucketCountCases {
+		t.Run(tt.name, func(t *testing.T) {
+			end := start.Add(tt.span)
+			width := BucketWidth(start, end, tt.buckets)
+			if width != tt.wantWidth {
+				t.Errorf("width = %v, want %v", width, tt.wantWidth)
+			}
+			if width%time.Second != 0 {
+				t.Errorf("width %v is not whole seconds", width)
+			}
+			count := BucketCount(start, end, tt.buckets)
+			if count != tt.wantCount {
+				t.Errorf("count = %d, want %d", count, tt.wantCount)
+			}
+			if count > tt.buckets {
+				t.Errorf("count %d exceeds the %d requested", count, tt.buckets)
+			}
+			// The buckets start up to one width early and the last one
+			// ends exactly at the end.
+			first := AlignedWindowStart(start, end, tt.buckets)
+			if want := start.Add(-tt.wantLead); !first.Equal(want) {
+				t.Errorf("aligned start = %s, want %s", first, want)
+			}
+			if lead := start.Sub(first); lead < 0 || lead >= width {
+				t.Errorf("aligned start is %v before the start, want [0, %v)",
+					lead, width)
+			}
+			if last := first.Add(time.Duration(count) * width); !last.Equal(end) {
+				t.Errorf("last bucket ends at %s, want the end %s", last, end)
+			}
+			// The aligned window has the same width and count, so a
+			// caller may pass either window.
+			if w := BucketWidth(first, end, tt.buckets); w != width {
+				t.Errorf("aligned window width = %v, want %v", w, width)
+			}
+			if n := BucketCount(first, end, tt.buckets); n != count {
+				t.Errorf("aligned window count = %d, want %d", n, count)
+			}
+		})
+	}
+}
+
+func TestAlignedWindowStartEdges(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		end     time.Time
+		buckets int
+		want    time.Time
+	}{
+		{"an empty window keeps its start", start, 10, start},
+		{"a reversed window keeps its start", start.Add(-time.Hour), 10, start},
+		{"a window shorter than the floored width is one full bucket",
+			start.Add(500 * time.Millisecond), 10,
+			start.Add(500*time.Millisecond - time.Second)},
+		{"one bucket over an uneven span is the span rounded up",
+			start.Add(time.Hour + 500*time.Millisecond), 1,
+			start.Add(-500 * time.Millisecond)},
+		{"a zero bucket count is one bucket", start.Add(time.Hour), 0, start},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AlignedWindowStart(start, tt.end, tt.buckets); !got.Equal(tt.want) {
+				t.Errorf("AlignedWindowStart = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBucketCountEdges(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		end     time.Time
+		buckets int
+		want    int
+	}{
+		{"an empty window has none", start, 10, 0},
+		{"a reversed window has none", start.Add(-time.Hour), 10, 0},
+		{"a zero bucket count is one bucket", start.Add(time.Hour), 0, 1},
+		{"a sub-second remainder is rounded up", start.Add(3601 * time.Second), 3600, 1801},
+		{"a nanosecond remainder is rounded up", start.Add(time.Hour + 1), 60, 60},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BucketCount(start, tt.end, tt.buckets); got != tt.want {
+				t.Errorf("BucketCount = %d, want %d", got, tt.want)
 			}
 		})
 	}

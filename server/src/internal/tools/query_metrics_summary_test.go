@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/pgedge/ai-workbench/server/internal/metrics"
 )
 
 func TestQueryMetricsDefaultBucketCount(t *testing.T) {
@@ -51,6 +53,20 @@ func TestQueryMetricsDefaultBucketCount(t *testing.T) {
 			if got := queryMetricsDefaultBucketCount(tt.span, tt.interval); got != tt.want {
 				t.Errorf("queryMetricsDefaultBucketCount(%v, %v) = %d, want %d",
 					tt.span, tt.interval, got, tt.want)
+			}
+			if tt.span == 0 {
+				return
+			}
+			// The query returns BucketCount rows of BucketWidth: the
+			// default count must survive the width's rounding up, and
+			// the width must not fall below the probe interval.
+			start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+			end := start.Add(tt.span)
+			if got := metrics.BucketCount(start, end, tt.want); got != tt.want {
+				t.Errorf("BucketCount over %v in %d = %d, want %d", tt.span, tt.want, got, tt.want)
+			}
+			if w := metrics.BucketWidth(start, end, tt.want); w < min(tt.interval, tt.span) {
+				t.Errorf("BucketWidth over %v in %d = %v, below the %v probe", tt.span, tt.want, w, tt.interval)
 			}
 		})
 	}

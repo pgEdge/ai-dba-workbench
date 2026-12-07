@@ -105,6 +105,24 @@ time-based aggregation into buckets.
 | `table_name` | string | No | - | A filter by table name. |
 | `aggregation` | string | No | "avg" | The aggregation method: avg, sum, min, max, last. |
 
+The buckets end at `time_end`, which they exclude. The
+tool rounds the bucket width up to a whole second, so a
+range that does not divide evenly can return fewer
+buckets than requested; 500 buckets over one hour return 450
+buckets of eight seconds.
+
+When the width does not divide the range, the tool counts
+the buckets back from `time_end`, so every bucket is full
+and the first starts up to one width before `time_start`.
+That bucket includes any samples collected in the extra
+seconds before `time_start`, and the header reports the
+earlier start. For example, 150 buckets over 4,560 seconds
+return 148 buckets of 31 seconds that start 28 seconds
+before `time_start`; counting from `time_start` instead
+would end the range in a bucket of three seconds, too
+short to hold a sample. A range that divides evenly, such
+as one hour in 60 buckets, starts exactly at `time_start`.
+
 When `buckets` is omitted, the tool uses at most 60
 buckets of a round width for the time range, such as 30
 minutes for 24 hours or 3 hours for 7 days, and never a

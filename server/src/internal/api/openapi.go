@@ -1506,17 +1506,25 @@ func buildSchemas() map[string]*OpenAPISchema {
 						"\"1h\" or \"custom\"; \"1h\" when the parameter " +
 						"was omitted"},
 				"time_start": {Type: "string", Format: "date-time",
-					Description: "Start of the resolved window"},
+					Description: "Start of the first bucket: the resolved " +
+						"window start, or up to one bucket earlier when " +
+						"the bucket width does not divide the window, so " +
+						"that every bucket is full and the last ends at " +
+						"time_end"},
 				"time_end": {Type: "string", Format: "date-time",
 					Description: "End of the resolved window"},
 				"bucket_seconds": {Type: "integer",
 					Description: "Width of one bucket in whole seconds, as " +
-						"the query used it, with a one second floor"},
+						"the query used it: the window over the bucket " +
+						"count, rounded up, with a one second floor"},
 				"buckets": {Type: "integer",
-					Description: "Number of buckets the window was divided " +
-						"into: the requested count, reduced when the " +
-						"probe's collection interval is too wide to fill " +
-						"that many"},
+					Description: "Number of buckets covering the window " +
+						"from time_start up to but excluding time_end, " +
+						"and so the most points a series holds: the " +
+						"requested count, reduced when the probe's " +
+						"collection interval is too wide to fill that " +
+						"many, or when rounding the width up to whole " +
+						"seconds covers the window in fewer"},
 				"aggregation": {Type: "string",
 					Description: "Aggregation applied within each bucket"},
 				"series": {Type: "array",

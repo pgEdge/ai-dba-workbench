@@ -465,20 +465,79 @@ type TimeWindow struct {
 const MinBucketWidth = time.Second
 
 // BucketWidth returns the width of a single bucket for a window divided
-// into buckets parts, floored at MinBucketWidth. It is the one place the
-// width is decided, so the SQL a query builder emits and the
-// bucket_seconds a response reports can never disagree. A bucket count
-// below one is treated as one, since a window is always at least one
-// bucket wide.
+// into buckets parts: the window's length over the count, rounded up to
+// a whole second and floored at MinBucketWidth. It is the one place the
+// width is decided, so the SQL a query builder emits and the width a
+// response reports can never disagree. A bucket count below one is
+// treated as one, since a window is always at least one bucket wide.
+//
+// Rounding up rather than down keeps the bucket count within the request
+// (see BucketCount): a truncated width needs an extra bucket to reach the
+// window's end. Whole seconds keep every bucket starting on the second,
+// as bucket_seconds and the tools' second-precision times report it.
 func BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration {
 	if buckets < 1 {
 		buckets = 1
 	}
-	width := timeEnd.Sub(timeStart) / time.Duration(buckets)
+	span := timeEnd.Sub(timeStart)
+	n := time.Duration(buckets)
+	width := span / n
+	if width*n < span {
+		width++
+	}
+	if rem := width % time.Second; rem > 0 {
+		// A span saturated at the longest Duration has no whole second
+		// above it, so round down rather than overflow.
+		if width > math.MaxInt64-(time.Second-rem) {
+			width -= rem
+		} else {
+			width += time.Second - rem
+		}
+	}
 	if width < MinBucketWidth {
 		width = MinBucketWidth
 	}
 	return width
+}
+
+// BucketCount returns the number of buckets of BucketWidth's width that
+// cover the window [timeStart, timeEnd), which is the number of rows a
+// metrics query returns. It is the requested count when the window
+// divides into that many whole seconds, and otherwise can be fewer, as
+// the rounded-up width can reach the end in fewer steps: an hour in 500
+// buckets gives 450 of 8 seconds. An empty window has none.
+func BucketCount(timeStart, timeEnd time.Time, buckets int) int {
+	span := timeEnd.Sub(timeStart)
+	if span <= 0 {
+		return 0
+	}
+	width := BucketWidth(timeStart, timeEnd, buckets)
+	// span + width - 1 would overflow on a window of a century or more.
+	n := span / width
+	if span%width != 0 {
+		n++
+	}
+	return int(n)
+}
+
+// AlignedWindowStart returns where the buckets of a metrics query start:
+// BucketCount buckets of BucketWidth's width counted back from timeEnd.
+// When the width does not divide the window, that is up to one width
+// before timeStart, so every bucket is full and the last one ends exactly
+// at timeEnd; anchored at timeStart instead, the last bucket would be a
+// sliver too short to hold a sample. An empty window returns timeStart.
+//
+// The aligned window gives the same width and count as the requested
+// one, so a caller may pass either to BucketWidth and BucketCount.
+func AlignedWindowStart(timeStart, timeEnd time.Time, buckets int) time.Time {
+	n := BucketCount(timeStart, timeEnd, buckets)
+	if n == 0 {
+		return timeStart
+	}
+	width := BucketWidth(timeStart, timeEnd, buckets)
+	// n * width can pass the longest Duration, but (n-1) * width is
+	// shorter than the window.
+	return timeEnd.Add(-time.Duration(n-1) * width).Add(-width)
 }
 
 // ResolveTimeWindow converts a time range selection into an absolute
@@ -1019,6 +1078,7 @@ func buildMetricsQuery(
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
 	parts := metricQueryClauses(
 		probeName, connectionID, timeStart, timeEnd, bucketWidth, filters)
@@ -1045,6 +1105,7 @@ func buildMetricsQuery(
         all_buckets AS (
             SELECT bucket_time
             FROM generate_series($3::timestamptz, $4::timestamptz, $1::interval) AS g(bucket_time)
+            WHERE g.bucket_time < $4::timestamptz
         )
         SELECT
             all_buckets.bucket_time,
@@ -1119,14 +1180,15 @@ type metricQueryParts struct {
 	statementFilter string
 }
 
-// where returns the standard WHERE clause: the connection, both time
-// bounds, and every dimension filter.
+// where returns the standard WHERE clause: the connection, the
+// half-open window [start, end) the buckets cover, and every dimension
+// filter.
 func (p metricQueryParts) where() string {
 	clauses := make([]string, 0, len(p.filterClauses)+3)
 	clauses = append(clauses,
 		"connection_id = $2",
 		"collected_at >= $3",
-		"collected_at <= $4")
+		"collected_at < $4")
 	clauses = append(clauses, p.filterClauses...)
 	return strings.Join(clauses, " AND ")
 }
@@ -1178,7 +1240,7 @@ func (p metricQueryParts) lookbackWhere(probeName, lowerParam string) string {
 	clauses = append(clauses,
 		"connection_id = $2",
 		lowerBound,
-		"collected_at <= $4")
+		"collected_at < $4")
 	clauses = append(clauses, p.filterClauses...)
 	return strings.Join(clauses, " AND ")
 }
@@ -1436,6 +1498,7 @@ func BuildDerivedMetricsQuery(
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
 	// counters holds every metric derived from the sample-to-sample change
 	// of a cumulative counter column, whichever kind it is; they share the
@@ -1792,6 +1855,7 @@ func BuildDerivedMetricsQuery(
         all_buckets AS (
             SELECT bucket_time
             FROM generate_series($3::timestamptz, $4::timestamptz, $1::interval) AS g(bucket_time)
+            WHERE g.bucket_time < $4::timestamptz
         )`)
 
 	query := fmt.Sprintf(`
@@ -2036,15 +2100,19 @@ type MetricsQueryResult struct {
 	// the HTTP boundary sets it.
 	TimeRange string `json:"time_range"`
 	// TimeStart and TimeEnd are the resolved absolute window, so a preset
-	// range and a custom one are described identically.
+	// range and a custom one are described identically. TimeStart is where
+	// the first bucket starts (see AlignedWindowStart), up to one bucket
+	// before the requested start when the width does not divide the span.
 	TimeStart time.Time `json:"time_start"`
 	TimeEnd   time.Time `json:"time_end"`
 	// BucketSeconds is the width of one bucket in whole seconds, exactly
-	// as the SQL used it, including the one-second floor.
+	// as the SQL used it: rounded up and floored at one second.
 	BucketSeconds int `json:"bucket_seconds"`
-	// Buckets is the number of buckets the window was divided into: the
-	// requested count, reduced when the probe's collection interval is
-	// too wide to fill that many.
+	// Buckets is the number of buckets the window was divided into, and
+	// so the most points a series holds: the requested count,
+	// reduced when the probe's collection interval is too wide to fill
+	// that many, and reduced further when the width is rounded up to
+	// whole seconds (see BucketCount).
 	Buckets     int            `json:"buckets"`
 	Aggregation string         `json:"aggregation"`
 	Series      []MetricSeries `json:"series"`
@@ -2230,14 +2298,15 @@ func QueryTimeSeries(
 
 	// The reported width comes from the same helper, and the same
 	// (possibly clamped) bucket count, that built the SQL, so it is the
-	// width the buckets above actually have.
+	// width the buckets above actually have. The start is likewise the
+	// aligned one the buckets begin at.
 	return &MetricsQueryResult{
 		ProbeName:     probeName,
 		ConnectionIDs: connectionIDs,
-		TimeStart:     timeStart,
+		TimeStart:     AlignedWindowStart(timeStart, timeEnd, buckets),
 		TimeEnd:       timeEnd,
 		BucketSeconds: int(BucketWidth(timeStart, timeEnd, buckets).Seconds()),
-		Buckets:       buckets,
+		Buckets:       BucketCount(timeStart, timeEnd, buckets),
 		Aggregation:   aggregation,
 		Series:        result,
 	}, nil

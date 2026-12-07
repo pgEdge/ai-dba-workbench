@@ -186,7 +186,10 @@ The rules for new or modified charts are as follows:
   latest-rows mode (a request passing `limit` or `order_by`) still
   answers with flat rows. `useMetrics` keeps `data` as the series
   array and exposes the window separately as
-  `{ start, end, bucketSeconds }`. Build categories and align series
+  `{ start, end, bucketSeconds, buckets? }`. The window is half-open
+  `[start, end)` and need not divide evenly: the last bucket may be
+  partial, so count categories from `buckets`, or round the span over
+  the width up, never to nearest. Build categories and align series
   with `client/src/components/Dashboard/metricsChart.ts`
   (`buildWindowCategories`, `alignPointsToWindow`,
   `buildMetricChartData`, `buildDerivedChartData`) rather than

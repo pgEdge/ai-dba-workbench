@@ -429,7 +429,9 @@ That configuration connects to the server over plain HTTP, as the
 describes, so either set `http.tls.enabled` to `false` and bind the
 server's listener to an address that only the proxy can reach, or keep
 TLS on the server and change each `proxy_pass` URL from `http://` to
-`https://`.
+`https://`. In either case, set the host and port of each `proxy_pass` URL
+to the server's `http.address`, and point clients at the proxy's address
+and port rather than the server's.
 
 A reverse proxy that connects to the server over HTTPS must also offer
 TLS 1.3 to the server, which needs nginx built against OpenSSL 1.1.1 or

@@ -122,6 +122,7 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatalf("seed probe_availability: %v", err)
 			}
+			t.Cleanup(func() { deleteAvailability(t, f, probe.probeName) })
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -155,6 +156,24 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 					lastChecked, seeded, advanced, tc.wantAdvanced)
 			}
 		})
+	}
+}
+
+// deleteAvailability removes every probe_availability row the run-outcome
+// test seeded or wrote for probeName on the fixture's connection, so that
+// the test can run again against the same database.
+func deleteAvailability(t *testing.T, f *integrationFixture, probeName string) {
+	t.Helper()
+	dsConn, err := f.ds.GetConnection()
+	if err != nil {
+		t.Errorf("GetConnection for cleanup: %v", err)
+		return
+	}
+	defer f.ds.ReturnConnection(dsConn)
+	if _, err := dsConn.Exec(context.Background(),
+		"DELETE FROM probe_availability WHERE connection_id = $1 AND probe_name = $2",
+		f.connID, probeName); err != nil {
+		t.Errorf("delete probe_availability for %s: %v", probeName, err)
 	}
 }
 

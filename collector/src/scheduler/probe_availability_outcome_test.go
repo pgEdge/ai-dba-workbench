@@ -82,6 +82,10 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 	f := setupIntegration(t)
 	ps := NewProbeScheduler(f.ds, f.pool, integrationTestConfig(), testServerSecret)
 	defer ps.Stop()
+	// The fixture database lives for the whole process, so the probe
+	// names carry a per-run value to keep a repeated run (go test
+	// -count=2) clear of the rows an earlier run seeded.
+	runID := time.Now().UnixNano()
 
 	cases := []struct {
 		name         string
@@ -105,7 +109,7 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := tc.probe
-			probe.probeName = fmt.Sprintf("run-outcome-%d", i)
+			probe.probeName = fmt.Sprintf("run-outcome-%d-%d", runID, i)
 			seeded := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 
 			dsConn, err := f.ds.GetConnection()
@@ -122,7 +126,6 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatalf("seed probe_availability: %v", err)
 			}
-			t.Cleanup(func() { deleteAvailability(t, f, probe.probeName) })
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -156,24 +159,6 @@ func TestExecuteProbeForConnection_RunOutcome(t *testing.T) {
 					lastChecked, seeded, advanced, tc.wantAdvanced)
 			}
 		})
-	}
-}
-
-// deleteAvailability removes every probe_availability row the run-outcome
-// test seeded or wrote for probeName on the fixture's connection, so that
-// the test can run again against the same database.
-func deleteAvailability(t *testing.T, f *integrationFixture, probeName string) {
-	t.Helper()
-	dsConn, err := f.ds.GetConnection()
-	if err != nil {
-		t.Errorf("GetConnection for cleanup: %v", err)
-		return
-	}
-	defer f.ds.ReturnConnection(dsConn)
-	if _, err := dsConn.Exec(context.Background(),
-		"DELETE FROM probe_availability WHERE connection_id = $1 AND probe_name = $2",
-		f.connID, probeName); err != nil {
-		t.Errorf("delete probe_availability for %s: %v", probeName, err)
 	}
 }
 

@@ -92,7 +92,7 @@ row's title.
 Returns TSV data ordered by event time (most recent first):
 - connection_id: Connection ID the event applies to (0 for non-server-scoped blackouts)
 - server_name: Connection or scope name
-- event_time: When the event occurred (RFC 3339)
+- event_time: When the event occurred (RFC 3339, UTC)
 - event_type: One of the timeline event types
 - severity: info, warning, or critical
 - title: Short human-readable title
@@ -474,10 +474,10 @@ func formatTimelineEvents(result *database.TimelineResult, singleConnection bool
 	if singleConnection {
 		fmt.Fprintf(&sb, "Timeline Events | Connection: %d (%s) | Window: %s - %s | Limit: %d\n\n",
 			connectionID, connName,
-			startTime.Format(time.RFC3339), endTime.Format(time.RFC3339), limit)
+			formatUTC(startTime), formatUTC(endTime), limit)
 	} else {
 		fmt.Fprintf(&sb, "Timeline Events | All accessible connections | Window: %s - %s | Limit: %d\n\n",
-			startTime.Format(time.RFC3339), endTime.Format(time.RFC3339), limit)
+			formatUTC(startTime), formatUTC(endTime), limit)
 	}
 
 	sb.WriteString("connection_id\tserver_name\tevent_time\tevent_type\tseverity\ttitle\tsummary\tid\n")
@@ -489,7 +489,7 @@ func formatTimelineEvents(result *database.TimelineResult, singleConnection bool
 			fmt.Fprintf(&sb, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 				e.ConnectionID,
 				tsv.FormatValue(e.ServerName),
-				e.OccurredAt.Format(time.RFC3339),
+				formatUTC(e.OccurredAt),
 				e.EventType,
 				e.Severity,
 				tsv.FormatValue(e.Title),

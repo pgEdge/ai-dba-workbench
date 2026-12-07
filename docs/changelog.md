@@ -268,6 +268,13 @@ project adheres to
   listing empty buckets. The web client's analysis flows describe the
   same behaviour.
 
+- Print every time in the `query_metrics`, `get_timeline_events`,
+  `get_alert_history` and `recall_memories` MCP tool results in UTC.
+  On a server running outside UTC, the bucket, event and alert times
+  were printed in the server's local zone under a window given in
+  UTC, and a memory's creation time was printed in the local zone with
+  a `UTC` suffix.
+
 - Stop the alert, server and query analyses in the web client from
   losing their report. When the model spent its whole output budget on
   reasoning, the analysis showed a blank report with no error; the

@@ -85,15 +85,9 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 		return a
 	}
 
-	// at gives the printed form of a bucket time on 2026-01-05 (UTC),
-	// which pgx decodes in the local zone.
-	at := func(hhmm string) string {
-		bt, err := time.Parse(time.RFC3339, "2026-01-05T"+hhmm+":00Z")
-		if err != nil {
-			t.Fatalf("bucket time %q: %v", hhmm, err)
-		}
-		return bt.Local().Format(time.RFC3339)
-	}
+	// at gives the printed form of a bucket time on 2026-01-05, which
+	// is UTC whatever zone pgx decodes it in.
+	at := func(hhmm string) string { return "2026-01-05T" + hhmm + ":00Z" }
 
 	tests := []struct {
 		name       string

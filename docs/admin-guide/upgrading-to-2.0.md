@@ -400,6 +400,29 @@ longer uses the `HTTP_PROXY` or `HTTPS_PROXY` environment variables; a
 server that reached a provider only through a proxy now fails the test.
 See [Test Sends](notification-channels/index.md#test-sends).
 
+### Server TLS Version
+
+Release 1.0.0 of the server accepted TLS 1.2 and TLS 1.3 when the server
+terminated TLS itself through the `http.tls` section of the configuration
+file. Release 2.0.0 accepts TLS 1.3 only, so a client limited to TLS 1.2
+that connected to release 1.0.0 is refused during the TLS handshake. The
+change does not affect an installation that serves the server over plain
+HTTP behind a reverse proxy, which is how the packaged configurations
+deploy the server.
+
+Before you upgrade, check that every client that connects to the server
+directly supports TLS 1.3, or place a reverse proxy in front of the
+server as described in
+[Direct TLS on the Server](tls-and-reverse-proxy.md#direct-tls-on-the-server).
+A reverse proxy that connects to the server over HTTPS must also offer
+TLS 1.3 to the server; nginx releases before 1.23.4 offer only TLS 1.2
+and earlier by default, so add the following directive alongside
+`proxy_pass` in those releases:
+
+```nginx
+proxy_ssl_protocols TLSv1.2 TLSv1.3;
+```
+
 ### Retired Alert Rule
 
 Release 2.0.0 retires the `table_bloat_ratio` alert rule. The upgrade

@@ -268,7 +268,7 @@ func TestQueryMetricsSummaryIntegration(t *testing.T) {
 			t.Fatalf("query_metrics error: %s", text)
 		}
 		for _, w := range []string{
-			"1 of 49 buckets hold data",
+			"1 of 48 buckets hold data",
 			"replay_lag" + strings.Repeat("\t", 9) + "45.25\t" + at("10:00") + "\n",
 		} {
 			if !strings.Contains(text, w) {

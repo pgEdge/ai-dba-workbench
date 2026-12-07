@@ -76,6 +76,19 @@ only means every execution failed (each logged at `Errorf`), records
 Unit tests for the verdict and the mixed-database cases live in
 `scheduler/probe_availability_verdict_test.go`.
 
+`shouldRecordAvailability` gates that row: a run whose `storeMetrics`
+returns an error (no datastore connection, or `probe.Store` failed), or
+in which no `probe.Execute` of a probe without an extension completed
+(`executed` from `executeProbeForServerWide` and
+`executeProbeForAllDatabases`; one database succeeding is enough, and
+`ErrExtensionNotInstalled` counts as completed), records nothing, so
+neither `last_collected` advances nor `is_available` flips. The alerter
+reads `last_collected` as the probe's data being current, and
+`probe_unavailable` fires on the first unavailable record, so do not
+record these as unavailable either. An `ExtensionProbe` whose every
+execution failed is still recorded as unavailable by the verdict.
+`scheduler/probe_availability_outcome_test.go` pins this.
+
 ## Database Enumeration
 
 `databaseListQuery` in `collector/src/scheduler/scheduler.go` filters

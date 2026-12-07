@@ -12,6 +12,19 @@ project adheres to
 
 ### Added
 
+- Add three built-in `connections` alert rules at info severity that
+  follow NSA's December 2026 post-quantum guidance:
+  `tls_hybrid_key_exchange_missing` reports a PostgreSQL 18 server whose
+  `ssl_groups` names no hybrid post-quantum group such as
+  `X25519MLKEM768`, or names one only with the optional `?` prefix;
+  `tls_min_protocol_below_1_3` reports a server whose
+  `ssl_min_protocol_version` is below TLS 1.3; and
+  `tls_hybrid_key_exchange_needs_upgrade` reports a PostgreSQL 17 or
+  earlier server, which cannot use hybrid key exchange. The first two
+  are enabled by default; `tls_hybrid_key_exchange_needs_upgrade` is
+  disabled by default, since only a major-version upgrade clears it.
+  All three stay quiet on servers with `ssl` off. (#950)
+
 - Add a top-level `make test-changed` target that runs `test-all` only
   in the sub-projects a branch changes, including those that depend on
   a changed shared package, collector schema, or example
@@ -111,6 +124,12 @@ project adheres to
   the call.
 
 ### Fixed
+
+- Stop recording a probe run as collected when its query fails or its
+  metrics fail to store. Every probe is affected: one that keeps
+  failing after it has collected once now raises `metric_staleness`
+  rather than staying silent, and a failed store no longer raises
+  `probe_unavailable` for a probe that needs an extension. (#950)
 
 - Wrap long identifiers, URLs and inline code in chat replies, error
   messages and system notices inside the message bubble rather than

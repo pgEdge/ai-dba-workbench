@@ -680,12 +680,13 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 	var connectionError bool
 	var connectionErrorMsg string
 	var extStatus extensionStatus
+	var executed bool
 	if probe.IsDatabaseScoped() {
 		// Execute probe for each database and collect metrics
-		allMetrics, databases, connectionError, connectionErrorMsg, extStatus = ps.executeProbeForAllDatabases(execCtx, probe, conn)
+		allMetrics, databases, connectionError, connectionErrorMsg, extStatus, executed = ps.executeProbeForAllDatabases(execCtx, probe, conn)
 	} else {
 		// Execute probe once for the connection
-		allMetrics, connectionError, connectionErrorMsg, extStatus = ps.executeProbeForServerWide(execCtx, probe, conn)
+		allMetrics, connectionError, connectionErrorMsg, extStatus, executed = ps.executeProbeForServerWide(execCtx, probe, conn)
 	}
 
 	// Check if we hit the timeout
@@ -705,13 +706,18 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 
 	// If we have metrics, store them all at once
 	metricsStored := 0
+	var storeErr error
 	if len(allMetrics) > 0 {
-		metricsStored = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
+		metricsStored, storeErr = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
 	}
 
 	// Log a single comprehensive message
 	duration := time.Since(startTime)
-	if metricsStored > 0 {
+	switch {
+	case storeErr != nil:
+		logger.Infof("Probe %s on %s completed in %.2fms (%d metrics collected, none stored)",
+			config.Name, conn.Name, float64(duration.Microseconds())/1000.0, len(allMetrics))
+	case metricsStored > 0:
 		if probe.IsDatabaseScoped() && len(databases) > 0 {
 			logger.Infof("Probe %s on %s in databases %v stored %d metrics in %.2fms",
 				config.Name, conn.Name, databases, metricsStored, float64(duration.Microseconds())/1000.0)
@@ -719,7 +725,7 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 			logger.Infof("Probe %s on %s stored %d metrics in %.2fms",
 				config.Name, conn.Name, metricsStored, float64(duration.Microseconds())/1000.0)
 		}
-	} else {
+	default:
 		logger.Infof("Probe %s on %s completed in %.2fms (no metrics collected)",
 			config.Name, conn.Name, float64(duration.Microseconds())/1000.0)
 	}
@@ -763,16 +769,46 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		}
 	}
 
-	// Record probe availability (skip if we already recorded a connection error)
-	if !connectionError {
-		var extName *string
-		if ep, ok := probe.(probes.ExtensionProbe); ok {
-			name := ep.GetExtensionName()
-			extName = &name
-		}
-
+	var extName *string
+	if ep, ok := probe.(probes.ExtensionProbe); ok {
+		name := ep.GetExtensionName()
+		extName = &name
+	}
+	if shouldRecordAvailability(connectionError, executed, storeErr, extName) {
 		available, reason := availabilityVerdict(metricsStored, extName, extStatus)
 		ps.recordAvailability(conn.ID, config.Name, extName, available, reason)
+	}
+}
+
+// shouldRecordAvailability decides whether a probe run that did not time
+// out is recorded in probe_availability at all, from whether it hit a
+// connection error, whether any execution of the probe completed (see
+// executeProbeForServerWide and executeProbeForAllDatabases), the error
+// from storing its metrics, and the extension the probe depends on (nil
+// when it depends on none).
+//
+// A connection error has already been recorded on the connection. For
+// the rest, recording a run as available advances
+// probe_availability.last_collected, which the alerter reads as "this
+// probe's data is current": the staleness check and the absence-driven
+// recoveries rely on it, and the pg_settings TLS flags read it as the
+// newest snapshot being re-confirmed. A run whose metrics could not be
+// stored, or in which no execution of a probe without an extension
+// completed, collected nothing current and so is not recorded. Nor is it
+// recorded as unavailable: probe_unavailable fires on the first such
+// record, and a failed store or query is more often a transient fault
+// than the probe going away for good. Leaving the row as it was lets the
+// staleness check report a failure that persists. An ExtensionProbe
+// whose every execution failed is still recorded, as unavailable, by
+// availabilityVerdict, which leaves last_collected alone.
+func shouldRecordAvailability(connectionError, executed bool, storeErr error, extName *string) bool {
+	switch {
+	case connectionError, storeErr != nil:
+		return false
+	case !executed && extName == nil:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -843,11 +879,14 @@ func isClosedPoolError(err error) bool {
 
 // executeProbeForAllDatabases executes a database-scoped probe for all
 // databases and returns all collected metrics, the database list, whether
-// the connection failed along with the message describing it, and what the
-// run learned about the probe's required extension. A probe that reads a
+// the connection failed along with the message describing it, what the
+// run learned about the probe's required extension, and whether the run
+// executed: true when the probe ran without error (or found its extension
+// missing) in at least one database, or the server had no database to
+// run it in, and false when every attempt failed. A probe that reads a
 // server-wide view (probes.ServerWideViewProbe) is executed only until one
 // database reports its extension present, default database first.
-func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, []string, bool, string, extensionStatus) {
+func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, []string, bool, string, extensionStatus, bool) {
 	config := probe.GetConfig()
 	var allMetrics []map[string]any
 	extStatus := extensionUnknown
@@ -860,17 +899,17 @@ func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe
 	// version and list the databases the probe should visit.
 	monitoredDB, pgVersion, databases, connFailed, errMsg, ok := ps.prepareDatabaseScopedProbe(ctx, config, conn)
 	if !ok {
-		return allMetrics, databases, connFailed, errMsg, extStatus
+		return allMetrics, databases, connFailed, errMsg, extStatus, false
 	}
 
 	// Execute the probe on the database the existing connection is already
 	// attached to, which also returns that connection to the pool.
-	defaultMetrics, currentDB, defaultStatus, ok := ps.executeProbeOnDefaultDatabase(
+	defaultMetrics, currentDB, defaultStatus, executed, ok := ps.executeProbeOnDefaultDatabase(
 		ctx, probe, conn, monitoredDB, databases, pgVersion)
 	extStatus = extStatus.merge(defaultStatus)
 	allMetrics = append(allMetrics, defaultMetrics...)
 	if !ok || (serverWideView && defaultStatus == extensionPresent) {
-		return allMetrics, databases, false, "", extStatus
+		return allMetrics, databases, false, "", extStatus, executed
 	}
 
 	// Execute probe for remaining databases (skip the one we already did)
@@ -886,15 +925,16 @@ func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe
 			break
 		}
 
-		metrics, status := ps.executeProbeOnDatabase(ctx, probe, conn, dbName, pgVersion)
+		metrics, status, dbExecuted := ps.executeProbeOnDatabase(ctx, probe, conn, dbName, pgVersion)
 		extStatus = extStatus.merge(status)
+		executed = executed || dbExecuted
 		allMetrics = append(allMetrics, metrics...)
 		if serverWideView && status == extensionPresent {
 			break
 		}
 	}
 
-	return allMetrics, databases, false, "", extStatus
+	return allMetrics, databases, false, "", extStatus, executed
 }
 
 // prepareDatabaseScopedProbe acquires a connection to a monitored server
@@ -970,9 +1010,11 @@ func (ps *ProbeScheduler) prepareDatabaseScopedProbe(ctx context.Context, config
 // connection may not match databases[0] (the sorted list), so
 // current_database() is queried to avoid labeling results with the wrong
 // name. It returns the metrics collected, the name of that database, what
-// the execution learned about the probe's required extension, and whether
-// the caller should carry on with the remaining databases.
-func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, monitoredDB *pgxpool.Conn, databases []string, pgVersion int) ([]map[string]any, string, extensionStatus, bool) {
+// the execution learned about the probe's required extension, whether the
+// execution completed (see executedOK; true when there is no database to
+// run in), and whether the caller should carry on with the remaining
+// databases.
+func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, monitoredDB *pgxpool.Conn, databases []string, pgVersion int) ([]map[string]any, string, extensionStatus, bool, bool) {
 	config := probe.GetConfig()
 	var allMetrics []map[string]any
 	var currentDB string
@@ -980,14 +1022,14 @@ func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, pro
 
 	if len(databases) == 0 {
 		ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
-		return allMetrics, currentDB, extStatus, true
+		return allMetrics, currentDB, extStatus, true, true
 	}
 
 	if err := monitoredDB.QueryRow(ctx, sqlmarker.Tag("SELECT current_database()")).Scan(&currentDB); err != nil {
 		ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
 		logger.Errorf("Error querying current_database() for probe %s on %s: %v",
 			config.Name, conn.Name, err)
-		return allMetrics, currentDB, extStatus, false
+		return allMetrics, currentDB, extStatus, false, false
 	}
 
 	// Execute probe on the current database using the existing connection
@@ -1012,16 +1054,23 @@ func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, pro
 	// Return the connection now that we're done with the default database
 	ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
 
-	return allMetrics, currentDB, extStatus, true
+	return allMetrics, currentDB, extStatus, executedOK(err), true
+}
+
+// executedOK reports whether one probe.Execute call completed: it
+// returned without error, or found the probe's extension missing, which
+// is a definite answer rather than a failure.
+func executedOK(err error) bool {
+	return err == nil || errors.Is(err, probes.ErrExtensionNotInstalled)
 }
 
 // executeProbeOnDatabase executes a database-scoped probe against one named
 // database on a monitored connection, acquiring and returning its own
-// connection, and reports the metrics collected along with what the
-// execution learned about the probe's required extension. Every failure is
-// logged and yields no metrics, so that the caller can move on to the next
-// database.
-func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, dbName string, pgVersion int) ([]map[string]any, extensionStatus) {
+// connection, and reports the metrics collected, what the execution
+// learned about the probe's required extension, and whether it completed
+// (see executedOK). Every failure is logged and yields no metrics, so that
+// the caller can move on to the next database.
+func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, dbName string, pgVersion int) ([]map[string]any, extensionStatus, bool) {
 	config := probe.GetConfig()
 	extStatus := extensionUnknown
 
@@ -1033,7 +1082,7 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		if isClosedPoolError(err) {
 			logger.Debugf("Skipping closed pool error for probe %s on %s/%s (another probe already reported the connection failure)",
 				config.Name, conn.Name, dbName)
-			return nil, extStatus
+			return nil, extStatus, false
 		}
 
 		if ctx.Err() != nil {
@@ -1043,7 +1092,7 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 			logger.Errorf("Error getting connection to %s/%s for probe %s: %v",
 				conn.Name, dbName, config.Name, err)
 		}
-		return nil, extStatus
+		return nil, extStatus, false
 	}
 
 	// Execute probe
@@ -1059,13 +1108,13 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		// this database, and the scheduler records that separately.
 		logger.Debugf("Probe %s skipped on %s/%s: %v",
 			config.Name, conn.Name, dbName, err)
-		return nil, extStatus
+		return nil, extStatus, true
 	}
 
 	if err != nil {
 		logger.Errorf("Error executing probe %s on database %s/%s: %v",
 			config.Name, conn.Name, dbName, err)
-		return nil, extStatus
+		return nil, extStatus, false
 	}
 
 	if len(metrics) > 0 {
@@ -1073,10 +1122,10 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		for j := range metrics {
 			metrics[j]["_database_name"] = dbName
 		}
-		return metrics, extStatus
+		return metrics, extStatus, true
 	}
 
-	return nil, extStatus
+	return nil, extStatus, true
 }
 
 // databaseListQuery lists the databases the collector should visit on a
@@ -1124,8 +1173,11 @@ func (ps *ProbeScheduler) getDatabaseList(ctx context.Context, conn *pgxpool.Con
 	return databases, nil
 }
 
-// executeProbeForServerWide executes a server-wide probe and returns collected metrics
-func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, bool, string, extensionStatus) {
+// executeProbeForServerWide executes a server-wide probe and returns the
+// collected metrics, whether the connection failed along with the message
+// describing it, what the run learned about the probe's required
+// extension, and whether the execution completed (see executedOK).
+func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, bool, string, extensionStatus, bool) {
 	config := probe.GetConfig()
 	var metrics []map[string]any
 	extStatus := extensionUnknown
@@ -1134,7 +1186,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 	if ctx.Err() != nil {
 		logger.Errorf("Error getting connection for probe %s on %s: context already canceled",
 			config.Name, conn.Name)
-		return metrics, false, "", extStatus
+		return metrics, false, "", extStatus, false
 	}
 
 	// Get connection to the monitored server
@@ -1147,7 +1199,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 		if isClosedPoolError(err) {
 			logger.Debugf("Skipping closed pool error for probe %s on %s (another probe already reported the connection failure)",
 				config.Name, conn.Name)
-			return metrics, false, "", extStatus
+			return metrics, false, "", extStatus, false
 		}
 
 		// Check if this was a timeout/cancellation
@@ -1159,7 +1211,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 				conn.Name, config.Name, err)
 		}
 		errMsg := fmt.Sprintf("connection error: %v", err)
-		return metrics, true, errMsg, extStatus
+		return metrics, true, errMsg, extStatus, false
 	}
 
 	// Detect and cache PostgreSQL version
@@ -1181,7 +1233,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 		// Not a failure: the extension is not installed on this server,
 		// and the scheduler records that separately.
 		logger.Debugf("Probe %s skipped on %s: %v", config.Name, conn.Name, err)
-		return nil, false, "", extStatus
+		return nil, false, "", extStatus, true
 	}
 
 	if err != nil {
@@ -1193,14 +1245,17 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 			logger.Errorf("Error executing probe %s on connection %s: %v",
 				config.Name, conn.Name, err)
 		}
-		return nil, false, "", extStatus
+		return nil, false, "", extStatus, false
 	}
 
-	return metrics, false, "", extStatus
+	return metrics, false, "", extStatus, true
 }
 
-// storeMetrics stores collected metrics to the datastore and returns the number of metrics stored
-func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) int {
+// storeMetrics stores collected metrics to the datastore and returns the
+// number of metrics stored. It returns an error, already logged, when no
+// datastore connection could be had or the probe's Store failed, so that
+// the caller can tell a failed store from a run with nothing to store.
+func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) (int, error) {
 	config := probe.GetConfig()
 
 	// Get datastore connection with configured timeout
@@ -1219,7 +1274,7 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 		} else {
 			logger.Errorf("Error getting datastore connection for probe %s: %v", config.Name, err)
 		}
-		return 0
+		return 0, fmt.Errorf("get datastore connection for probe %s: %w", config.Name, err)
 	}
 	defer ps.datastore.ReturnConnection(datastoreDB)
 
@@ -1227,10 +1282,10 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 	err = probe.Store(ctx, datastoreDB, connectionID, timestamp, metrics)
 	if err != nil {
 		logger.Errorf("Error storing metrics for probe %s: %v", config.Name, err)
-		return 0
+		return 0, fmt.Errorf("store metrics for probe %s: %w", config.Name, err)
 	}
 
-	return len(metrics)
+	return len(metrics), nil
 }
 
 // createProbe creates a probe instance based on the configuration

@@ -108,6 +108,12 @@ var metricSources = map[string]MetricSource{
 	"pg_replication_slots.retained_bytes": {
 		Query: []QuerySource{q("pg_replication_slots", "retained_bytes")}},
 	"pg_settings.max_connections": {Query: []QuerySource{q("pg_server_info", "max_connections")}},
+	"pg_settings.tls_hybrid_kex_missing": {
+		From: "pg_settings ssl, ssl_groups and server_version_num; 1 when PG 18 lacks a hybrid group"},
+	"pg_settings.tls_hybrid_kex_needs_upgrade": {
+		From: "pg_settings ssl and server_version_num; 1 when PG 17 or earlier"},
+	"pg_settings.tls_min_protocol_below_13": {
+		From: "pg_settings ssl and ssl_min_protocol_version; 1 when below TLSv1.3"},
 	"pg_stat_activity.blocked_count": {
 		From: "pg_stat_activity rows waiting on a lock"},
 	"pg_stat_activity.count": {Nearest: true,

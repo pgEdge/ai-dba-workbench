@@ -4316,6 +4316,47 @@ func (sm *SchemaManager) registerMigrations() {
 			return nil
 		},
 	})
+
+	// Migration #33: seed the TLS post-quantum built-in alert rules. See
+	// GitHub issue #950.
+	//
+	// Hybrid post-quantum key exchange protects TLS sessions recorded
+	// today from decryption by a future quantum computer. PostgreSQL 18
+	// offers it through ssl_groups (with OpenSSL 3.5 or later) and only
+	// over TLS 1.3, and PostgreSQL 17 and earlier cannot offer it at all,
+	// so three rules report the three ways a server can lack it. Each
+	// reads a flag the alerter derives from the newest pg_settings
+	// snapshot, which is 1 whilst the condition holds and 0 once it is
+	// fixed or when ssl is off, so the seeded "== 1" clears on its own.
+	// metric_unit is NULL because each value is a flag, matching the
+	// other boolean rules; severity is info because none of the three
+	// affects the server's operation today. The needs-upgrade rule is
+	// seeded disabled: only a major-version upgrade clears it, so enabled
+	// it would raise a standing alert on every PostgreSQL 17 or earlier
+	// server with ssl on, and operators opt in where they want one.
+	//
+	// ON CONFLICT (name) DO NOTHING preserves an operator's edits on an
+	// installation that already carries a rule of one of these names, in
+	// the same way as the seed in migration #16. The migration creates no
+	// objects, so it has nothing to describe with COMMENT ON.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     33,
+		Description: "Seed the TLS post-quantum built-in alert rules",
+		Up: func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `
+				INSERT INTO alert_rules (name, description, category, metric_name, metric_unit, default_operator, default_threshold, default_severity, default_enabled, required_extension, is_built_in)
+				VALUES
+					('tls_hybrid_key_exchange_missing', 'PostgreSQL 18 server''s ssl_groups names no hybrid post-quantum group; add X25519MLKEM768 without a ? prefix (needs OpenSSL 3.5 or later)', 'connections', 'pg_settings.tls_hybrid_kex_missing', NULL, '==', 1, 'info', TRUE, NULL, TRUE),
+					('tls_min_protocol_below_1_3', 'ssl_min_protocol_version is below TLSv1.3; hybrid post-quantum key exchange needs TLS 1.3', 'connections', 'pg_settings.tls_min_protocol_below_13', NULL, '==', 1, 'info', TRUE, NULL, TRUE),
+					('tls_hybrid_key_exchange_needs_upgrade', 'PostgreSQL 17 and earlier cannot use hybrid post-quantum key exchange; upgrade to PostgreSQL 18', 'connections', 'pg_settings.tls_hybrid_kex_needs_upgrade', NULL, '==', 1, 'info', FALSE, NULL, TRUE)
+				ON CONFLICT (name) DO NOTHING;
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to seed the TLS post-quantum alert rules: %w", err)
+			}
+			return nil
+		},
+	})
 }
 
 // statementTextUpdates holds, for each column that stores statement text,

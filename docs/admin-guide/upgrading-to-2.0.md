@@ -411,13 +411,26 @@ HTTP behind a reverse proxy, which is how the packaged configurations
 deploy the server.
 
 Before you upgrade, check that every client that connects to the server
-directly supports TLS 1.3, or place a reverse proxy in front of the
-server as described in
+directly supports TLS 1.3. For a client that does not, place a reverse
+proxy in front of the server, configured as described in
+[Operator Responsibilities](tls-and-reverse-proxy.md#operator-responsibilities),
+but replace the `ssl_protocols` directive in that example with the
+following directive so that the proxy also accepts TLS 1.2 from clients:
+
+```nginx
+ssl_protocols TLSv1.2 TLSv1.3;
+```
+
+Accepting TLS 1.2 gives up the stronger protocol and the post-quantum key
+exchange for those clients; see
 [Direct TLS on the Server](tls-and-reverse-proxy.md#direct-tls-on-the-server).
+
 A reverse proxy that connects to the server over HTTPS must also offer
-TLS 1.3 to the server; nginx releases before 1.23.4 offer only TLS 1.2
-and earlier by default, so add the following directive alongside
-`proxy_pass` in those releases:
+TLS 1.3 to the server, which needs nginx built against OpenSSL 1.1.1 or
+later; an nginx that uses an older library cannot connect to the server
+over HTTPS at all. nginx releases before 1.23.4 offer only TLS 1.2 and
+earlier to an upstream by default, so add the following directive
+alongside `proxy_pass` in those releases:
 
 ```nginx
 proxy_ssl_protocols TLSv1.2 TLSv1.3;

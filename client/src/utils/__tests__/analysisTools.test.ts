@@ -246,6 +246,29 @@ describe('TOOL_QUERY_DATABASE', () => {
 // ---------------------------------------------------------------------------
 
 describe('TOOL_QUERY_METRICS', () => {
+    const properties = TOOL_QUERY_METRICS.inputSchema.properties as Record<
+        string, Record<string, unknown>
+    >;
+
+    it('still requires only probe_name', () => {
+        expect(TOOL_QUERY_METRICS.inputSchema.required).toEqual(['probe_name']);
+    });
+
+    it('bounds buckets as the server does', () => {
+        expect(properties.buckets).toMatchObject({
+            type: 'integer', minimum: 1, maximum: 500,
+        });
+    });
+
+    it('declares the series switch', () => {
+        expect(properties.series).toMatchObject({ type: 'boolean' });
+    });
+
+    it('tells the model the summary usually answers alone', () => {
+        expect(TOOL_QUERY_METRICS.description).toContain('summary per metric');
+        expect(TOOL_QUERY_METRICS.description).toContain('metrics names the columns');
+    });
+
     it('points alert metric names at their query_metrics_source', () => {
         const metrics = TOOL_QUERY_METRICS.inputSchema.properties.metrics as {
             description: string;

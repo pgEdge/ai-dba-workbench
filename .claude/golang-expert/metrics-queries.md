@@ -251,8 +251,12 @@ a monitored server (`queryTimeout`, `listDatabasesTimeout`) stay fixed.
   `strconv.FormatFloat(v, 'f', -1, bitSize)` (plain decimal, shortest
   round-trip; NaN, `+Inf`, `-Inf` as before) and query_datastore still
   prints `1431655765` rather than `%v`'s `1.431655765e+09`; that applies
-  to every FormatValue caller (query_database, query_metrics, the API's
-  query results), so a float8 of 1e300 now prints all 301 digits. And an
+  to every FormatValue caller (query_database, the API's query results),
+  so a float8 of 1e300 now prints all 301 digits. query_metrics is the
+  exception: `roundedMetricValue` (`tools/query_metrics_summary.go`)
+  rounds floats and fractional numerics to six significant digits, still
+  without an exponent, and writes an interval as seconds, before falling
+  back to FormatValue. And an
   interval sum, computed as `sum(EXTRACT(EPOCH ...)::float8) * INTERVAL
   '1 second'`, carries the whole duration in the time field:
   `50:00:00.100003` where PostgreSQL's own `sum(interval)` printed
@@ -911,6 +915,14 @@ and the `query_metrics` MCP tool call the same validator, so there is one
 list. A test may no longer force a query to fail at execution by passing a
 nonsense aggregation, as it once did: use a pre-resolved
 `MetricFilters.DatabaseColumn` naming a column the table does not have.
+
+`BuildMetricsPeakQuery` is `BuildMetricsQuery` with each column's `max`
+per bucket appended, aliased `"peak:<col>"` (the colon cannot occur in a
+metric column), so `query_metrics` reads its `peak`/`peak_at` from the
+same scan as the aggregated buckets and splits the row with
+`splitPeakColumns`. It does not run a second query. `BuildMetricsQuery`
+and the REST handler's SQL are unchanged by it. The tool uses the plain
+builder when the aggregation is already `max`.
 
 Integration fixtures create tables under their own names
 (`pg_stat_all_tables_ts_test` and so on), which are not registered probes,

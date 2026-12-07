@@ -97,18 +97,45 @@ time-based aggregation into buckets.
 | `connection_id` | integer | Yes | - | The ID of the monitored connection. |
 | `time_start` | string | No | "1h" | The start time (ISO 8601 or relative: "1h", "24h", "7d"). |
 | `time_end` | string | No | "now" | The end time (ISO 8601 or "now"). |
-| `buckets` | integer | No | 150 | The number of time buckets (1-500). |
+| `buckets` | integer | No | scaled | The number of time buckets (1-500); see the following note. |
 | `metrics` | string | No | all | A comma-separated list of metric columns. |
+| `series` | boolean | No | see note | Whether to return the value in each bucket after the summary. |
 | `database_name` | string | No | - | A filter by database name. |
 | `schema_name` | string | No | - | A filter by schema name. |
 | `table_name` | string | No | - | A filter by table name. |
 | `aggregation` | string | No | "avg" | The aggregation method: avg, sum, min, max, last. |
 
-**Returns**: A TSV table with the following columns:
+When `buckets` is omitted, the tool uses at most 60
+buckets of a round width for the time range, such as 30
+minutes for 24 hours or 3 hours for 7 days, and never a
+width narrower than the probe's collection interval.
+When `series` is omitted, the tool returns the series if
+`metrics` is given or the probe has at most 8 metric
+columns.
 
-- `bucket_time` contains the start time of each bucket.
-- One column per requested metric contains the
-  aggregated values.
+**Returns**: A header line that gives the time range, the
+number and width of the buckets, and how many buckets
+hold data, followed by these parts:
+
+- A TSV summary with one row per metric; each row gives
+  the minimum, the maximum, the bucket in which each
+  occurred, the average, the last value, and the rise
+  (the largest change between consecutive buckets with
+  data) with its bucket. These figures describe the
+  bucket values, so a spike shorter than a bucket shows
+  diluted; unless `aggregation` is `max`, the row also
+  gives the peak (the highest single sample) and its
+  bucket.
+- When the series is returned, a TSV table with a
+  `bucket_time` column and one column per metric.
+- When the series is left out, a note that names how to
+  request the series.
+
+Values are rounded to six significant digits; integer
+values are returned whole, and interval values are
+returned as seconds. A time range in which no
+bucket holds data returns a message saying that no data
+was found.
 
 In the following example, the tool queries database
 statistics for the last 24 hours:
@@ -120,8 +147,7 @@ statistics for the last 24 hours:
         "probe_name": "pg_stat_database",
         "connection_id": 1,
         "time_start": "24h",
-        "metrics": "numbackends,xact_commit,xact_rollback",
-        "buckets": 100
+        "metrics": "numbackends,xact_commit,xact_rollback"
     }
 }
 ```

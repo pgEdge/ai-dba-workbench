@@ -282,6 +282,8 @@ func TestParseIntArg(t *testing.T) {
 }
 
 func TestFormatMetricValue(t *testing.T) {
+	var pointedValue any = int64(7)
+	var pointedNil any
 	tests := []struct {
 		name     string
 		input    any
@@ -293,6 +295,9 @@ func TestFormatMetricValue(t *testing.T) {
 		{"float decimal", float64(3.14159), "3.14159"},
 		{"int", 100, "100"},
 		{"string", "test", "test"},
+		{"pointer to value", &pointedValue, "7"},
+		{"pointer to nil", &pointedNil, ""},
+		{"nil pointer", (*any)(nil), ""},
 	}
 
 	for _, tt := range tests {

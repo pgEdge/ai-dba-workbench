@@ -23,17 +23,19 @@ import (
 // operator-edited rule of one of those names, and the migration's error
 // path.
 
-// v33Rules maps each seeded rule to the alerter metric it reads and a
-// phrase its description must contain.
+// v33Rules maps each seeded rule to the alerter metric it reads, a
+// phrase its description must contain, and whether it is enabled by
+// default.
 var v33Rules = []struct {
 	name, metric, phrase string
+	enabled              bool
 }{
 	{"tls_hybrid_key_exchange_missing", "pg_settings.tls_hybrid_kex_missing",
-		"X25519MLKEM768"},
+		"X25519MLKEM768", true},
 	{"tls_min_protocol_below_1_3", "pg_settings.tls_min_protocol_below_13",
-		"TLSv1.3"},
+		"TLSv1.3", true},
 	{"tls_hybrid_key_exchange_needs_upgrade", "pg_settings.tls_hybrid_kex_needs_upgrade",
-		"upgrade to PostgreSQL 18"},
+		"upgrade to PostgreSQL 18", false},
 }
 
 // migrationV33 returns the registered version 33 migration.
@@ -112,8 +114,8 @@ func TestMigrationV33_SeedsTLSRules(t *testing.T) {
 		if got.severity != "info" {
 			t.Errorf("%s: default_severity = %q, want info", want.name, got.severity)
 		}
-		if !got.enabled {
-			t.Errorf("%s: default_enabled = false, want true", want.name)
+		if got.enabled != want.enabled {
+			t.Errorf("%s: default_enabled = %v, want %v", want.name, got.enabled, want.enabled)
 		}
 		if got.extension != nil {
 			t.Errorf("%s: required_extension = %q, want NULL", want.name, *got.extension)

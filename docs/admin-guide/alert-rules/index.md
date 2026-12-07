@@ -186,9 +186,11 @@ The connections category includes three built-in rules that check each
 server's TLS configuration against NSA's December 2026 post-quantum guidance.
 The guidance recommends TLS 1.3 with a hybrid post-quantum key exchange such
 as `X25519MLKEM768`; a hybrid key exchange protects sessions recorded today
-from decryption by a future quantum computer. The rules are enabled by default
-at info severity, use the `==` operator with a threshold of 1, and have no
-extension requirement.
+from decryption by a future quantum computer. The rules use info severity, the
+`==` operator with a threshold of 1, and have no extension requirement. The
+`tls_hybrid_key_exchange_missing` and `tls_min_protocol_below_1_3` rules are
+enabled by default; the `tls_hybrid_key_exchange_needs_upgrade` rule is
+disabled by default.
 
 The following table shows the built-in connection security rules and the
 condition under which each metric reports 1:
@@ -213,11 +215,11 @@ removes that group, such as `DEFAULT:-X25519MLKEM768`, counts as having no
 hybrid group, and the rule reports it. OpenSSL applies the list in order, and a
 removal takes out only a group added before it, so the alerter does the same:
 `X25519MLKEM768:X25519:-X25519MLKEM768` has no hybrid group, whilst
-`-X25519MLKEM768:DEFAULT` keeps `X25519MLKEM768`. OpenSSL marks every group in that
-default list as optional, however, so an OpenSSL build without ML-KEM support
-accepts `DEFAULT` but offers only classical groups. Standard OpenSSL 3.5 builds
-include ML-KEM; on a custom or vendor build, confirm that ML-KEM is available
-before relying on `DEFAULT`, or list a hybrid group explicitly.
+`-X25519MLKEM768:DEFAULT` keeps `X25519MLKEM768`. OpenSSL marks every group in
+that default list as optional, however, so an OpenSSL build without ML-KEM
+support accepts `DEFAULT` but offers only classical groups. Standard OpenSSL
+3.5 builds include ML-KEM; on a custom or vendor build, confirm that ML-KEM is
+available before relying on `DEFAULT`, or list a hybrid group explicitly.
 
 A hybrid group listed with the OpenSSL `?` prefix, as in
 `?X25519MLKEM768:X25519`, does not count. OpenSSL ignores a `?` group that it
@@ -253,7 +255,10 @@ values, so the rules can clear even though the change has not taken effect.
 The `tls_hybrid_key_exchange_needs_upgrade` rule reports a server running
 PostgreSQL 17 or earlier. These releases configure key exchange through
 `ssl_ecdh_curve`, which accepts a single elliptic curve and cannot select a
-hybrid group. The only remedy is an upgrade to PostgreSQL 18.
+hybrid group. The only remedy is an upgrade to PostgreSQL 18, so the rule is
+disabled by default to avoid a standing alert on every older server; enable it
+globally or for the scopes where you want to track servers awaiting an
+upgrade.
 
 PostgreSQL shows the `ssl_groups` and `ssl_min_protocol_version` settings in
 `pg_settings` only to superusers and to roles with the `pg_read_all_settings`

@@ -1730,9 +1730,10 @@ that follow from that, most learned the hard way in #406 and #407:
   cutoff, or is named on the allowlist in
   `TestMetricRegistryLatestSQLFreshnessCutoff` with a reason
   (`pg_settings.max_connections` and the three `pg_settings.tls_*` flags
-  are the only entries, for the change-tracked reason above). Without a cutoff a metric keeps reporting the newest row
-  the table still holds, so an alert raised before the collector stopped
-  fires on days-old data until retention purges the partition; #407 found
+  are the only entries, for the change-tracked reason above). Without a
+  cutoff a metric keeps reporting the newest row the table still holds,
+  so an alert raised before the collector stopped fires on days-old data
+  until retention purges the partition; #407 found
   `pg_replication_slots.inactive_count` and `.max_retained_bytes` doing
   exactly that. Repeat the cutoff in every CTE that reads the partitioned
   table, not just the `latest` one, so the planner can prune.
@@ -1888,9 +1889,9 @@ conventions from that change hold across both:
   entries that have no historical query, and any entry gaining one must
   be removed from that list. All are excluded on purpose, with the
   reason for most in the Supported Metrics section of
-  `docs/developer-guide/alerter/anomaly-detection.md` (#490; the three
-  `pg_settings.tls_*` flags of #950 are not listed there yet), so adding
-  one is a design decision, not a gap to fill.
+  `docs/developer-guide/alerter/anomaly-detection.md` (#490; #950 added
+  the three `pg_settings.tls_*` flags there), so adding one is a design
+  decision, not a gap to fill.
   `pg_settings.max_connections` (a configuration value that exists for
   the `high_max_connections` threshold rule), the three
   `pg_settings.tls_*` flags and `pg_replication_slots.inactive_count` (a

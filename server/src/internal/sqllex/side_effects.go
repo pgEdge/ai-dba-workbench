@@ -31,9 +31,9 @@ import (
 // names older servers still use, and from the Spock 3.3, 4.0, 4.1, 5.0
 // and 6.0 install scripts, the pg_cron README, the pglogical 2
 // documentation and the pg_background README, with later additions from
-// the tablefunc and xml2 install scripts, the pgRouting, aws_s3, orafce,
-// pg_stat_monitor, pg_qualstats, pg_stat_kcache and pg_wait_sampling
-// documentation, and the Citus source. The match errs towards
+// the tablefunc, xml2 and pgTAP install scripts, the pgRouting, aws_s3,
+// orafce, pg_stat_monitor, pg_qualstats, pg_stat_kcache and
+// pg_wait_sampling documentation, and the Citus source. The match errs towards
 // calling a query a write: a false positive costs one confirmation
 // click, whereas a false negative runs the function without one.
 //
@@ -126,6 +126,21 @@ var sideEffectingFunctionFamilies = []struct {
 	{"xml2, which runs a query built from text", false, []string{
 		"xpath_table",
 	}},
+	// pgTAP's test functions run the query, or call the test functions,
+	// given to them as text, and cmp_ok pastes its operator argument into
+	// a query it runs. The underscore helpers are installed in the same
+	// schema, are callable directly, and run text passed to them. Taken
+	// from the pgTAP 1.3.4 install script.
+	{"pgTAP, which runs a query given as text", false, []string{
+		"lives_ok", "throws_ok", "throws_like", "throws_ilike",
+		"throws_matching", "throws_imatching",
+		"results_eq", "results_ne", "set_eq", "set_ne", "set_has",
+		"set_hasnt", "bag_eq", "bag_ne", "bag_has", "bag_hasnt",
+		"is_empty", "isnt_empty", "row_eq", "performs_ok",
+		"performs_within", "cmp_ok", "runtests", "do_tap",
+		"_temptable", "_relcomp", "_relne", "_docomp", "_do_ne",
+		"_runem", "_runner", "_time_trials", "_def_is",
+	}},
 	{"third-party statistics resets", false, []string{
 		"pg_stat_monitor_reset", "pg_qualstats_reset",
 		"pg_stat_kcache_reset", "pg_wait_sampling_reset_profile",
@@ -209,6 +224,13 @@ var sideEffectingFunctionPrefixes = []string{
 	"pgr_",            // pgRouting, whose functions run an edges_sql query
 	"run_command_on_", // Citus, which runs a command on other nodes
 }
+
+// The prefixes apply after a dot too (see CallsSideEffectingFunction),
+// so a qualified table or column such as public.crosstab_report or
+// r.pgr_id is taken for a call. That is deliberate: a one-argument
+// crosstab wrapper, or a pgRouting function such as
+// pgr_connectedComponents(edges_sql), runs its argument when called in
+// field-selection notation, and exact names would miss both.
 
 // sideEffectingSchemas are the schemas in which every function call is
 // taken as a write: those of the replication and job-scheduling

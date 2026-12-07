@@ -406,8 +406,10 @@ following properties:
   none of the objects it reads.
 - The role cannot execute any extension function that runs SQL given to
   it as text or that acts outside the current transaction, such as the
-  functions of the `dblink` and `tablefunc` extensions, the `pgr_*`
-  functions of pgRouting, or the `run_command_on_*` functions of Citus.
+  functions of the `dblink` and `tablefunc` extensions, the `xpath_table`
+  function of the `xml2` extension, the test functions of pgTAP, the
+  `pgr_*` functions of pgRouting, or the `run_command_on_*` functions of
+  Citus.
 - The role is not a superuser, and is not a member of
   `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`,
   `pg_execute_server_program`, or `pg_signal_backend`.
@@ -437,24 +439,24 @@ role receives through `PUBLIC` or through membership of another role, so
 check those grants as well. Before PostgreSQL 15, `PUBLIC` holds `CREATE`
 on the `public` schema by default.
 
-PostgreSQL grants `EXECUTE` on a new function to `PUBLIC` by default, and
-the `dblink` and `tablefunc` extensions install their functions that way.
-Revoking `EXECUTE` from the monitoring role alone therefore has no effect;
-revoke the privilege from `PUBLIC`, and grant the privilege back only to
-the roles that need it. Do not install these extensions on a monitored
-database that does not need them. The `tablefunc` extension is a trusted
-extension, so any role with `CREATE` on a database can install it; this is
-one reason the monitoring role must not hold `CREATE` on any database.
+PostgreSQL grants `EXECUTE` on a new function to `PUBLIC` by default, and the
+`dblink`, `tablefunc`, `xml2`, `pgtap`, and `pgrouting` extensions install
+their functions that way. Revoking `EXECUTE` from the monitoring role alone
+therefore has no effect; revoke the privilege from `PUBLIC`, and grant the
+privilege back only to the roles that need it. Do not install these extensions
+on a monitored database that does not need them. The `tablefunc` extension is a
+trusted extension, so any role with `CREATE` on a database can install it; this
+is one reason the monitoring role must not hold `CREATE` on any database.
 
-In the following example, a `DO` block revokes `EXECUTE` from `PUBLIC` on
-every function that belongs to the `dblink`, `tablefunc`, or `adminpack`
-extension in the current database. Run the block as a superuser; when a
-role that is not a superuser installs a trusted extension, the bootstrap
-superuser owns the extension's functions, so a `REVOKE` run by the
-installing role changes nothing and only raises a warning. Run the block
-in every database where any of these extensions is installed, and again
-after `ALTER EXTENSION ... UPDATE` or after you install one of them in
-another database:
+In the following example, a `DO` block revokes `EXECUTE` from `PUBLIC` on every
+function that belongs to the `dblink`, `tablefunc`, `xml2`, `pgtap`,
+`pgrouting`, or `adminpack` extension in the current database. Run the block as
+a superuser; when a role that is not a superuser installs a trusted extension,
+the bootstrap superuser owns the extension's functions, so a `REVOKE` run by
+the installing role changes nothing and only raises a warning. Run the block in
+every database where any of these extensions is installed, and again after
+`ALTER EXTENSION ... UPDATE` or after you install one of them in another
+database:
 
 ```sql
 DO $$
@@ -468,7 +470,8 @@ BEGIN
         WHERE d.classid = 'pg_proc'::regclass
           AND d.refclassid = 'pg_extension'::regclass
           AND d.deptype = 'e'
-          AND e.extname IN ('dblink', 'tablefunc', 'adminpack')
+          AND e.extname IN ('dblink', 'tablefunc', 'xml2', 'pgtap',
+                            'pgrouting', 'adminpack')
     LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn);
     END LOOP;
@@ -496,6 +499,7 @@ FROM pg_depend d
 JOIN pg_extension e ON e.oid = d.refobjid
 WHERE d.classid = 'pg_proc'::regclass
   AND d.deptype = 'e'
-  AND e.extname IN ('dblink', 'tablefunc', 'adminpack')
+  AND e.extname IN ('dblink', 'tablefunc', 'xml2', 'pgtap',
+                    'pgrouting', 'adminpack')
   AND has_function_privilege('workbench_monitor', d.objid, 'EXECUTE');
 ```

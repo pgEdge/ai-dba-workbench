@@ -57,29 +57,36 @@ do not copy either into another package.
   `namesThatAreNotCalls` skips a name before `(` that the grammar never
   calls: the name after `AS` (alias column list, type modifier) and a
   CTE name, tracked per parenthesis depth so that a list ends at the
-  first token a definition cannot hold there, which keeps
-  `WITH a AS (...) (SELECT 1) ORDER BY 1, nextval('s')` a write. A name
-  counts as a CTE name only when `[ (cols) ] AS [[NOT] MATERIALIZED] (`
-  follows it (`isCTEDefinitionAt`), and `AS` is not a WITH opener,
-  because `SELECT 1 AS with FROM t, pg_terminate_backend(1)` is a
-  column label followed by a call. The
-  function lists come from the
-  PostgreSQL, Spock, pg_cron, pglogical, pg_background and tablefunc
-  documentation. A database test checks the "core" family against
+  first token a definition cannot hold there, which keeps `WITH a AS
+  (...) (SELECT 1) ORDER BY 1, nextval('s')` a write. A name counts as a
+  CTE name only when `[ (cols) ] AS [[NOT] MATERIALIZED] (` follows it
+  (`isCTEDefinitionAt`), and `AS` is not a WITH opener, because `SELECT
+  1 AS with FROM t, pg_terminate_backend(1)` is a column label followed
+  by a call. The function lists come from the PostgreSQL, Spock,
+  pg_cron, pglogical, pg_background, tablefunc and pgTAP documentation
+  and install scripts. A database test checks the "core" family against
   `pg_proc`, skipping names in `coreFunctionMinVersion` that are newer
-  than the server under test; add an entry there for any core name
-  added after PostgreSQL 14. Any function that runs SQL given as text
-  must be listed, because `dblink_exec` inside the string commits
-  through its own session: `query_to_xml`, `ts_stat` and the like
-  (core), and tablefunc's `crosstab*` and `connectby*` (prefixes, so
-  user C wrappers such as `crosstab_float_3_cols` match), xml2's
-  `xpath_table`, pgRouting's `pgr_` and Citus's `run_command_on_`
-  (prefixes), and the `aws_s3` and orafce `dbms_sql` schemas (every
-  call qualified with them). Third-party statistics resets
-  (pg_stat_monitor, pg_qualstats, pg_stat_kcache, pg_wait_sampling)
-  are listed by name; non-core families are not checked against
-  `pg_proc`. `TestTablefunc_WritesThroughReadOnlyTransaction` proves the write
-  and the classification when tablefunc and dblink can be installed.
+  than the server under test; add an entry there for any core name added
+  after PostgreSQL 14. Any function that runs SQL given as text must be
+  listed, because `dblink_exec` inside the string commits through its
+  own session: `query_to_xml`, `ts_stat` and the like (core), and
+  tablefunc's `crosstab*` and `connectby*` (prefixes, so user C wrappers
+  such as `crosstab_float_3_cols` match), xml2's `xpath_table`, pgTAP's
+  test functions and underscore helpers that run text (by name, from the
+  1.3.4 install script; `cmp_ok` pastes its operator into `EXECUTE`),
+  pgRouting's `pgr_` and Citus's `run_command_on_` (prefixes), and the
+  `aws_s3` and orafce `dbms_sql` schemas (every call qualified with
+  them). Prefixes apply after a dot too, so `public.crosstab_report`
+  counts as a write: deliberate, since one-argument wrappers and `pgr_`
+  functions run their argument in field-selection notation. Third-party
+  statistics resets (pg_stat_monitor, pg_qualstats, pg_stat_kcache,
+  pg_wait_sampling) are listed by name. The `TestTablefunc_`,
+  `TestXml2_` and `TestPgTAP_WritesThroughReadOnlyTransaction` tests
+  check their family's names against `pg_proc` and prove the write and
+  the classification when the extension and dblink can be installed;
+  pgTAP always errors in a read-only transaction, after dblink has
+  written, so that test sets `mayBeRejected`. Other non-core families
+  are not checked against `pg_proc`.
 
 ## Prefixing EXPLAIN
 

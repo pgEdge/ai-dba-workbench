@@ -222,6 +222,55 @@ func TestCallsSideEffectingFunction(t *testing.T) {
 		// A qualified column whose name starts crosstab is read as a
 		// field-selected call: a refusal accepted to catch wrappers.
 		{"qualified column named like a wrapper", "SELECT r.crosstab_total FROM report r", true},
+		{"qualified table named like a wrapper", "SELECT * FROM public.crosstab_report", true},
+		{"qualified column named like pgRouting", "SELECT e.pgr_id FROM edges e", true},
+		{"one-argument pgRouting call in attribute notation",
+			"SELECT ('SELECT id, source, target, cost FROM edges').pgr_connectedcomponents", true},
+
+		// pgTAP runs the SQL, or the test functions, given to it as
+		// text, so a write can ride in on dblink_exec inside a string.
+		{"pgTAP lives_ok running dblink_exec",
+			"SELECT lives_ok($q$SELECT dblink_exec('dbname=x', 'CREATE TABLE t1(i int)')$q$)", true},
+		{"pgTAP cmp_ok pasting its operator",
+			"SELECT cmp_ok(1, $q$= 1 AND (dblink_exec('dbname=x', 'CREATE TABLE t2(i int)')) IS NOT NULL AND 1 =$q$, 1)", true},
+		{"pgTAP throws_ok", "SELECT throws_ok('SELECT 1')", true},
+		{"pgTAP throws_like", "SELECT throws_like('SELECT 1', '%x%')", true},
+		{"pgTAP throws_ilike", "SELECT throws_ilike('SELECT 1', '%x%')", true},
+		{"pgTAP throws_matching", "SELECT throws_matching('SELECT 1', 'x')", true},
+		{"pgTAP throws_imatching", "SELECT throws_imatching('SELECT 1', 'x')", true},
+		{"pgTAP results_eq", "SELECT results_eq('SELECT 1', 'SELECT 1')", true},
+		{"pgTAP results_ne", "SELECT results_ne('SELECT 1', 'SELECT 2')", true},
+		{"pgTAP set_eq", "SELECT set_eq('SELECT 1', ARRAY[1])", true},
+		{"pgTAP set_ne", "SELECT set_ne('SELECT 1', 'SELECT 2')", true},
+		{"pgTAP set_has", "SELECT set_has('SELECT 1', 'SELECT 1')", true},
+		{"pgTAP set_hasnt", "SELECT set_hasnt('SELECT 1', 'SELECT 2')", true},
+		{"pgTAP bag_eq", "SELECT bag_eq('SELECT 1', 'SELECT 1')", true},
+		{"pgTAP bag_ne", "SELECT bag_ne('SELECT 1', 'SELECT 2')", true},
+		{"pgTAP bag_has", "SELECT bag_has('SELECT 1', 'SELECT 1')", true},
+		{"pgTAP bag_hasnt", "SELECT bag_hasnt('SELECT 1', 'SELECT 2')", true},
+		{"pgTAP is_empty", "SELECT is_empty('SELECT 1 WHERE false')", true},
+		{"pgTAP isnt_empty", "SELECT isnt_empty('SELECT 1')", true},
+		{"pgTAP row_eq", "SELECT row_eq('SELECT 1', ROW(1))", true},
+		{"pgTAP performs_ok", "SELECT performs_ok('SELECT 1', 100)", true},
+		{"pgTAP performs_within", "SELECT performs_within('SELECT 1', 10, 5)", true},
+		{"pgTAP runtests", "SELECT * FROM runtests('pg_catalog', '^pg_reload_conf$')", true},
+		{"pgTAP do_tap", "SELECT * FROM do_tap('pg_catalog', '^pg_reload_conf$')", true},
+		{"pgTAP quoted and qualified", `SELECT "tap"."LIVES_OK"('SELECT 1')`, true},
+		{"pgTAP unicode escaped", `SELECT U&"lives\005fok"('SELECT 1')`, true},
+		{"pgTAP in attribute notation", "SELECT ('SELECT 1').is_empty", true},
+		{"pgTAP helper _temptable", "SELECT _temptable('SELECT 1', 'x')", true},
+		{"pgTAP helper _relcomp", "SELECT _relcomp('SELECT 1', 'SELECT 1', 'x', '')", true},
+		{"pgTAP helper _relne", "SELECT _relne('SELECT 1', 'SELECT 1', 'x', '')", true},
+		{"pgTAP helper _docomp", "SELECT _docomp('a', 'b', 'x', '')", true},
+		{"pgTAP helper _do_ne", "SELECT _do_ne('a', 'b', 'x', '')", true},
+		{"pgTAP helper _runem", "SELECT * FROM _runem(ARRAY['pg_reload_conf'], false)", true},
+		{"pgTAP helper _runner",
+			"SELECT * FROM _runner('{}', '{}', '{}', '{}', ARRAY['pg_reload_conf'])", true},
+		{"pgTAP helper _time_trials", "SELECT * FROM _time_trials('SELECT 1', 1, 1)", true},
+		{"pgTAP helper _def_is", "SELECT _def_is('1', 'int', 1, 'x')", true},
+		{"pgTAP ok runs no SQL", "SELECT ok(true)", false},
+		{"pgTAP is runs no SQL", "SELECT is(1, 1)", false},
+		{"pgTAP name in a string", "SELECT 'lives_ok(1)'", false},
 
 		// Field selection: PostgreSQL reads arg.func as func(arg).
 		{"field selection", "SELECT (0).pg_terminate_backend", true},
@@ -380,6 +429,11 @@ func TestIsSideEffectingFunctionName(t *testing.T) {
 		{"run_command_on_colocated_placements", true},
 		{"xpath_table", true},
 		{"xpath_nodeset", false},
+		{"lives_ok", true},
+		{"cmp_ok", true},
+		{"_relcomp", true},
+		{"ok", false},
+		{"lives_ok_extra", false},
 		{"pg_wait_sampling_reset_profile", true},
 		{"pg_wait_sampling_get_profile", false},
 		{"pg_stat_statements_reset", true},
@@ -607,64 +661,11 @@ func TestFieldSelection_NoCatalogNameMatches(t *testing.T) {
 // write. It skips when tablefunc or dblink cannot be installed, or
 // dblink cannot connect back to the test server.
 func TestTablefunc_WritesThroughReadOnlyTransaction(t *testing.T) {
-	conn := connectSideEffectTestDB(t)
-	ctx := context.Background()
+	env := setUpDblinkCanary(t, "tablefunc")
+	tf := env.extensionSchema
+	checkFamilyNamesExist(t, env.conn, "tablefunc", tf)
 
-	var available int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_available_extensions
-		WHERE name IN ('tablefunc', 'dblink')`).Scan(&available); err != nil {
-		t.Fatalf("failed to list available extensions: %v", err)
-	}
-	if available != 2 {
-		t.Skip("tablefunc or dblink is not available on the test server")
-	}
-
-	schema := fmt.Sprintf("ghsa_tablefunc_%d", time.Now().UnixNano())
-	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("failed to create schema: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = conn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-	})
-	tf := installTestExtension(t, conn, "tablefunc", schema)
-	dbl := installTestExtension(t, conn, "dblink", schema)
-	if _, err := conn.Exec(ctx, "CREATE TABLE "+schema+".canary (v int)"); err != nil {
-		t.Fatalf("failed to create canary table: %v", err)
-	}
-
-	// Every listed tablefunc name must exist, or it could never match.
-	checked := 0
-	for _, family := range sideEffectingFunctionFamilies {
-		if !strings.HasPrefix(family.family, "tablefunc") {
-			continue
-		}
-		for _, name := range family.names {
-			checked++
-			var exists bool
-			if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_proc
-				WHERE proname = $1 AND pronamespace = $2::regnamespace)`,
-				name, tf).Scan(&exists); err != nil {
-				t.Fatalf("failed to look up %q: %v", name, err)
-			}
-			if !exists {
-				t.Errorf("tablefunc function %q is not in pg_proc", name)
-			}
-		}
-	}
-	if checked == 0 {
-		t.Fatal("no tablefunc family is listed")
-	}
-
-	connStr := dblinkConnString(conn.Config())
-	if _, err := conn.Exec(ctx,
-		"SELECT * FROM "+dbl+".dblink($1, 'SELECT 1') AS t(a int)", connStr); err != nil {
-		t.Skipf("dblink cannot connect back to the test server: %v", err)
-	}
-
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	write := fmt.Sprintf("%s.dblink_exec(%s, %s)", dbl, quote(connStr),
-		quote("INSERT INTO "+schema+".canary VALUES (1)"))
-	source := fmt.Sprintf("$q$SELECT 'r'::text, 'c'::text, x FROM %s x$q$", write)
+	source := fmt.Sprintf("$q$SELECT 'r'::text, 'c'::text, x FROM %s x$q$", env.write)
 	// The subtests are named rather than titled with the statement,
 	// which holds the connection string and any password.
 	statements := []struct{ name, stmt string }{
@@ -677,35 +678,179 @@ func TestTablefunc_WritesThroughReadOnlyTransaction(t *testing.T) {
 		{"connectby table name", fmt.Sprintf(
 			"SELECT * FROM %s.connectby($q$(SELECT 'a'::text AS k, "+
 				"'b'::text AS p FROM %s x) s$q$, 'k', 'p', 'b', 0) "+
-				"AS t(k text, p text, lvl int)", tf, write)},
+				"AS t(k text, p text, lvl int)", tf, env.write)},
+	}
+	for _, tt := range statements {
+		env.assertWritesAndIsClassified(t, tt.name, tt.stmt)
+	}
+}
+
+// TestXml2_WritesThroughReadOnlyTransaction does the same for xml2's
+// xpath_table, which pastes its relation and criteria arguments into a
+// query it runs. It skips when xml2 or dblink cannot be installed, or
+// dblink cannot connect back to the test server.
+func TestXml2_WritesThroughReadOnlyTransaction(t *testing.T) {
+	env := setUpDblinkCanary(t, "xml2")
+	x := env.extensionSchema
+	checkFamilyNamesExist(t, env.conn, "xml2", x)
+
+	statements := []struct{ name, stmt string }{
+		{"xpath_table relation", fmt.Sprintf(
+			"SELECT * FROM %s.xpath_table('id', 'doc', $q$(SELECT 1 AS id, "+
+				"'<a>1</a>'::text AS doc FROM %s x) s$q$, '/a', 'true') "+
+				"AS t(id int, a text)", x, env.write)},
+		{"quoted xpath_table criteria", fmt.Sprintf(
+			`SELECT * FROM %s."xpath_table"('id', 'doc', `+
+				`$q$(SELECT 1 AS id, '<a>1</a>'::text AS doc) s$q$, '/a', `+
+				`$q$(SELECT count(*) FROM %s x) > 0$q$) AS t(id int, a text)`,
+			x, env.write)},
+	}
+	for _, tt := range statements {
+		env.assertWritesAndIsClassified(t, tt.name, tt.stmt)
+	}
+}
+
+// TestPgTAP_WritesThroughReadOnlyTransaction does the same for pgTAP,
+// whose test functions run the query they are given and whose cmp_ok
+// pastes its operator into a query it runs. pgTAP cannot record a
+// result in a read-only transaction, so each statement fails, but only
+// after dblink has committed its write. It skips when pgTAP or dblink
+// cannot be installed, or dblink cannot connect back to the test server.
+func TestPgTAP_WritesThroughReadOnlyTransaction(t *testing.T) {
+	env := setUpDblinkCanary(t, "pgtap")
+	env.mayBeRejected = true
+	checkFamilyNamesExist(t, env.conn, "pgTAP", env.extensionSchema)
+
+	statements := []struct{ name, stmt string }{
+		{"lives_ok", fmt.Sprintf(
+			"SELECT %s.lives_ok($q$SELECT %s$q$)", env.extensionSchema, env.write)},
+		{"cmp_ok operator", fmt.Sprintf(
+			"SELECT %s.cmp_ok(1, $q$= 1 AND (%s) IS NOT NULL AND 1 =$q$, 1)",
+			env.extensionSchema, env.write)},
+	}
+	for _, tt := range statements {
+		env.assertWritesAndIsClassified(t, tt.name, tt.stmt)
+	}
+}
+
+// dblinkCanary is a schema holding an extension under test, dblink and
+// a canary table, with write a dblink_exec call that inserts a row
+// into the canary through dblink's own session. mayBeRejected accepts
+// an error from a statement, which must still have written.
+type dblinkCanary struct {
+	conn            *pgx.Conn
+	schema          string
+	extensionSchema string
+	dblinkSchema    string
+	write           string
+	mayBeRejected   bool
+}
+
+// setUpDblinkCanary creates a schema holding extension, dblink and a
+// canary table, dropping it when the test ends. It skips the test when
+// either extension cannot be installed or dblink cannot connect back to
+// the test server.
+func setUpDblinkCanary(t *testing.T, extension string) dblinkCanary {
+	t.Helper()
+	conn := connectSideEffectTestDB(t)
+	ctx := context.Background()
+
+	var available int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_available_extensions
+		WHERE name IN ($1, 'dblink')`, extension).Scan(&available); err != nil {
+		t.Fatalf("failed to list available extensions: %v", err)
+	}
+	if available != 2 {
+		t.Skipf("%s or dblink is not available on the test server", extension)
 	}
 
-	for _, tt := range statements {
-		stmt := tt.stmt
-		t.Run(tt.name, func(t *testing.T) {
-			if !CallsSideEffectingFunctionUnderAnyReading(stmt) {
-				t.Error("no side-effecting call found")
-			}
-			before := countCanaryRows(t, conn, schema)
-			tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-			if err != nil {
-				t.Fatalf("failed to begin: %v", err)
-			}
-			// Field selection finds the function through search_path.
-			_, err = tx.Exec(ctx, "SET LOCAL search_path = "+tf+", "+dbl)
-			if err == nil {
-				_, err = tx.Conn().PgConn().Exec(ctx, stmt).ReadAll()
-			}
-			_ = tx.Rollback(ctx)
-			if err != nil {
-				t.Fatalf("PostgreSQL rejected the statement: %v", err)
-			}
-			if after := countCanaryRows(t, conn, schema); after <= before {
-				t.Errorf("expected a write through dblink, rows %d -> %d",
-					before, after)
-			}
-		})
+	schema := fmt.Sprintf("ghsa_%s_%d", extension, time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("failed to create schema: %v", err)
 	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+	})
+	env := dblinkCanary{
+		conn:            conn,
+		schema:          schema,
+		extensionSchema: installTestExtension(t, conn, extension, schema),
+		dblinkSchema:    installTestExtension(t, conn, "dblink", schema),
+	}
+	if _, err := conn.Exec(ctx, "CREATE TABLE "+schema+".canary (v int)"); err != nil {
+		t.Fatalf("failed to create canary table: %v", err)
+	}
+
+	connStr := dblinkConnString(conn.Config())
+	if _, err := conn.Exec(ctx, "SELECT * FROM "+env.dblinkSchema+
+		".dblink($1, 'SELECT 1') AS t(a int)", connStr); err != nil {
+		t.Skipf("dblink cannot connect back to the test server: %v", err)
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	env.write = fmt.Sprintf("%s.dblink_exec(%s, %s)", env.dblinkSchema,
+		quote(connStr), quote("INSERT INTO "+schema+".canary VALUES (1)"))
+	return env
+}
+
+// checkFamilyNamesExist checks that every name in the families whose
+// name starts with prefix is a function in the schema holding the
+// extension, since a name that does not exist could never match.
+func checkFamilyNamesExist(t *testing.T, conn *pgx.Conn, prefix, schema string) {
+	t.Helper()
+	checked := 0
+	for _, family := range sideEffectingFunctionFamilies {
+		if !strings.HasPrefix(family.family, prefix) {
+			continue
+		}
+		for _, name := range family.names {
+			checked++
+			var exists bool
+			if err := conn.QueryRow(context.Background(),
+				`SELECT EXISTS (SELECT 1 FROM pg_proc
+				WHERE proname = $1 AND pronamespace = $2::regnamespace)`,
+				name, schema).Scan(&exists); err != nil {
+				t.Fatalf("failed to look up %q: %v", name, err)
+			}
+			if !exists {
+				t.Errorf("%s function %q is not in pg_proc", prefix, name)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("no %s family is listed", prefix)
+	}
+}
+
+// assertWritesAndIsClassified runs stmt in a read-only transaction, in
+// a subtest called name, and checks both that it wrote to the canary
+// and that it is classified as calling a side-effecting function.
+func (env dblinkCanary) assertWritesAndIsClassified(t *testing.T, name, stmt string) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		ctx := context.Background()
+		if !CallsSideEffectingFunctionUnderAnyReading(stmt) {
+			t.Error("no side-effecting call found")
+		}
+		before := countCanaryRows(t, env.conn, env.schema)
+		tx, err := env.conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatalf("failed to begin: %v", err)
+		}
+		// Field selection finds the function through search_path.
+		_, err = tx.Exec(ctx, "SET LOCAL search_path = "+
+			env.extensionSchema+", "+env.dblinkSchema)
+		if err == nil {
+			_, err = tx.Conn().PgConn().Exec(ctx, stmt).ReadAll()
+		}
+		_ = tx.Rollback(ctx)
+		if err != nil && !env.mayBeRejected {
+			t.Fatalf("PostgreSQL rejected the statement: %v", err)
+		}
+		if after := countCanaryRows(t, env.conn, env.schema); after <= before {
+			t.Errorf("expected a write through dblink, rows %d -> %d",
+				before, after)
+		}
+	})
 }
 
 // installTestExtension returns the schema holding extension name,

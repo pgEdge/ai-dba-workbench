@@ -648,7 +648,11 @@ project adheres to
   [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
   `SECURITY.md` now explains that a way round the read-only checks is
   fixed as hardening, without a security advisory, unless it also gets
-  past correctly configured database privileges.
+  past correctly configured database privileges. Because PostgreSQL can
+  read `name.function` as a call to `function`, the checks also count as
+  a write any query that names a qualified table or column whose name
+  matches, or starts like, one of these functions; the `query_database`
+  tool refuses such a query.
 
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback

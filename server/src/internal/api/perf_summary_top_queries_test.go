@@ -66,7 +66,10 @@ CREATE TABLE metrics.pg_stat_activity (
     usename          text,
     client_addr      inet,
     client_hostname  text,
-    query_id         bigint
+    query_id         bigint,
+    -- Defaulted so that fixtures not concerned with backend types seed
+    -- client backends, which is what last_client attributes clients from.
+    backend_type     text        DEFAULT 'client backend'
 );
 
 CREATE TABLE metrics.pg_stat_database (
@@ -1301,8 +1304,9 @@ func TestTopQueries_NullQueryRowIsRetained(t *testing.T) {
 
 // seedLastClientKeyFixture seeds a snapshot in which one queryid was
 // observed running under two different (database, role) pairs, alongside a
-// backend that connected over a Unix-domain socket and a statement that was
-// never caught in flight. It returns the snapshot time and the two activity
+// backend that connected over a Unix-domain socket, a parallel worker that
+// must not be attributed as a client, and a statement that was never caught
+// in flight. It returns the snapshot time and the two activity
 // sample times.
 func seedLastClientKeyFixture(
 	t *testing.T,
@@ -1370,6 +1374,18 @@ func seedLastClientKeyFixture(
         ($1, $4, 100, 'alpha', 10, 'alice', NULL, NULL, 2002)`,
 		topQueriesConnID, latest, alphaSeen, localSeen, betaSeen,
 		alphaSeen.Add(-1*time.Minute))
+
+	// A parallel worker for 2001 sampled after the alpha client backend
+	// (issue #956). Workers report the leader's query_id, database and
+	// role but a NULL client_addr, so attributing from it would report
+	// "local" for a TCP client; last_client must skip it.
+	exec(`INSERT INTO metrics.pg_stat_activity
+        (connection_id, collected_at, datid, datname, usesysid, usename,
+         client_addr, client_hostname, query_id, backend_type)
+        VALUES
+        ($1, $2, 100, 'alpha', 10, 'alice', NULL, NULL, 2001,
+         'parallel worker')`,
+		topQueriesConnID, alphaSeen.Add(1*time.Minute))
 
 	return latest, alphaSeen, localSeen
 }

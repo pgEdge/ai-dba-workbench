@@ -125,6 +125,12 @@ project adheres to
 
 ### Fixed
 
+- Keep an active anomaly alert's description current. The alerter
+  already updated the alert's value and z-score while the anomaly
+  continued, but the description, which is what the alert panel shows
+  for an anomaly alert, kept quoting the value the alert was raised
+  with. (#958)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

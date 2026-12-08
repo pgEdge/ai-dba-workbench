@@ -941,8 +941,10 @@ recovery only and never produces a new candidate. Each scored value
 has one of the following effects on the alerts for its series:
 
 - a value outside the sensitivity band refreshes the alert's
-  `metric_value`, `anomaly_score` and `last_updated` columns, and
-  raises the severity when the new z-score warrants a higher one.
+  `metric_value`, `anomaly_score` and `last_updated` columns,
+  rewrites the description so that it quotes the new value and
+  z-score, and raises the severity when the new z-score warrants a
+  higher one.
 - a value inside the band adds one to the alert's consecutive
   in-band count, provided the sample is newer than the last one the
   count included.

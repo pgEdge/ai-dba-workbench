@@ -34,10 +34,13 @@ const (
 	// refreshAnomalyAlertSQL mirrors UpdateAlertValues, including
 	// discarding a cached AI analysis that was written for a different
 	// value, but leaves the threshold columns alone because an anomaly
-	// alert has none.
+	// alert has none. It also rewrites the description, which quotes the
+	// value and z-score and is all the client shows for an anomaly alert
+	// (issue #958).
 	refreshAnomalyAlertSQL = `
         UPDATE alerts
         SET metric_value = $2, anomaly_score = $3, severity = $4, last_updated = $5,
+            description = $6,
             ai_analysis = CASE WHEN metric_value IS DISTINCT FROM $2 THEN NULL ELSE ai_analysis END,
             ai_analysis_metric_value = CASE WHEN metric_value IS DISTINCT FROM $2 THEN NULL ELSE ai_analysis_metric_value END
         WHERE id = $1 AND alert_type = 'anomaly' AND status = 'active'
@@ -88,13 +91,13 @@ func (d *Datastore) ListActiveAnomalyAlerts(ctx context.Context) ([]*Alert, erro
 }
 
 // RefreshAnomalyAlert records the latest out-of-band Tier 1 evaluation on
-// an active anomaly alert: its metric value, z-score and severity, and
-// last_updated. It reports whether a row was updated, which is false when
-// the alert is no longer active.
+// an active anomaly alert: its metric value, z-score, severity and
+// description, and last_updated. It reports whether a row was updated,
+// which is false when the alert is no longer active.
 func (d *Datastore) RefreshAnomalyAlert(ctx context.Context, alertID int64,
-	metricValue, anomalyScore float64, severity string) (bool, error) {
+	metricValue, anomalyScore float64, severity, description string) (bool, error) {
 	tag, err := d.pool.Exec(ctx, refreshAnomalyAlertSQL,
-		alertID, metricValue, anomalyScore, severity, time.Now())
+		alertID, metricValue, anomalyScore, severity, time.Now(), description)
 	if err != nil {
 		return false, fmt.Errorf("failed to refresh anomaly alert %d: %w", alertID, err)
 	}

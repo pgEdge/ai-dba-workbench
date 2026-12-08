@@ -977,10 +977,8 @@ func (e *Engine) createAnomalyAlert(ctx context.Context, candidate *database.Ano
 	)
 
 	title := candidate.MetricName
-	description := fmt.Sprintf(
-		"Statistical anomaly detected for metric %s (value: %.4f, z-score: %.2f).",
-		candidate.MetricName, candidate.MetricValue, candidate.ZScore,
-	)
+	description := anomalyAlertDescription(candidate.MetricName,
+		candidate.MetricValue, candidate.ZScore)
 
 	alert := &database.Alert{
 		AlertType:      "anomaly",
@@ -1007,6 +1005,17 @@ func (e *Engine) createAnomalyAlert(ctx context.Context, candidate *database.Ano
 
 	// Queue alert notification for async processing
 	e.queueNotification(alert, database.NotificationTypeAlertFire)
+}
+
+// anomalyAlertDescription is the description of an anomaly alert. It
+// quotes the metric's value and z-score, so recovery rewrites it with
+// each out-of-band refresh rather than leaving the values the alert was
+// raised with.
+func anomalyAlertDescription(metricName string, value, zScore float64) string {
+	return fmt.Sprintf(
+		"Statistical anomaly detected for metric %s (value: %.4f, z-score: %.2f).",
+		metricName, value, zScore,
+	)
 }
 
 // candidateStdDevFloored reports whether a candidate's z-score was

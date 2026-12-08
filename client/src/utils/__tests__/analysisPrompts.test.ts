@@ -10,6 +10,7 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+    DIAGNOSIS_GUIDANCE,
     SQL_CODE_BLOCK_RULES,
     SQL_PLACEHOLDER_RULES,
 } from '../analysisPrompts';
@@ -183,5 +184,34 @@ describe('SQL_PLACEHOLDER_RULES', () => {
         expect(SQL_PLACEHOLDER_RULES).toContain(
             'NEVER suggest dropping indexes that implement PRIMARY KEY or UNIQUE constraints',
         );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// DIAGNOSIS_GUIDANCE (issue #959)
+// ---------------------------------------------------------------------------
+
+describe('DIAGNOSIS_GUIDANCE', () => {
+    it('checks query statistics before blaming connection load', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'check the query statistics BEFORE attributing the problem to connection load',
+        );
+        expect(DIAGNOSIS_GUIDANCE).toContain('probe_name "pg_stat_statements"');
+        expect(DIAGNOSIS_GUIDANCE).toContain('missing index');
+    });
+
+    it('limits recommendations to software present in the estate or pgEdge', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'Never name a third-party product',
+        );
+    });
+
+    it('requires units to match and the arithmetic to be shown for ratios', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('convert both to the same unit');
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            '13,900 ms / 0.608 ms, about 22,900 times faster',
+        );
+        // The worked example must itself be right.
+        expect(Math.round(13900 / 0.608 / 100) * 100).toBe(22900);
     });
 });

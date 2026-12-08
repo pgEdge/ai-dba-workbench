@@ -451,3 +451,23 @@ func TestSystemPromptRestartGuidance(t *testing.T) {
 		t.Error("SystemPrompt should forbid ever suggesting pgwatch commands")
 	}
 }
+
+// TestSystemPromptDiagnosisGuidance guards the guidance added for issue
+// #959: Ellie blamed a missing index on connection-pool exhaustion,
+// recommended a third-party pooler not present in the estate and called a
+// 13.9 s to 0.608 ms improvement "23x faster". The web client carries the
+// same text as DIAGNOSIS_GUIDANCE in client/src/utils/analysisPrompts.ts.
+func TestSystemPromptDiagnosisGuidance(t *testing.T) {
+	for _, want := range []string{
+		"check the query statistics BEFORE attributing the problem to connection load",
+		`probe_name "pg_stat_statements"`,
+		"missing index",
+		"Never name a third-party product",
+		"convert both to the same unit",
+		"13,900 ms / 0.608 ms, about 22,900 times faster",
+	} {
+		if !strings.Contains(SystemPrompt, want) {
+			t.Errorf("SystemPrompt should contain %q", want)
+		}
+	}
+}

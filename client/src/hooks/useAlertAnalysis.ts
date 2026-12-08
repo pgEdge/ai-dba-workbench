@@ -14,7 +14,7 @@ import { apiGet, apiPut } from '../utils/apiClient';
 import { formatConnectionContext } from '../utils/connectionContext';
 import { getKnowledgebaseTool, type AnalysisTool } from '../utils/mcpTools';
 import { ALERT_ANALYSIS_TOOLS } from '../utils/analysisTools';
-import { SQL_CODE_BLOCK_RULES } from '../utils/analysisPrompts';
+import { DIAGNOSIS_GUIDANCE, SQL_CODE_BLOCK_RULES } from '../utils/analysisPrompts';
 import { runAgenticLoop } from '../utils/agenticLoop';
 import { createSqlValidator } from '../utils/sqlValidation';
 import { fetchTimelineEventsCentered } from '../utils/timelineEvents';
@@ -64,6 +64,7 @@ Your task is to:
 3. If timeline events are provided, check for correlations (config changes, restarts, other alerts, extension changes) that may explain the alert
 4. Provide actionable remediation recommendations
 5. Suggest threshold tuning if appropriate
+${DIAGNOSIS_GUIDANCE}
 
 Structure your response as:
 

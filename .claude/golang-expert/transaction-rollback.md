@@ -70,8 +70,20 @@ is the only user; it wraps `pgConn.Exec(ctx, sql).Close()`.
 
 `tools.BeginReadOnlyTx`, which `query_database`, `execute_explain`,
 `count_rows`, `test_query` and `query_datastore` use to run SQL, has no
-commit: its cleanup always ends the transaction with `rollback.Tx`, so
+commit: it starts the transaction with `database.BeginRollbackOnlyTx`
+and its cleanup always ends it with `database.EndRollbackOnlyTx`, so
 nothing a statement creates in it persists. Do not add a commit to it.
+
+`BeginRollbackOnlyTx` (`server/src/internal/database/tagged_tx.go`)
+exists because pgx's `Tx.Rollback` sends a fixed, untagged `rollback`
+that Top Queries cannot hide (issue #960). It sets
+`pgx.TxOptions.CommitQuery` to a tagged `ROLLBACK`, so even a
+`tx.Commit` rolls back and returns `pgx.ErrTxCommitRollback`;
+`EndRollbackOnlyTx` calls `Commit` on `rollback.Context`, treats that
+error as success, and reports an error if the commit really committed.
+`validateStatements` in `server/src/internal/api/query_handlers.go`
+uses the same pair. `rollback.Simple` and `rollback.ToSavepoint` send
+their statements through `sqlmarker.Tag` for the same reason.
 
 The statements inside the transaction keep using the request-derived
 `ctx`; only the rollback changes. Rollbacks that take no context (the

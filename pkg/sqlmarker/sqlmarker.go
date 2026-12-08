@@ -24,7 +24,10 @@
 // Not every tagged statement runs against the datastore: the collector
 // also tags the statements it runs against monitored servers outside a
 // probe's main query, such as its database list, version and
-// capability checks, whose result shape WrapQuery would change.
+// capability checks, whose result shape WrapQuery would change. The
+// server tags the transaction control, savepoint and EXPLAIN statements
+// it sends to monitored servers around the query tool's and Ask Ellie's
+// work, but not the statements it runs there on the user's behalf.
 package sqlmarker
 
 import "strings"

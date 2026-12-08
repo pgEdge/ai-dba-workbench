@@ -127,6 +127,27 @@ them individually would guarantee the next addition went untagged.
 that the tagging can be asserted with a fake, without a database. The
 alerter has no source scanner.
 
+## The Server's Statements Against Monitored Databases
+
+The server tags the statements it composes around the query tool's
+Run and Validate actions and Ask Ellie's database tools (issue #960):
+`BEGIN`, `COMMIT` and `ROLLBACK` (through `database.BeginTaggedTx`,
+`BeginRollbackOnlyTx` and the `TaggedBegin`, `TaggedCommit` and
+`TaggedRollback` strings in `server/src/internal/database/tagged_tx.go`),
+`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, the
+savepoint statements, and the `EXPLAIN` commands built by
+`test_query`, `execute_explain` and validation. The client's Query
+Plan panel puts the marker after `EXPLAIN` itself
+(`WORKBENCH_SQL_MARKER` in `client/src/hooks/useQueryPlan.ts`). The
+statements Run and Ellie execute for the user are deliberately left
+untagged, since they are the user's workload.
+
+`pg_stat_statements` gives every `BEGIN`, every `COMMIT` and every
+`ROLLBACK` from one role in one database a single shared `queryid`
+whatever its text, and keeps the first text seen; `BEGIN READ ONLY`
+differs from `BEGIN`. Those three rows are hidden only where the
+Workbench's tagged form was recorded first for that role and database.
+
 ## Still Untagged
 
 These classes of Workbench traffic remain untagged and therefore still

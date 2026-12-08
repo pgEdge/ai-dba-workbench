@@ -443,6 +443,18 @@ collector's `BEGIN` and `COMMIT` statements, and the schema and ColdFront checks
 that the collector runs once at startup carry no marker, so those statements
 stay in the list, under the datastore database, with the toggle on.
 
+The toggle also hides the statements that the server sends to a monitored
+database around the query tool's `Run` and `Validate` actions, the query plan
+panel, and Ask Ellie's database tools: the `BEGIN`, `COMMIT`, and `ROLLBACK`
+statements that wrap them, `SET TRANSACTION READ ONLY`, `SET LOCAL
+statement_timeout`, the savepoint statements, and the `EXPLAIN` commands that
+produce query plans. The statements that you or Ask Ellie run stay in the
+list. `pg_stat_statements` records every `BEGIN`, every `COMMIT`, and every
+`ROLLBACK` that one role runs in one database as a single entry, and keeps the
+text of the first one that it saw; the toggle hides those three entries only
+when the Workbench's statement was the first, which is the usual case when the
+Workbench connects with a role of its own.
+
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a
 statement by its parse tree, which ignores comments, so a statement recorded

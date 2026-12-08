@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/rollback"
 	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
@@ -156,6 +157,11 @@ func TestTaggedTransactionControl(t *testing.T) {
 			if err != nil {
 				t.Fatalf("begin: %v", err)
 			}
+			// Release the connection if the test stops early, before
+			// pool.Close waits for it; after tt.end this is a no-op.
+			t.Cleanup(func() {
+				_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+			})
 			const create = "CREATE TEMP TABLE t960 (id int)"
 			if _, err := tx.Exec(ctx, create); err != nil {
 				t.Fatalf("create temporary table: %v", err)

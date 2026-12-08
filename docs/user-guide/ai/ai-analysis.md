@@ -172,7 +172,9 @@ statement (`CREATE INDEX`, `REINDEX`, `VACUUM`, `ANALYZE`, `CLUSTER` or
 `REFRESH MATERIALIZED VIEW`) has four minutes, because these statements can
 take minutes on a large table. When the limit passes, the system cancels the
 running statement and reports that the query timed out; run longer maintenance
-from `psql` instead.
+from `psql` instead. A reverse proxy in front of the server must allow
+`/api/` requests at least as long; the nginx configurations that ship with the
+Workbench set `proxy_read_timeout` to 300 seconds.
 
 A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` statement that fails or
 is cancelled leaves its new index behind, marked `INVALID`; queries do not use

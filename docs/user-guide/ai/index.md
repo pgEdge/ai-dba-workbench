@@ -187,10 +187,13 @@ The query detail view displays an AI Overview panel below the query text when
 the server has a configured LLM provider. The panel provides a brief plain-text
 summary of the query's performance characteristics in two to three sentences,
 assessing whether the query appears healthy or has potential performance
-issues. A refresh button regenerates the summary on demand, and a relative
-timestamp shows when the Workbench last generated it. The Workbench caches
-these summaries for 30 minutes, and the panel hides when the server has no
-configured LLM provider.
+issues. The Workbench includes the statement's estimated `EXPLAIN` plan in the
+request, so that any index advice reflects the indexes the query already uses;
+when PostgreSQL cannot explain the statement, the model is told not to
+recommend new indexes. A refresh button regenerates the summary on demand, and
+a relative timestamp shows when the Workbench last generated it. The Workbench
+caches these summaries for 30 minutes, and the panel hides when the server has
+no configured LLM provider.
 
 ![Reviewing the AI Overview of a query](../../images/query_ai_overview.png)
 

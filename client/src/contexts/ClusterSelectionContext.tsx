@@ -107,14 +107,33 @@ export const ClusterSelectionProvider = ({ children }: ClusterSelectionProviderP
         }
     }, [user]);
 
+    // Refs for reading current selection without adding as
+    // effect dependencies.
+    const selectedClusterRef = useRef(selectedCluster);
+    const selectedServerRef = useRef(selectedServer);
+    const selectionTypeRef = useRef(selectionType);
+    selectedClusterRef.current = selectedCluster;
+    selectedServerRef.current = selectedServer;
+    selectionTypeRef.current = selectionType;
+
+    // Whether this login's selection has been restored from the
+    // server's current connection; see fetchCurrentConnection.
+    const restoreStartedRef = useRef(false);
+
     /**
-     * Get the current connection from the server on initial load
+     * Restore the selection from the server's current connection on
+     * initial load. It runs once per login, not on every cluster data
+     * refresh, and never replaces a selection the user has made since:
+     * choosing a cluster or the estate leaves the current connection
+     * set, so restoring it on a refresh would select that server again
+     * (issue #957).
      */
     const fetchCurrentConnection = useCallback(async (): Promise<void> => {
         if (!user) {return;}
 
         try {
             const data = await apiGet<CurrentConnection>('/api/v1/connections/current');
+            if (selectionTypeRef.current !== null) {return;}
             setCurrentConnection(data);
             // Find and set the selected server from cluster data
             for (const group of clusterData) {
@@ -139,24 +158,17 @@ export const ClusterSelectionProvider = ({ children }: ClusterSelectionProviderP
             setSelectedCluster(null);
             setSelectionType(null);
             setCurrentConnection(null);
+            restoreStartedRef.current = false;
         }
     }, [user]);
 
-    // Fetch current connection after cluster data is loaded
+    // Restore the current connection once cluster data has loaded
     useEffect(() => {
-        if (clusterData.length > 0) {
+        if (user && clusterData.length > 0 && !restoreStartedRef.current) {
+            restoreStartedRef.current = true;
             void fetchCurrentConnection();
         }
-    }, [clusterData, fetchCurrentConnection]);
-
-    // Refs for reading current selection without adding as
-    // effect dependencies.
-    const selectedClusterRef = useRef(selectedCluster);
-    const selectedServerRef = useRef(selectedServer);
-    const selectionTypeRef = useRef(selectionType);
-    selectedClusterRef.current = selectedCluster;
-    selectedServerRef.current = selectedServer;
-    selectionTypeRef.current = selectionType;
+    }, [user, clusterData, fetchCurrentConnection]);
 
     // Re-sync selected cluster and server with fresh clusterData
     // references when cluster data refreshes (e.g. after rename).

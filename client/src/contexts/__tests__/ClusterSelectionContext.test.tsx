@@ -240,6 +240,81 @@ describe('ClusterSelectionContext', () => {
             await waitFor(() => { expect(mockApiGet).toHaveBeenCalled(); });
             expect(result.current.selectedServer).toBeNull();
         });
+
+        // A refresh that changes only alert counts replaces clusterData
+        // (issue #957), and must not select the server again.
+        it('keeps the estate selected when cluster data refreshes', async () => {
+            mockApiGet.mockResolvedValue({ connection_id: 1 });
+            mockClusterData = baseData;
+
+            const { result, rerender } = renderHook(() => useClusterSelection(), { wrapper });
+
+            await waitFor(() => {
+                expect(result.current.selectedServer?.id).toBe(1);
+            });
+
+            act(() => {
+                result.current.selectEstate();
+            });
+
+            mockClusterData = [{
+                id: 'group-1',
+                name: 'prod',
+                clusters: [{
+                    ...cluster1,
+                    servers: [{ ...server1, active_alert_count: 2 }, server2],
+                }],
+            }];
+            rerender();
+
+            expect(mockApiGet).toHaveBeenCalledTimes(1);
+            expect(result.current.selectionType).toBe('estate');
+            expect(result.current.selectedServer).toBeNull();
+        });
+
+        it('does not override a selection made while the restore is pending', async () => {
+            let resolveCurrent: (value: unknown) => void = () => {};
+            mockApiGet.mockReturnValueOnce(new Promise(resolve => { resolveCurrent = resolve; }));
+            mockClusterData = baseData;
+
+            const { result } = renderHook(() => useClusterSelection(), { wrapper });
+
+            await waitFor(() => { expect(mockApiGet).toHaveBeenCalled(); });
+            act(() => {
+                result.current.selectCluster(cluster1);
+            });
+            await act(async () => {
+                resolveCurrent({ connection_id: 1 });
+                await Promise.resolve();
+            });
+
+            expect(result.current.selectionType).toBe('cluster');
+            expect(result.current.selectedServer).toBeNull();
+            expect(result.current.currentConnection).toBeNull();
+        });
+
+        it('restores the selection again after logging back in', async () => {
+            mockApiGet.mockResolvedValue({ connection_id: 1 });
+            mockClusterData = baseData;
+
+            const { result, rerender } = renderHook(() => useClusterSelection(), { wrapper });
+            await waitFor(() => {
+                expect(result.current.selectedServer?.id).toBe(1);
+            });
+
+            mockUser = null;
+            rerender();
+            await waitFor(() => { expect(result.current.selectionType).toBeNull(); });
+
+            mockUser = { username: 'testuser' };
+            mockClusterData = [...baseData];
+            rerender();
+
+            await waitFor(() => {
+                expect(result.current.selectedServer?.id).toBe(1);
+            });
+            expect(mockApiGet).toHaveBeenCalledTimes(2);
+        });
     });
 
     describe('user logout resets selection', () => {

@@ -191,6 +191,9 @@ server {
             $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto
             $scheme;
+
+        # Allow maintenance SQL run from Ask Ellie up to four minutes
+        proxy_read_timeout 300s;
     }
 
     location /mcp/ {

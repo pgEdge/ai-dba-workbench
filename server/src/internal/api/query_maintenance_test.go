@@ -233,7 +233,7 @@ func TestExecuteQuery_FailedConcurrentIndexBuildReportsInvalidIndex(t *testing.T
 	defer cleanup()
 
 	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
-	const index = "issue955_dup_idx"
+	const index = "public.issue955_dup_idx"
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS issue955_dup;
 		CREATE TABLE issue955_dup (c int);
@@ -277,7 +277,7 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 	}
 	defer setup.Close()
 
-	const index = "issue955_wait_idx"
+	const index = "public.issue955_wait_idx"
 	if _, err := setup.Exec(ctx, `DROP TABLE IF EXISTS issue955_wait;
 		CREATE TABLE issue955_wait (c int)`); err != nil {
 		t.Fatalf("create table: %v", err)
@@ -321,5 +321,122 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 	}
 	if pgConn.IsClosed() {
 		t.Error("the connection was closed rather than the statement canceled")
+	}
+}
+
+// TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress reads the
+// catalog with the search_path set to the schema of a failed concurrent
+// index build, where an unqualified name could match a different index
+// once the path changes, and whilst another session's concurrent build
+// is still waiting: the failed index must come back qualified by its
+// schema, and the index still being built must not come back at all,
+// although it is INVALID until its build finishes.
+func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
+	if os.Getenv("SKIP_DB_TESTS") != "" {
+		t.Skip("Skipping database test (SKIP_DB_TESTS is set)")
+	}
+	connStr := os.Getenv("TEST_AI_WORKBENCH_SERVER")
+	if connStr == "" {
+		t.Skip("TEST_AI_WORKBENCH_SERVER not set, skipping database test")
+	}
+	ctx := context.Background()
+	setup, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer setup.Close()
+
+	if _, err := setup.Exec(ctx, `DROP SCHEMA IF EXISTS issue955_s CASCADE;
+		CREATE SCHEMA issue955_s;
+		CREATE TABLE issue955_s.issue955_sdup (c int);
+		INSERT INTO issue955_s.issue955_sdup VALUES (1), (1);
+		CREATE TABLE issue955_s.issue955_busy (c int)`); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	defer func() {
+		_, _ = setup.Exec(ctx, "DROP SCHEMA IF EXISTS issue955_s CASCADE")
+	}()
+	if _, err := setup.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY `+
+		`issue955_sdup_idx ON issue955_s.issue955_sdup (c)`); err == nil {
+		t.Fatal("unique index build over duplicates succeeded")
+	}
+
+	// Hold the second build at its wait for older transactions.
+	holder, err := setup.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }()
+	if _, err := holder.Exec(ctx,
+		"INSERT INTO issue955_s.issue955_busy VALUES (1)"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	built := make(chan error, 1)
+	go func() {
+		_, err := setup.Exec(ctx, `CREATE INDEX CONCURRENTLY `+
+			`issue955_busy_idx ON issue955_s.issue955_busy (c)`)
+		built <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting bool
+		if err := setup.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+
+			`FROM pg_catalog.pg_stat_progress_create_index p `+
+			`JOIN pg_catalog.pg_index i ON i.indexrelid = p.index_relid `+
+			`WHERE p.index_relid = 'issue955_s.issue955_busy_idx'::regclass `+
+			`AND NOT i.indisvalid)`).Scan(&waiting); err == nil && waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second index build never started waiting")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pool, err := openQueryPool(ctx, connStr, "issue-955-test", nil)
+	if err != nil {
+		t.Fatalf("openQueryPool: %v", err)
+	}
+	defer pool.Close()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "SET search_path = issue955_s"); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+
+	indexes, err := listInvalidIndexes(conn.Conn().PgConn())(ctx)
+	if err != nil {
+		t.Fatalf("listInvalidIndexes: %v", err)
+	}
+	var names []string
+	for _, name := range indexes {
+		names = append(names, name)
+	}
+	found := false
+	for _, name := range names {
+		switch {
+		case name == "issue955_s.issue955_sdup_idx":
+			found = true
+		case strings.Contains(name, "issue955_busy_idx"):
+			t.Errorf("listed the index still being built: %v", names)
+		}
+	}
+	if !found {
+		t.Errorf("issue955_s.issue955_sdup_idx not listed: %v", names)
+	}
+
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	select {
+	case err := <-built:
+		if err != nil {
+			t.Errorf("second index build: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("the second index build did not finish")
 	}
 }

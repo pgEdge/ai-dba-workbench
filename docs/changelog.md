@@ -131,6 +131,12 @@ project adheres to
   for an anomaly alert, kept quoting the value the alert was raised
   with. (#958)
 
+- Count a server whose alerts fired after the page loaded as a warning
+  in the status cards, the Health Overview chart and the estate
+  cluster cards. The client ignored a topology refresh in which only
+  the alert counts had changed, so these kept showing the server as
+  OK whilst the Active Alerts list showed its alerts. (#957)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

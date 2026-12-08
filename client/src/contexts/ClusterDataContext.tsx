@@ -37,6 +37,8 @@ export interface ClusterServer {
     spock_version?: string;
     connection_error?: string;
     membership_source?: string;
+    /** Active alerts on the server, from GET /api/v1/clusters. */
+    active_alert_count?: number;
     children?: ClusterServer[];
     relationships?: Array<{
         target_server_id: number;

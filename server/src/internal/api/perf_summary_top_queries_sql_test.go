@@ -32,9 +32,9 @@ func testTopQueriesWindow() metrics.TimeWindow {
 
 // topQueriesCTEHead is the invariant leading part of the generated CTE, in
 // whitespace-normalised form: everything from the WITH keyword up to and
-// including last_client's query_id IS NOT NULL predicate. The optional
-// queryid predicate inside last_client follows it, then
-// topQueriesCTEBody, then the optional sample filters, and
+// including last_client's query_id IS NOT NULL and backend_type
+// predicates. The optional queryid predicate inside last_client follows
+// it, then topQueriesCTEBody, then the optional sample filters, and
 // topQueriesCTETail closes the statement.
 const topQueriesCTEHead = "WITH latest AS ( " +
 	"SELECT MAX(collected_at) AS collected_at " +
@@ -80,7 +80,8 @@ const topQueriesCTEHead = "WITH latest AS ( " +
 	"WHERE connection_id = $1 " +
 	"AND collected_at >= (SELECT collected_at FROM latest) " +
 	"- INTERVAL '1 hour' " +
-	"AND query_id IS NOT NULL"
+	"AND query_id IS NOT NULL " +
+	"AND backend_type = 'client backend'"
 
 // topQueriesCTEBody is the part of the CTE between last_client's optional
 // queryid predicate and the sample scan's own optional filters.

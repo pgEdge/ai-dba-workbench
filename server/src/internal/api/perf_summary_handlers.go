@@ -49,7 +49,9 @@ const probeMarkerAlias = sqlmarker.ProbeAlias
 // the Workbench's statements against its own datastore (the collector's
 // bulk metrics writes and partition maintenance, and the alerter's
 // metric-evaluation queries) carry sqlmarker.Marker as an in-statement
-// comment. Because the datastore usually shares a PostgreSQL instance
+// comment, as do the transaction control and EXPLAIN statements this
+// server sends to monitored databases around the query tool's and Ask
+// Ellie's work (issue #960). Because the datastore usually shares a PostgreSQL instance
 // with the databases being monitored, pg_stat_statements captures both
 // classes, and before the second marker existed the datastore traffic
 // leaked through this filter (GitHub issue #364).

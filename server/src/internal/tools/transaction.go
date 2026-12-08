@@ -15,7 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
@@ -40,10 +41,14 @@ type ReadOnlyTx = ManagedTx
 //   - SET TRANSACTION READ ONLY already applied.
 //   - SET LOCAL statement_timeout = '10s' already applied.
 //
+// The transaction's own control statements carry sqlmarker.Comment, so
+// that the Top Queries panel hides them with the rest of the
+// Workbench's traffic (issue #960); see database.BeginRollbackOnlyTx.
+//
 // When an error occurs during setup, the function returns a non-nil
 // errResp containing the MCP error response to return to the caller.
 func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, errResp *mcp.ToolResponse, cleanup func()) {
-	tx, err := pool.Begin(ctx)
+	tx, err := database.BeginRollbackOnlyTx(ctx, pool)
 	if err != nil {
 		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to begin transaction: %v", err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
@@ -53,24 +58,24 @@ func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, e
 
 	cleanup = func() {
 		r := recover()
-		_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+		_ = database.EndRollbackOnlyTx(ctx, tx) //nolint:errcheck // see pkg/rollback
 		if r != nil {
 			panic(r)
 		}
 	}
 
 	// Set transaction to read-only
-	_, err = tx.Exec(ctx, "SET TRANSACTION READ ONLY")
+	_, err = tx.Exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY"))
 	if err != nil {
-		_ = rollback.Tx(ctx, tx)                                                                 //nolint:errcheck // cleanup on setup failure
+		_ = database.EndRollbackOnlyTx(ctx, tx)                                                  //nolint:errcheck // cleanup on setup failure
 		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to set transaction read-only: %v", err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}
 
 	// Defense-in-depth: limit query execution time
-	_, err = tx.Exec(ctx, "SET LOCAL statement_timeout = '10s'")
+	_, err = tx.Exec(ctx, sqlmarker.Tag("SET LOCAL statement_timeout = '10s'"))
 	if err != nil {
-		_ = rollback.Tx(ctx, tx)                                                             //nolint:errcheck // cleanup on setup failure
+		_ = database.EndRollbackOnlyTx(ctx, tx)                                              //nolint:errcheck // cleanup on setup failure
 		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to set statement timeout: %v", err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}

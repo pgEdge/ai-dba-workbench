@@ -454,10 +454,11 @@ list. `pg_stat_statements` records every `BEGIN`, every `COMMIT`, and every
 text of the first one that it saw; the toggle hides those three entries only
 when the Workbench's statement was the first, which is the usual case when the
 Workbench connects with a role of its own. The same rule works the other way
-for `EXPLAIN`: if you run exactly the same `EXPLAIN`, with the same options and
-query, as one that the Workbench recorded first for that role and database,
-your calls are counted in the Workbench's hidden entry, so turn the toggle off
-to see them.
+for `EXPLAIN`: `pg_stat_statements` replaces constants with placeholders, so if
+you run an `EXPLAIN` with the same options and the same query apart from its
+constants as one that the Workbench recorded first for that role and database,
+your calls are counted in the Workbench's hidden entry; turn the toggle off to
+see them.
 
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a

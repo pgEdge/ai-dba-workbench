@@ -132,12 +132,22 @@ func isConcurrentIndexBuild(stmt string) bool {
 		slices.Contains(words[1:], "CONCURRENTLY")
 }
 
-// invalidIndexesSQL lists every INVALID index in the database, keyed by
-// OID, with its name as the current search_path would quote and qualify
-// it, so that the name can be pasted into DROP INDEX as it stands.
+// invalidIndexesSQL lists the INVALID indexes in the database, keyed by
+// OID, with each name quoted and qualified by its schema, so that the
+// name can be pasted into DROP INDEX as it stands whatever search_path
+// the batch has set. It leaves out the indexes that a concurrent index
+// build in another session is still creating, which are INVALID only
+// until that build finishes. NOT EXISTS rather than NOT IN, since a role
+// without pg_read_all_stats sees NULL in index_relid for the builds of
+// other roles.
 const invalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
-	`i.indexrelid::regclass::text ` +
-	`FROM pg_catalog.pg_index i WHERE NOT i.indisvalid`
+	`format('%I.%I', n.nspname, c.relname) ` +
+	`FROM pg_catalog.pg_index i ` +
+	`JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid ` +
+	`JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ` +
+	`WHERE NOT i.indisvalid AND NOT EXISTS (` +
+	`SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p ` +
+	`WHERE p.index_relid = i.indexrelid)`
 
 // invalidIndexLister returns the INVALID indexes in the database, as a
 // map from OID to name.

@@ -971,9 +971,8 @@ counts even when the baseline is cold.
 The refresh never lowers the severity, so a smaller deviation does
 not quietly downgrade an alert raised as critical. The refresh
 discards a cached AI analysis when the metric value changes, as the
-threshold path does, but leaves the title and description alone, so
-the description still reports the values at which the alert fired.
-A refresh sends no notification.
+threshold path does, and leaves the title alone. A refresh sends no
+notification.
 
 The alerter holds an alert open on a pass in which the metric or
 the connection did not report a value, and keeps its count, since

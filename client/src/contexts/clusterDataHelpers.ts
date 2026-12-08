@@ -49,7 +49,7 @@ export const collectServerFingerprints = (servers: ClusterServer[]): string => {
     if (!servers || servers.length === 0) {return '';}
     return servers.map(server => {
         const childFingerprints = collectServerFingerprints(server.children ?? []);
-        return `${server.id}:${server.name}:${server.description ?? ''}:${server.status}:${server.connection_error || ''}:${server.primary_role || server.role || ''}:${server.membership_source || ''}:${server.active_alert_count ?? 0}${childFingerprints ? `:${childFingerprints}` : ''}`;
+        return `${server.id}:${server.name}:${server.description ?? ''}:${server.status}:${server.connection_error ?? ''}:${server.primary_role || server.role || ''}:${server.membership_source ?? ''}:${server.active_alert_count ?? 0}${childFingerprints ? `:${childFingerprints}` : ''}`;
     }).join(',');
 };
 

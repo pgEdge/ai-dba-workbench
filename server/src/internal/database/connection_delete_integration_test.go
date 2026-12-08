@@ -80,6 +80,20 @@ func readClusterDismissed(t *testing.T, pool *pgxpool.Pool, id int) bool {
 	return dismissed
 }
 
+// clusterRowExists reports whether a clusters row with the given id
+// exists.
+func clusterRowExists(t *testing.T, pool *pgxpool.Pool, id int) bool {
+	t.Helper()
+	var exists bool
+	err := pool.QueryRow(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM clusters WHERE id = $1)`, id,
+	).Scan(&exists)
+	if err != nil {
+		t.Fatalf("Failed to check for cluster %d: %v", id, err)
+	}
+	return exists
+}
+
 // connectionMarkedDeleted reports whether the connection row with the
 // given id carries a deleted_at mark, failing the test if the row is
 // missing. DeleteConnection only marks the row (issue #669); the
@@ -96,12 +110,12 @@ func connectionMarkedDeleted(t *testing.T, pool *pgxpool.Pool, id int) bool {
 	return marked
 }
 
-// TestDeleteConnection_LastInAutoClusterDismisses verifies the fix
-// for issue #238. When the final connection attached to an
-// auto-detected cluster is deleted, the cluster is soft-dismissed in
-// the same transaction so it no longer appears in autocomplete
-// results.
-func TestDeleteConnection_LastInAutoClusterDismisses(t *testing.T) {
+// TestDeleteConnection_LastInAutoClusterDeletes verifies the fixes
+// for issues #238 and #963. When the final connection attached to an
+// auto-detected cluster is deleted, the cluster is deleted in the
+// same transaction, so it no longer appears in autocomplete results
+// and leaves no row behind to hold its name.
+func TestDeleteConnection_LastInAutoClusterDeletes(t *testing.T) {
 	ds, pool, cleanup := newClusterDismissTestDatastore(t)
 	defer cleanup()
 
@@ -151,9 +165,9 @@ func TestDeleteConnection_LastInAutoClusterDismisses(t *testing.T) {
 		t.Fatalf("repeat DeleteConnection error = %v, want ErrConnectionNotFound", err)
 	}
 
-	// The auto-detected cluster must now be soft-dismissed.
-	if !readClusterDismissed(t, pool, clusterID) {
-		t.Fatalf("expected cluster %d to be dismissed after losing its last connection", clusterID)
+	// The auto-detected cluster must now be gone.
+	if clusterRowExists(t, pool, clusterID) {
+		t.Fatalf("expected cluster %d to be deleted after losing its last connection", clusterID)
 	}
 
 	// Dropdown must no longer return the now-empty cluster.
@@ -168,8 +182,8 @@ func TestDeleteConnection_LastInAutoClusterDismisses(t *testing.T) {
 
 // TestDeleteConnection_AutoClusterStillHasMembers verifies that
 // deleting one of several connections in an auto-detected cluster
-// leaves the cluster active. Only the last departure should trigger
-// the soft-dismiss.
+// leaves the cluster active. Only the last departure should delete
+// it.
 func TestDeleteConnection_AutoClusterStillHasMembers(t *testing.T) {
 	ds, pool, cleanup := newClusterDismissTestDatastore(t)
 	defer cleanup()
@@ -202,7 +216,7 @@ func TestDeleteConnection_AutoClusterStillHasMembers(t *testing.T) {
 }
 
 // TestDeleteConnection_LastInUserClusterPreserved verifies that the
-// dismiss path is reserved for auto-detected clusters. Deleting the
+// delete path is reserved for auto-detected clusters. Deleting the
 // last connection in a user-created cluster (auto_cluster_key IS
 // NULL) must NOT change the cluster's dismissed flag; the user
 // owns those rows and removes them explicitly via DeleteCluster.
@@ -223,6 +237,9 @@ func TestDeleteConnection_LastInUserClusterPreserved(t *testing.T) {
 		t.Fatalf("DeleteConnection failed: %v", err)
 	}
 
+	if !clusterRowExists(t, pool, clusterID) {
+		t.Fatalf("user-created cluster %d should not be deleted", clusterID)
+	}
 	if readClusterDismissed(t, pool, clusterID) {
 		t.Fatalf("user-created cluster %d should not be auto-dismissed", clusterID)
 	}
@@ -232,6 +249,41 @@ func TestDeleteConnection_LastInUserClusterPreserved(t *testing.T) {
 	}
 	if !containsClusterID(summaries, clusterID) {
 		t.Fatalf("dropdown unexpectedly hid empty user-created cluster %d", clusterID)
+	}
+}
+
+// TestDeleteConnection_LastInDismissedAutoClusterKept verifies that
+// a cluster the user dismissed keeps its row when its last member is
+// deleted, because that row is what stops auto-detection recreating
+// it.
+func TestDeleteConnection_LastInDismissedAutoClusterKept(t *testing.T) {
+	ds, pool, cleanup := newClusterDismissTestDatastore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	groupID := insertClusterDismissTestGroup(t, pool)
+	autoKey := "spock:issue963-dismissed"
+	clusterID := insertConnectionDeleteTestCluster(
+		t, pool, "dismissed-cluster", &autoKey, groupID,
+	)
+	if _, err := pool.Exec(ctx,
+		`UPDATE clusters SET dismissed = TRUE WHERE id = $1`, clusterID,
+	); err != nil {
+		t.Fatalf("failed to dismiss cluster: %v", err)
+	}
+	connID := insertConnectionDeleteTestConnection(
+		t, pool, "dismissed-conn", &clusterID,
+	)
+
+	if err := ds.DeleteConnection(ctx, connID); err != nil {
+		t.Fatalf("DeleteConnection failed: %v", err)
+	}
+
+	if !clusterRowExists(t, pool, clusterID) {
+		t.Fatalf("dismissed cluster %d was deleted", clusterID)
+	}
+	if !readClusterDismissed(t, pool, clusterID) {
+		t.Fatalf("dismissed cluster %d lost its dismissed flag", clusterID)
 	}
 }
 
@@ -257,6 +309,9 @@ func TestDeleteConnection_NullClusterID(t *testing.T) {
 	}
 
 	// The unrelated cluster must remain untouched.
+	if !clusterRowExists(t, pool, bystander) {
+		t.Fatalf("unrelated cluster %d was deleted by NULL-clusterID delete", bystander)
+	}
 	if readClusterDismissed(t, pool, bystander) {
 		t.Fatalf("unrelated cluster %d was dismissed by NULL-clusterID delete", bystander)
 	}
@@ -407,14 +462,14 @@ func TestDeleteConnection_DeleteStepFails(t *testing.T) {
 	}
 }
 
-// TestDeleteConnection_DismissUpdateFails exercises the error
-// branch where the follow-up UPDATE clusters statement fails. We
-// drop the dismissed column on the clusters table after inserting
-// a row referencing an auto-detected cluster; the mark UPDATE then
-// succeeds inside the transaction but the UPDATE fails with an
+// TestDeleteConnection_ClusterDeleteFails exercises the error branch
+// where the follow-up DELETE FROM clusters statement fails. We drop
+// the dismissed column on the clusters table after inserting a row
+// referencing an auto-detected cluster; the mark UPDATE then succeeds
+// inside the transaction but the DELETE fails with an
 // undefined-column error, which must be surfaced as a wrapped
-// "failed to dismiss" error.
-func TestDeleteConnection_DismissUpdateFails(t *testing.T) {
+// "failed to delete empty auto-detected cluster" error.
+func TestDeleteConnection_ClusterDeleteFails(t *testing.T) {
 	ds, pool, cleanup := newClusterDismissTestDatastore(t)
 	defer cleanup()
 
@@ -428,10 +483,10 @@ func TestDeleteConnection_DismissUpdateFails(t *testing.T) {
 		t, pool, "doomed-conn", &clusterID,
 	)
 
-	// Drop the dismissed column. The UPDATE statement references
-	// it explicitly, so the statement will fail with an
-	// undefined-column error after the DELETE has already
-	// succeeded inside the transaction.
+	// Drop the dismissed column. The cluster DELETE references it
+	// explicitly, so that statement will fail with an undefined-column
+	// error after the connection has been marked inside the
+	// transaction.
 	if _, err := pool.Exec(ctx, `ALTER TABLE clusters DROP COLUMN dismissed`); err != nil {
 		t.Fatalf("failed to drop dismissed column: %v", err)
 	}
@@ -441,7 +496,10 @@ func TestDeleteConnection_DismissUpdateFails(t *testing.T) {
 		t.Fatal("DeleteConnection returned nil error after dismissed column dropped")
 	}
 	if errors.Is(err, ErrConnectionNotFound) {
-		t.Fatalf("DeleteConnection returned ErrConnectionNotFound; expected dismiss-failure wrap, got %v", err)
+		t.Fatalf("DeleteConnection returned ErrConnectionNotFound; expected cluster-delete failure, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "failed to delete empty auto-detected cluster") {
+		t.Fatalf("DeleteConnection error = %v, want the cluster-delete wrap", err)
 	}
 
 	// The transaction must have rolled back; the connection row

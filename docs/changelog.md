@@ -171,8 +171,10 @@ project adheres to
   its kind for that role and database, which is the usual case when
   the Workbench connects with a role of its own. As with the earlier
   marker, entries already in the view keep their untagged text until
-  `SELECT pg_stat_statements_reset();` is run on the monitored
-  instance. (#960)
+  the statistics for the Workbench's connection role are reset on the
+  monitored instance, as the Server dashboard guide describes; avoid
+  `pg_stat_statements_reset()` without arguments, which discards every
+  role's statistics. (#960)
 
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps

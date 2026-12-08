@@ -63,9 +63,6 @@ const defaultRowLimit = 500
 // maxRowLimit is the absolute maximum number of rows returned
 const maxRowLimit = 1000
 
-// queryTimeout is the context timeout for query execution
-const queryTimeout = 30 * time.Second
-
 // hasOnlyComments returns true when the string contains only SQL
 // comments (line and block) and whitespace but no real SQL content.
 func hasOnlyComments(s string) bool {
@@ -171,8 +168,10 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	// Create a context with timeout for the entire operation
-	ctx, cancel := context.WithTimeout(r.Context(), queryTimeout)
+	// Create a context with timeout for the entire operation, longer
+	// when the request contains a maintenance statement (issue #955).
+	budget := requestQueryTimeout(statements)
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 
 	// Get connection details with decrypted password
@@ -231,7 +230,7 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 
 		pgConn := poolConn.Conn().PgConn()
 		results := runSimpleStatements(ctx, pgConn, statements, limit,
-			connectionID, allReadOnly)
+			connectionID, allReadOnly, budget)
 		if !allReadOnly {
 			results = endOpenTransaction(ctx, pgConn, results, connectionID)
 		}
@@ -273,6 +272,7 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 
 		for _, stmt := range statements {
 			result := runStatement(ctx, tx, stmt, limit, connectionID)
+			result = describeTimeout(ctx, result, budget)
 			result = requireUTF8(tx.Conn().PgConn(), result, connectionID)
 			results = append(results, result)
 
@@ -317,24 +317,12 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 		pgConn := poolConn.Conn().PgConn()
 
 		for _, stmt := range statements {
-			var result statementResult
-			if isReadOnlyStatement(stmt) {
-				result = runStatement(ctx, poolConn, stmt, limit, connectionID)
-			} else if _, err := poolConn.Exec(ctx, stmt); err != nil {
-				log.Printf("[ERROR] Write statement failed (connection=%d): %v",
-					connectionID, err)
-				result = statementResult{
-					Query: stmt,
-					Error: safeQueryError("Execution error", err),
-				}
-			} else {
-				result = statementResult{
-					Query:    stmt,
-					Columns:  []string{"result"},
-					Rows:     [][]string{{"Statement executed successfully"}},
-					RowCount: 1,
-				}
-			}
+			result := reportInvalidIndexes(ctx, stmt,
+				listInvalidIndexes(pgConn), func() statementResult {
+					return describeTimeout(ctx,
+						runWriteBatchStatement(ctx, poolConn, stmt, limit,
+							connectionID), budget)
+				}, connectionID)
 			result = requireUTF8(pgConn, result, connectionID)
 			results = append(results, result)
 			if result.Error != "" {
@@ -350,6 +338,35 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 	}
 
 	RespondJSON(w, http.StatusOK, resp)
+}
+
+// runWriteBatchStatement runs one statement of a batch that contains a
+// write, outside any transaction: a read-only statement returns its
+// rows, and any other reports success or its error.
+func runWriteBatchStatement(
+	ctx context.Context,
+	conn *pgxpool.Conn,
+	stmt string,
+	limit int,
+	connectionID int,
+) statementResult {
+	if isReadOnlyStatement(stmt) {
+		return runStatement(ctx, conn, stmt, limit, connectionID)
+	}
+	if _, err := conn.Exec(ctx, stmt); err != nil {
+		log.Printf("[ERROR] Write statement failed (connection=%d): %v",
+			connectionID, err)
+		return statementResult{
+			Query: stmt,
+			Error: safeQueryError("Execution error", err),
+		}
+	}
+	return statementResult{
+		Query:    stmt,
+		Columns:  []string{"result"},
+		Rows:     [][]string{{"Statement executed successfully"}},
+		RowCount: 1,
+	}
 }
 
 // stripLeadingComments removes leading whitespace and SQL comments from
@@ -1083,12 +1100,18 @@ func runSimpleStatements(
 	limit int,
 	connectionID int,
 	readOnly bool,
+	budget time.Duration,
 ) []statementResult {
 	exec := func(execCtx context.Context, sql string) error {
 		return pgConn.Exec(execCtx, sql).Close()
 	}
 	run := func(runCtx context.Context, stmt string) statementResult {
-		result := runSimpleStatement(runCtx, pgConn, stmt, limit, connectionID)
+		result := reportInvalidIndexes(runCtx, stmt,
+			listInvalidIndexes(pgConn), func() statementResult {
+				return describeTimeout(runCtx,
+					runSimpleStatement(runCtx, pgConn, stmt, limit,
+						connectionID), budget)
+			}, connectionID)
 		return requireUTF8(pgConn, result, connectionID)
 	}
 	return runSimpleStatementsWith(ctx, exec, run, statements, connectionID,
@@ -1502,6 +1525,9 @@ func openQueryPool(ctx context.Context, connStr, appName string, guard database.
 
 	poolConfig.MaxConns = 1
 	poolConfig.MinConns = 0
+	// Cancel a statement that outlives its deadline rather than drop
+	// the connection, so the caller can still read what it left behind.
+	poolConfig.ConnConfig.BuildContextWatcherHandler = queryContextWatcher
 	// ParseConfig always allocates RuntimeParams.
 	poolConfig.ConnConfig.RuntimeParams["application_name"] = appName
 	// The classifier reads the statement text as UTF-8. A startup

@@ -179,7 +179,7 @@ func TestRunReadOnlyStatements_SetupFailures(t *testing.T) {
 			pool, ctx := newCancelingPool(t, tr)
 
 			results, err := runReadOnlyStatements(ctx, pool,
-				[]string{"SELECT 1"}, defaultRowLimit, 1)
+				[]string{"SELECT 1"}, defaultRowLimit, 1, queryTimeout)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %v, want one containing %q", err, tt.wantErr)
 			}
@@ -207,7 +207,7 @@ func TestRunReadOnlyStatements_CommitFails(t *testing.T) {
 	pool, ctx := newCancelingPool(t, tr)
 
 	results, err := runReadOnlyStatements(ctx, pool,
-		[]string{"SELECT 1"}, defaultRowLimit, 1)
+		[]string{"SELECT 1"}, defaultRowLimit, 1, queryTimeout)
 	if err == nil || !strings.Contains(err.Error(), "commit read-only transaction") {
 		t.Fatalf("error = %v, want a commit failure", err)
 	}
@@ -224,7 +224,7 @@ func TestRunReadOnlyStatements_FailedStatementEndsWithTaggedCommit(t *testing.T)
 	pool, ctx := newCancelingPool(t, tr)
 
 	results, err := runReadOnlyStatements(ctx, pool,
-		[]string{"SELECT 1/0", "SELECT 2"}, defaultRowLimit, 1)
+		[]string{"SELECT 1/0", "SELECT 2"}, defaultRowLimit, 1, queryTimeout)
 	if err != nil {
 		t.Fatalf("runReadOnlyStatements: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestRunReadOnlyStatements_LostConnectionAfterFailedStatement(t *testing.T) 
 	// one reported.
 	results, err := runReadOnlyStatements(ctx, pool,
 		[]string{"SELECT pg_terminate_backend(pg_backend_pid())"},
-		defaultRowLimit, 1)
+		defaultRowLimit, 1, queryTimeout)
 	if err != nil {
 		t.Fatalf("runReadOnlyStatements: %v", err)
 	}

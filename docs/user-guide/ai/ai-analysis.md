@@ -165,6 +165,21 @@ that a rollback cannot reach, such as a sequence advanced with `nextval`, a
 backend signalled with `pg_terminate_backend`, or an action outside the
 database.
 
+### Time Limits
+
+A code block has 30 seconds to run. A block that contains a maintenance
+statement (`CREATE INDEX`, `REINDEX`, `VACUUM`, `ANALYZE`, `CLUSTER` or
+`REFRESH MATERIALIZED VIEW`) has four minutes, because these statements can
+take minutes on a large table. When the limit passes, the system cancels the
+running statement and reports that the query timed out; run longer maintenance
+from `psql` instead.
+
+A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` statement that fails or
+is cancelled leaves its new index behind, marked `INVALID`; queries do not use
+the index, but every write to the table still maintains it. When this happens,
+the error names each index the statement left behind and gives the
+`DROP INDEX CONCURRENTLY` statement that removes it.
+
 ### SQL Extraction
 
 The system extracts only executable SQL from code blocks. The extraction

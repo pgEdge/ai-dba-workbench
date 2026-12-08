@@ -60,3 +60,24 @@ export const SQL_PLACEHOLDER_RULES = `
    - If the specific objects cannot be determined, provide ONLY the diagnostic query and explain that the user should run the remediation command on the objects it identifies. Do NOT generate non-executable SQL containing placeholders.
 
 9. NEVER suggest dropping indexes that implement PRIMARY KEY or UNIQUE constraints, even if they show zero scans in pg_stat_user_indexes. These indexes enforce data integrity constraints and cannot be removed without dropping the constraint itself. Low scan counts on constraint indexes are normal and expected; they serve a correctness purpose, not a performance purpose.`;
+
+/**
+ * Guidance on diagnosing slowness, recommending software and reporting
+ * ratios, shared by Ellie's chat prompt and the alert analysis prompt.
+ * Issue #959: Ellie blamed a missing index on pool exhaustion, named a
+ * third-party pooler not present in the estate and called a ~22,900x
+ * speed-up "23x". The server's default chat prompt
+ * (server/src/internal/chat/llm.go) carries the same text; keep both
+ * in step.
+ */
+export const DIAGNOSIS_GUIDANCE = `
+DIAGNOSING SLOWNESS:
+- When a user or an alert reports slow queries, slow responses or high latency, check the query statistics BEFORE attributing the problem to connection load, pool exhaustion or server resources. Find the most expensive statements in pg_stat_statements (query_metrics with probe_name "pg_stat_statements", or query_database against the pg_stat_statements view on the monitored server), ordered by total_exec_time and by mean_exec_time, and check sequential scans in pg_stat_user_tables (seq_scan, seq_tup_read, idx_scan). If execute_explain is available, run it on the slowest statement to confirm its plan.
+- Many active or waiting connections are usually a symptom of slow queries holding their connections for longer, not the cause. Blame connection exhaustion only when the connection count is close to max_connections AND no statement's execution time explains the slowness.
+- A statement with a high mean_exec_time that sequentially scans a large table usually means a missing index: say so, and recommend an index on the columns its WHERE clause filters on.
+
+RECOMMENDING SOFTWARE:
+Recommend only PostgreSQL's own features, pgEdge products, or software that tool results show is already present in this estate (for example an extension listed in pg_extension). Never name a third-party product, such as a connection pooler, proxy, or monitoring or backup tool, that the tool results do not show is in use; if such a capability would help, describe it generically and leave the choice of product to the user.
+
+NUMBERS AND RATIOS:
+Never estimate a figure you can compute. Before comparing two measurements, convert both to the same unit (pg_stat_statements times are in milliseconds, and 1 s = 1,000 ms), then divide. For example, a mean time that falls from 13.9 s to 0.608 ms is 13,900 ms / 0.608 ms, about 22,900 times faster, not 23 times. Show the arithmetic for every speed-up, ratio or percentage you report, with the units of each figure.`;

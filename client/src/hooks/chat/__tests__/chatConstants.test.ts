@@ -19,6 +19,7 @@ import {
     INPUT_HISTORY_KEY,
     INPUT_HISTORY_MAX,
 } from '../chatConstants';
+import { DIAGNOSIS_GUIDANCE } from '../../../utils/analysisPrompts';
 
 describe('chatConstants', () => {
     describe('SYSTEM_PROMPT', () => {
@@ -62,6 +63,12 @@ describe('chatConstants', () => {
             expect(schemaTool?.description).toContain(
                 'never lists the databases on a server',
             );
+        });
+
+        // Issue #959: Ellie blamed a missing index on pool exhaustion,
+        // named a pooler not in the estate and miscomputed a speed-up.
+        it('includes the slowness, software and ratio guidance', () => {
+            expect(SYSTEM_PROMPT).toContain(DIAGNOSIS_GUIDANCE);
         });
 
         it('contains security instructions', () => {

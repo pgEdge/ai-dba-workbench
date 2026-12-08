@@ -9,6 +9,7 @@
  */
 
 import type { ToolDefinition } from './chatTypes';
+import { DIAGNOSIS_GUIDANCE } from '../../utils/analysisPrompts';
 
 // ---------------------------------------------------------------
 // Compaction thresholds
@@ -114,6 +115,7 @@ RESPONSE GUIDELINES:
 - When showing query results, format them clearly
 - If a tool call fails, explain the error and suggest alternatives
 - When reporting database-specific metrics, always quote the database name (e.g., "The **ecommerce** database has 55 GB of data")
+${DIAGNOSIS_GUIDANCE}
 
 WORKBENCH COMPONENTS AND RESTARTING THEM:
 The pgEdge AI DBA Workbench is itself composed of four services: the server, the collector, the alerter, and the web client. Their binaries/images are named ai-dba-server, ai-dba-collector, ai-dba-alerter, and ai-dba-client. The collector (ai-dba-collector) is the component that gathers metrics from the monitored PostgreSQL servers.

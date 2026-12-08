@@ -197,6 +197,11 @@ project adheres to
   microseconds below a millisecond and keep the digits each tick
   needs (`300 µs`, `600 µs`, `900 µs`, `1.2 ms`). (#962)
 
+- Show dates and times in the custom time range picker in the
+  browser's locale, so that, for example, a British browser shows
+  `DD/MM/YYYY` with a 24-hour clock; the picker previously used the US
+  format for every user. (#961)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

@@ -12,7 +12,6 @@ package api
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -234,17 +233,17 @@ func TestExecuteQuery_FailedConcurrentIndexBuildReportsInvalidIndex(t *testing.T
 	defer cleanup()
 
 	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
-	table := fmt.Sprintf("issue955_dup_%d", time.Now().UnixNano())
-	index := table + "_idx"
+	const index = "issue955_dup_idx"
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, "CREATE TABLE "+table+
-		" (c int); INSERT INTO "+table+" VALUES (1), (1)"); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS issue955_dup;
+		CREATE TABLE issue955_dup (c int);
+		INSERT INTO issue955_dup VALUES (1), (1)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	defer func() { _, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS "+table) }()
+	defer func() { _, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS issue955_dup") }()
 
 	rec := postQuery(t, h, connID, `{"query":"CREATE UNIQUE INDEX `+
-		`CONCURRENTLY `+index+` ON `+table+` (c)","confirmed":true}`)
+		`CONCURRENTLY issue955_dup_idx ON issue955_dup (c)","confirmed":true}`)
 	resp := decodeMultiQuery(t, rec)
 	if len(resp.Results) != 1 {
 		t.Fatalf("results = %d, want 1 (body %q)", len(resp.Results),
@@ -278,19 +277,19 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 	}
 	defer setup.Close()
 
-	table := fmt.Sprintf("issue955_wait_%d", time.Now().UnixNano())
-	index := table + "_idx"
-	if _, err := setup.Exec(ctx, "CREATE TABLE "+table+" (c int)"); err != nil {
+	const index = "issue955_wait_idx"
+	if _, err := setup.Exec(ctx, `DROP TABLE IF EXISTS issue955_wait;
+		CREATE TABLE issue955_wait (c int)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	defer func() { _, _ = setup.Exec(ctx, "DROP TABLE IF EXISTS "+table) }()
+	defer func() { _, _ = setup.Exec(ctx, "DROP TABLE IF EXISTS issue955_wait") }()
 
 	holder, err := setup.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = holder.Rollback(ctx) }()
-	if _, err := holder.Exec(ctx, "INSERT INTO "+table+" VALUES (1)"); err != nil {
+	if _, err := holder.Exec(ctx, "INSERT INTO issue955_wait VALUES (1)"); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 
@@ -306,7 +305,7 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 	defer conn.Release()
 	pgConn := conn.Conn().PgConn()
 
-	stmt := "CREATE INDEX CONCURRENTLY " + index + " ON " + table + " (c)"
+	const stmt = "CREATE INDEX CONCURRENTLY issue955_wait_idx ON issue955_wait (c)"
 	runCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	got := reportInvalidIndexes(runCtx, stmt, listInvalidIndexes(pgConn),

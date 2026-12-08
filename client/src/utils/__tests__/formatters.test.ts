@@ -16,6 +16,7 @@ import {
     formatCompactNumber,
     formatValue,
     formatLag,
+    formatLagAxisTick,
     formatPgSetting,
 } from '../formatters';
 
@@ -256,6 +257,31 @@ describe('formatLag', () => {
 
     it('formats values in days', () => {
         expect(formatLag(172800)).toBe('2.0 d');
+    });
+});
+
+describe('formatLagAxisTick', () => {
+    it.each([
+        [0, '0 ms'],
+        [0.0003, '300 \u00b5s'],
+        [0.0006, '600 \u00b5s'],
+        [0.0009, '900 \u00b5s'],
+        [0.0012, '1.2 ms'],
+        [0.25, '250 ms'],
+        [2.5, '2.5 s'],
+        [90, '1.5 min'],
+        [100, '1.67 min'],
+        [5400, '1.5 hr'],
+        [172800, '2 d'],
+        [-0.0005, '-500 \u00b5s'],
+    ])('formats %s seconds as %s', (seconds, expected) => {
+        expect(formatLagAxisTick(seconds)).toBe(expected);
+    });
+
+    it('keeps sub-millisecond ticks distinct', () => {
+        const ticks = [0, 0.0003, 0.0006, 0.0009, 0.0012]
+            .map(formatLagAxisTick);
+        expect(new Set(ticks).size).toBe(ticks.length);
     });
 });
 

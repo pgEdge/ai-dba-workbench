@@ -155,6 +155,12 @@ project adheres to
   switches the view back to the last server selected after you have
   chosen a cluster or the estate. (#957)
 
+- Label the replication lag chart's y-axis ticks distinctly when lag
+  is below a millisecond. The ticks were rounded to whole
+  milliseconds, so they could all read `1 ms`; they now switch to
+  microseconds below a millisecond and keep the digits each tick
+  needs (`300 µs`, `600 µs`, `900 µs`, `1.2 ms`). (#962)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

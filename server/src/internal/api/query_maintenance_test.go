@@ -12,7 +12,9 @@ package api
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,10 +133,15 @@ func TestDescribeBudget(t *testing.T) {
 	}
 }
 
-// fakeLister returns the given snapshots one call at a time.
+// fakeLister returns the given snapshots one call at a time. The read
+// before the statement must take every INVALID index and the read after
+// only the settled ones, so a call with the wrong settledOnly fails.
 func fakeLister(snapshots ...map[string]string) (invalidIndexLister, *int) {
 	calls := 0
-	return func(context.Context) (map[string]string, error) {
+	return func(_ context.Context, settledOnly bool) (map[string]string, error) {
+		if settledOnly != (calls > 0) {
+			return nil, errors.New("unexpected settledOnly")
+		}
 		snap := snapshots[calls]
 		calls++
 		if snap == nil {
@@ -182,6 +189,18 @@ func TestReportInvalidIndexes(t *testing.T) {
 			!strings.Contains(got.Error,
 				`DROP INDEX CONCURRENTLY "A idx"; DROP INDEX CONCURRENTLY b_idx;`) ||
 			strings.Contains(got.Error, "old_idx") {
+			t.Errorf("error = %q", got.Error)
+		}
+	})
+
+	t.Run("another session's build failing meanwhile is not named", func(t *testing.T) {
+		t.Parallel()
+		list, _ := fakeLister(
+			map[string]string{"5": "public.busy_idx"},
+			map[string]string{"5": "public.busy_idx", "6": "public.i"})
+		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
+		if !strings.Contains(got.Error, "left the INVALID index public.i behind") ||
+			strings.Contains(got.Error, "busy_idx") {
 			t.Errorf("error = %q", got.Error)
 		}
 	})
@@ -329,8 +348,9 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 // index build, where an unqualified name could match a different index
 // once the path changes, and whilst another session's concurrent build
 // is still waiting: the failed index must come back qualified by its
-// schema, and the index still being built must not come back at all,
-// although it is INVALID until its build finishes.
+// schema, and the index still being built, INVALID until its build
+// finishes, must come back for the read taken before a statement but not
+// for the settled read taken after it.
 func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 	if os.Getenv("SKIP_DB_TESTS") != "" {
 		t.Skip("Skipping database test (SKIP_DB_TESTS is set)")
@@ -407,25 +427,21 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		t.Fatalf("set search_path: %v", err)
 	}
 
-	indexes, err := listInvalidIndexes(conn.Conn().PgConn())(ctx)
-	if err != nil {
-		t.Fatalf("listInvalidIndexes: %v", err)
-	}
-	var names []string
-	for _, name := range indexes {
-		names = append(names, name)
-	}
-	found := false
-	for _, name := range names {
-		switch {
-		case name == "issue955_s.issue955_sdup_idx":
-			found = true
-		case strings.Contains(name, "issue955_busy_idx"):
-			t.Errorf("listed the index still being built: %v", names)
+	list := listInvalidIndexes(conn.Conn().PgConn())
+	for _, settledOnly := range []bool{false, true} {
+		indexes, err := list(ctx, settledOnly)
+		if err != nil {
+			t.Fatalf("listInvalidIndexes(settledOnly=%v): %v", settledOnly, err)
 		}
-	}
-	if !found {
-		t.Errorf("issue955_s.issue955_sdup_idx not listed: %v", names)
+		names := slices.Collect(maps.Values(indexes))
+		if !slices.Contains(names, "issue955_s.issue955_sdup_idx") {
+			t.Errorf("settledOnly=%v: issue955_s.issue955_sdup_idx not listed: %v",
+				settledOnly, names)
+		}
+		if busy := slices.Contains(names, "issue955_s.issue955_busy_idx"); busy == settledOnly {
+			t.Errorf("settledOnly=%v: index still being built listed=%v: %v",
+				settledOnly, busy, names)
+		}
 	}
 
 	if err := holder.Rollback(ctx); err != nil {

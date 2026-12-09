@@ -135,29 +135,37 @@ func isConcurrentIndexBuild(stmt string) bool {
 // invalidIndexesSQL lists the INVALID indexes in the database, keyed by
 // OID, with each name quoted and qualified by its schema, so that the
 // name can be pasted into DROP INDEX as it stands whatever search_path
-// the batch has set. It leaves out the indexes that a concurrent index
-// build in another session is still creating, which are INVALID only
-// until that build finishes. NOT EXISTS rather than NOT IN, since a role
-// without pg_read_all_stats sees NULL in index_relid for the builds of
-// other roles.
+// the batch has set.
 const invalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
 	`format('%I.%I', n.nspname, c.relname) ` +
 	`FROM pg_catalog.pg_index i ` +
 	`JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid ` +
 	`JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ` +
-	`WHERE NOT i.indisvalid AND NOT EXISTS (` +
+	`WHERE NOT i.indisvalid`
+
+// settledInvalidIndexesSQL is invalidIndexesSQL without the indexes that
+// a concurrent index build in another session is still creating, which
+// are INVALID only until that build finishes. NOT EXISTS rather than
+// NOT IN, since a role without pg_read_all_stats sees NULL in
+// index_relid for the builds of other roles.
+const settledInvalidIndexesSQL = invalidIndexesSQL + ` AND NOT EXISTS (` +
 	`SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p ` +
 	`WHERE p.index_relid = i.indexrelid)`
 
 // invalidIndexLister returns the INVALID indexes in the database, as a
-// map from OID to name.
-type invalidIndexLister func(ctx context.Context) (map[string]string, error)
+// map from OID to name; with settledOnly it leaves out the indexes whose
+// builds are still in progress (see settledInvalidIndexesSQL).
+type invalidIndexLister func(ctx context.Context, settledOnly bool) (map[string]string, error)
 
 // listInvalidIndexes returns an invalidIndexLister that reads the
 // catalog over pgConn.
 func listInvalidIndexes(pgConn *pgconn.PgConn) invalidIndexLister {
-	return func(ctx context.Context) (map[string]string, error) {
-		results, err := pgConn.Exec(ctx, invalidIndexesSQL).ReadAll()
+	return func(ctx context.Context, settledOnly bool) (map[string]string, error) {
+		sql := invalidIndexesSQL
+		if settledOnly {
+			sql = settledInvalidIndexesSQL
+		}
+		results, err := pgConn.Exec(ctx, sql).ReadAll()
 		if err != nil {
 			return nil, err
 		}
@@ -204,8 +212,12 @@ func invalidIndexNote(names []string) string {
 // (issue #955). It compares the INVALID indexes before and after the
 // statement so that it names only the ones this statement created; when
 // either catalog read fails, it adds a general warning instead. The
-// read after the statement gets a context of its own, since the request
-// context has expired when the statement was canceled at its deadline.
+// read before the statement takes every INVALID index, including those
+// another session is still building, so that such a build failing while
+// this statement runs is not taken for one of its own; the read after
+// leaves builds still in progress out, since those are not leftovers,
+// and gets a context of its own, since the request context has expired
+// when the statement was canceled at its deadline.
 func reportInvalidIndexes(
 	ctx context.Context,
 	stmt string,
@@ -218,7 +230,7 @@ func reportInvalidIndexes(
 	}
 
 	beforeCtx, cancelBefore := context.WithTimeout(ctx, invalidIndexCheckTimeout)
-	before, err := list(beforeCtx)
+	before, err := list(beforeCtx, false)
 	cancelBefore()
 
 	result := run()
@@ -230,7 +242,7 @@ func reportInvalidIndexes(
 	if err == nil {
 		afterCtx, cancelAfter := context.WithTimeout(
 			context.WithoutCancel(ctx), invalidIndexCheckTimeout)
-		after, err = list(afterCtx)
+		after, err = list(afterCtx, true)
 		cancelAfter()
 	}
 	if err != nil {

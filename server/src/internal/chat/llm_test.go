@@ -460,8 +460,12 @@ func TestSystemPromptRestartGuidance(t *testing.T) {
 func TestSystemPromptDiagnosisGuidance(t *testing.T) {
 	for _, want := range []string{
 		"check the query statistics BEFORE attributing the problem to connection load",
-		`probe_name "pg_stat_statements"`,
-		`probe_name "pg_stat_all_tables"`,
+		`query_datastore (source "pg_stat_statements"`,
+		`source "pg_stat_all_tables"`,
+		"with analyze set to false",
+		"placeholders such as $1",
+		"pooler at its own configured limit",
+		"no existing index covers the columns",
 		"missing index",
 		"Never name a third-party product",
 		"convert both to the same unit",

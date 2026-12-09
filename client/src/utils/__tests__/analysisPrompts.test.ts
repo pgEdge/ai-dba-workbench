@@ -196,11 +196,22 @@ describe('DIAGNOSIS_GUIDANCE', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain(
             'check the query statistics BEFORE attributing the problem to connection load',
         );
-        expect(DIAGNOSIS_GUIDANCE).toContain('probe_name "pg_stat_statements"');
-        // The alert analysis has query_metrics but not query_database, so
-        // the table-scan check must name the collector's probe.
-        expect(DIAGNOSIS_GUIDANCE).toContain('probe_name "pg_stat_all_tables"');
+        expect(DIAGNOSIS_GUIDANCE).toContain('query_datastore (source "pg_stat_statements"');
+        expect(DIAGNOSIS_GUIDANCE).toContain('source "pg_stat_all_tables"');
         expect(DIAGNOSIS_GUIDANCE).toContain('missing index');
+    });
+
+    it('explains without rerunning the statement or sending placeholders', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('with analyze set to false');
+        expect(DIAGNOSIS_GUIDANCE).toContain('placeholders such as $1');
+    });
+
+    it('treats a pool at its own limit as connection exhaustion', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('pooler at its own configured limit');
+    });
+
+    it('checks for an existing index before recommending one', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('no existing index covers the columns');
     });
 
     it('limits recommendations to software present in the estate or pgEdge', () => {

@@ -466,6 +466,7 @@ func TestSystemPromptDiagnosisGuidance(t *testing.T) {
 		"placeholders such as $1",
 		"pooler at its own configured limit",
 		"no existing index covers the columns",
+		"the recommendation is unconfirmed",
 		"missing index",
 		"Never name a third-party product",
 		"convert both to the same unit",

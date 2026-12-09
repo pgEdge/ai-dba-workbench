@@ -431,7 +431,12 @@ server's listener to an address that only the proxy can reach, or keep
 TLS on the server and change each `proxy_pass` URL from `http://` to
 `https://`. In either case, set the host and port of each `proxy_pass` URL
 to the server's `http.address`, and point clients at the proxy's address
-and port rather than the server's.
+and port rather than the server's. In either case, add the proxy's address
+to `http.trusted_proxies`, as
+[Operator Responsibilities](tls-and-reverse-proxy.md#operator-responsibilities)
+describes; without it the server attributes every request to the proxy for
+rate limits and logs, and with federated login enabled it may refuse to
+start.
 
 A reverse proxy that connects to the server over HTTPS must also offer
 TLS 1.3 to the server, which needs nginx built against OpenSSL 1.1.1 or

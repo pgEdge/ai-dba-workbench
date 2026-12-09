@@ -133,12 +133,13 @@ project adheres to
 
 - Count a server that is not offline as a warning in the status
   cards, the Health Overview chart and the estate cluster cards when
-  its alerts fire after the page has loaded. The client ignored a
-  topology refresh in which only the alert counts had changed, so
-  these kept showing the server as OK whilst the Active Alerts list
-  showed its alerts. A refresh also no longer switches the view back
-  to the last server selected after you have chosen a cluster or the
-  estate. (#957)
+  its alerts fire after the page has loaded, and stop counting it as
+  one once they clear. The client ignored a topology refresh in which
+  only the alert counts had changed, so these kept showing the server
+  as OK whilst the Active Alerts list showed its alerts, or as a
+  warning after its alerts had cleared. A refresh also no longer
+  switches the view back to the last server selected after you have
+  chosen a cluster or the estate. (#957)
 
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps

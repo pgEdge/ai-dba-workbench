@@ -212,6 +212,7 @@ describe('DIAGNOSIS_GUIDANCE', () => {
 
     it('checks for an existing index before recommending one', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('no existing index covers the columns');
+        expect(DIAGNOSIS_GUIDANCE).toContain('the recommendation is unconfirmed');
     });
 
     it('limits recommendations to software present in the estate or pgEdge', () => {

@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/pgedge/ai-workbench/server/internal/database"
+	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 )
 
 // Request deadlines for executeQuery (issue #955).
@@ -75,10 +76,15 @@ func requestQueryTimeout(statements []string) time.Duration {
 	return queryTimeout
 }
 
-// leadingSQLWords returns the identifier-character runs of stmt, after
-// its leading comments, in upper case.
+// leadingSQLWords returns the identifier-character runs of stmt in
+// upper case, with its comments, quoted literals and quoted identifiers
+// left out, so that a comment between keywords such as CREATE INDEX
+// /* build */ CONCURRENTLY does not hide them. The statements it
+// classifies carry no string literal before their keywords, so the
+// standard string reading is enough.
 func leadingSQLWords(stmt string) []string {
-	return sqlWords(strings.ToUpper(stripLeadingComments(stmt)))
+	return sqlWords(strings.ToUpper(
+		sqllex.MaskNonCode(stmt, sqllex.StandardStrings)))
 }
 
 // isMaintenanceStatement reports whether stmt is a maintenance statement

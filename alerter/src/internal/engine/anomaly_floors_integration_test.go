@@ -109,8 +109,16 @@ func TestUnflooredCandidateCanBeCritical(t *testing.T) {
 	if candidate.AlertID == nil {
 		t.Fatal("expected an alert to be created")
 	}
-	if got := env.alert(t, *candidate.AlertID); got.severity != "critical" {
+	got := env.alert(t, *candidate.AlertID)
+	if got.severity != "critical" {
 		t.Errorf("alert severity = %s, want critical", got.severity)
+	}
+	// A literal, not the helper, so swapped value and z-score arguments
+	// in createAnomalyAlert fail here.
+	wantDescription := "Statistical anomaly detected for metric " + tierSkipMetric +
+		" (value: 23.0000, z-score: 13.00)."
+	if got.description != wantDescription {
+		t.Errorf("description = %q, want %q", got.description, wantDescription)
 	}
 }
 

@@ -2181,7 +2181,10 @@ database, and every scored value on a covered series goes through
 `recoverAnomalyAlerts` before `recordAnomalyCandidate`:
 
 - out of band: `RefreshAnomalyAlert` writes `metric_value`,
-  `anomaly_score`, `last_updated` and an escalate-only severity
+  `anomaly_score`, `last_updated`, the description (rebuilt by
+  `anomalyAlertDescription`, which `createAnomalyAlert` shares, since
+  the client shows only the description for an anomaly alert; #958)
+  and an escalate-only severity
   (`escalatedSeverity` over `anomalySeverity`, the helper
   `createAnomalyAlert` also uses), with no notification;
 - in band: the streak (`anomalyStreak{count, lastSample}`) advances

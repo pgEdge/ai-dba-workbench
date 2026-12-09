@@ -491,7 +491,8 @@ func (e *Engine) countInBandSample(
 }
 
 // refreshAnomalyAlert records an out-of-band evaluation on an alert that
-// stays open. Severity only escalates: the alert was raised at its
+// stays open, rewriting the description so the value and z-score it quotes
+// stay current (issue #958). Severity only escalates: the alert was raised at its
 // original severity and a temporarily smaller deviation should not quietly
 // downgrade it. No notification is sent, matching the threshold path,
 // which updates an open alert's value and severity without notifying.
@@ -503,7 +504,9 @@ func (e *Engine) refreshAnomalyAlert(
 	scoredSeverity string,
 ) {
 	severity := escalatedSeverity(alert.Severity, scoredSeverity)
-	updated, err := e.datastore.RefreshAnomalyAlert(ctx, alert.ID, metricValue, zScore, severity)
+	description := anomalyAlertDescription(*alert.MetricName, metricValue, zScore)
+	updated, err := e.datastore.RefreshAnomalyAlert(ctx, alert.ID, metricValue, zScore,
+		severity, description)
 	if err != nil {
 		e.log("ERROR: Failed to refresh anomaly alert %d: %v", alert.ID, err)
 		return
@@ -519,6 +522,7 @@ func (e *Engine) refreshAnomalyAlert(
 	alert.MetricValue = &metricValue
 	alert.AnomalyScore = &zScore
 	alert.Severity = severity
+	alert.Description = description
 }
 
 // clearRecoveredAnomalyAlert clears an alert whose metric has scored in

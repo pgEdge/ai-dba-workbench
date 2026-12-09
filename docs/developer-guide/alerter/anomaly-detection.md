@@ -941,8 +941,10 @@ recovery only and never produces a new candidate. Each scored value
 has one of the following effects on the alerts for its series:
 
 - a value outside the sensitivity band refreshes the alert's
-  `metric_value`, `anomaly_score` and `last_updated` columns, and
-  raises the severity when the new z-score warrants a higher one.
+  `metric_value`, `anomaly_score` and `last_updated` columns,
+  rewrites the description so that it quotes the new value and
+  z-score, and raises the severity when the new z-score warrants a
+  higher one.
 - a value inside the band adds one to the alert's consecutive
   in-band count, provided the sample is newer than the last one the
   count included.
@@ -969,9 +971,8 @@ counts even when the baseline is cold.
 The refresh never lowers the severity, so a smaller deviation does
 not quietly downgrade an alert raised as critical. The refresh
 discards a cached AI analysis when the metric value changes, as the
-threshold path does, but leaves the title and description alone, so
-the description still reports the values at which the alert fired.
-A refresh sends no notification.
+threshold path does, and leaves the title alone. A refresh sends no
+notification.
 
 The alerter holds an alert open on a pass in which the metric or
 the connection did not report a value, and keeps its count, since

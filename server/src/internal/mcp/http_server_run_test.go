@@ -164,7 +164,11 @@ func startTLSServer(t *testing.T, certFile, keyFile string, roots *x509.CertPool
 	string, *Server, <-chan error, tls.ConnectionState) {
 	t.Helper()
 
-	clientConfig := &tls.Config{RootCAs: roots, ServerName: "localhost"}
+	clientConfig := &tls.Config{
+		RootCAs:    roots,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
+	}
 attempts:
 	for attempt := 0; attempt < 5; attempt++ {
 		addr := freeLoopbackAddr(t)
@@ -237,6 +241,7 @@ func TestRunHTTPServesOnlyTLS13(t *testing.T) {
 	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
 		RootCAs:    roots,
 		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
 		MaxVersion: tls.VersionTLS12,
 	})
 	if err == nil {

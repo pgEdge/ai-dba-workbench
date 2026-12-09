@@ -293,6 +293,29 @@ describe('ClusterSelectionContext', () => {
             expect(result.current.currentConnection).toBeNull();
         });
 
+        it('restores the server from cluster data refreshed while the restore is pending', async () => {
+            let resolveCurrent: (value: unknown) => void = () => {};
+            mockApiGet.mockReturnValueOnce(new Promise(resolve => { resolveCurrent = resolve; }));
+            mockClusterData = baseData;
+
+            const { result, rerender } = renderHook(() => useClusterSelection(), { wrapper });
+
+            await waitFor(() => { expect(mockApiGet).toHaveBeenCalled(); });
+            const refreshedServer = { ...server1, status: 'offline' };
+            mockClusterData = [{
+                id: 'group-1',
+                name: 'prod',
+                clusters: [{ ...cluster1, servers: [refreshedServer, server2] }],
+            }];
+            rerender();
+            await act(async () => {
+                resolveCurrent({ connection_id: 1 });
+                await Promise.resolve();
+            });
+
+            expect(result.current.selectedServer).toBe(refreshedServer);
+        });
+
         it('restores the selection again after logging back in', async () => {
             mockApiGet.mockResolvedValue({ connection_id: 1 });
             mockClusterData = baseData;

@@ -115,6 +115,10 @@ export const ClusterSelectionProvider = ({ children }: ClusterSelectionProviderP
     selectedClusterRef.current = selectedCluster;
     selectedServerRef.current = selectedServer;
     selectionTypeRef.current = selectionType;
+    // The restore reads the hierarchy after its request returns, so a
+    // refresh that lands meanwhile is not lost.
+    const clusterDataRef = useRef(clusterData);
+    clusterDataRef.current = clusterData;
 
     // Whether this login's selection has been restored from the
     // server's current connection; see fetchCurrentConnection.
@@ -136,7 +140,7 @@ export const ClusterSelectionProvider = ({ children }: ClusterSelectionProviderP
             if (selectionTypeRef.current !== null) {return;}
             setCurrentConnection(data);
             // Find and set the selected server from cluster data
-            for (const group of clusterData) {
+            for (const group of clusterDataRef.current) {
                 for (const cluster of group.clusters || []) {
                     const server = cluster.servers?.find(s => s.id === data.connection_id);
                     if (server) {
@@ -149,7 +153,7 @@ export const ClusterSelectionProvider = ({ children }: ClusterSelectionProviderP
         } catch {
             // Ignore errors - current connection might not be set
         }
-    }, [user, clusterData]);
+    }, [user]);
 
     // Clear selection when user logs out
     useEffect(() => {

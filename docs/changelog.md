@@ -157,8 +157,10 @@ project adheres to
 
 - Give a SQL code block run from Ask Ellie or an AI report up to four
   minutes, rather than 30 seconds, when it contains a maintenance
-  statement such as `CREATE INDEX`, `REINDEX` or `VACUUM`. When a `CREATE INDEX CONCURRENTLY`
-  or `REINDEX CONCURRENTLY` fails or times out, the error now names the
+  statement such as `CREATE INDEX`, `REINDEX` or `VACUUM`; the nginx
+  configurations that ship with the Workbench now allow `/api/` requests
+  300 seconds to match. When a `CREATE INDEX CONCURRENTLY` or
+  `REINDEX CONCURRENTLY` fails or times out, the error now names the
   `INVALID` index it left behind and the `DROP INDEX CONCURRENTLY`
   statement that removes it. (#955)
 

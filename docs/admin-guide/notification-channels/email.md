@@ -50,7 +50,9 @@ The following table describes the settings on the `SETTINGS` tab:
 When a channel has an SMTP username and password, the Workbench sends them
 with the SMTP `PLAIN` mechanism only over an encrypted connection: implicit
 TLS when the port is 465 and `Use TLS` is on, or a connection that the
-Workbench upgrades with STARTTLS because the server advertises it.
+Workbench upgrades with STARTTLS because the server advertises it. Both forms
+accept TLS 1.2 or later for compatibility with mail servers, and negotiate
+TLS 1.3 when the mail server supports it.
 
 If the connection is not encrypted, the Workbench sends the credentials only
 when the address it actually connected to is a loopback address (`127.0.0.0/8`

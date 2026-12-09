@@ -477,6 +477,10 @@ func sendSMTPTest(s *notificationTestSender, port int, useTLS, withAuth bool) er
 // the fake server, through the guarded dialer.
 func TestSendTestEmail_Delivery(t *testing.T) {
 	serverTLS, pool := smtpFakeTLS(t)
+	// The TLS 1.2 floor on both TLS paths is deliberate, for mail
+	// servers that have not moved to TLS 1.3.
+	tls12Only := serverTLS.Clone()
+	tls12Only.MaxVersion = tls.VersionTLS12
 	tests := []struct {
 		name     string
 		b        smtpFakeBehaviour
@@ -486,6 +490,8 @@ func TestSendTestEmail_Delivery(t *testing.T) {
 	}{
 		{"implicit TLS with authentication", smtpFakeBehaviour{implicitTLS: serverTLS}, 465, true, true},
 		{"STARTTLS with authentication", smtpFakeBehaviour{startTLS: serverTLS}, 587, true, true},
+		{"implicit TLS to a TLS 1.2 server", smtpFakeBehaviour{implicitTLS: tls12Only}, 465, true, true},
+		{"STARTTLS to a TLS 1.2 server", smtpFakeBehaviour{startTLS: tls12Only}, 587, true, true},
 		{"STARTTLS not offered", smtpFakeBehaviour{}, 587, true, false},
 		{"plain", smtpFakeBehaviour{}, 25, false, false},
 		// As in the alerter, an advertised STARTTLS is used with TLS

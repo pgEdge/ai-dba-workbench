@@ -290,6 +290,31 @@ func TestEmailNotifier_SMTPDelivery(t *testing.T) {
 		}
 	})
 
+	// Both TLS paths keep a TLS 1.2 floor on purpose, for mail servers
+	// that have not moved to TLS 1.3; a server capped at TLS 1.2 must
+	// still receive the message.
+	tls12Only := serverTLS.Clone()
+	tls12Only.MaxVersion = tls.VersionTLS12
+	for _, tc := range []struct {
+		name     string
+		port     int
+		behavior smtpBehaviour
+	}{
+		{"implicit TLS to a TLS 1.2 server", 465, smtpBehaviour{implicitTLS: tls12Only}},
+		{"STARTTLS to a TLS 1.2 server", 587, smtpBehaviour{startTLS: tls12Only}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeSMTPServer(t, tc.behavior)
+			n := smtpTestNotifier(server, pool)
+			if err := n.Send(context.Background(), smtpTestChannel(tc.port, true, true), createTestPayload()); err != nil {
+				t.Fatalf("Send() = %v", err)
+			}
+			if server.messageCount() != 1 {
+				t.Errorf("server received %d message(s), want 1", server.messageCount())
+			}
+		})
+	}
+
 	t.Run("a QUIT with no reply still counts as sent", func(t *testing.T) {
 		server := newFakeSMTPServer(t, smtpBehaviour{fail: map[string]string{"QUIT": ""}})
 		n := smtpTestNotifier(server, pool)

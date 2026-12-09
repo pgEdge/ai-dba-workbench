@@ -197,6 +197,9 @@ describe('DIAGNOSIS_GUIDANCE', () => {
             'check the query statistics BEFORE attributing the problem to connection load',
         );
         expect(DIAGNOSIS_GUIDANCE).toContain('probe_name "pg_stat_statements"');
+        // The alert analysis has query_metrics but not query_database, so
+        // the table-scan check must name the collector's probe.
+        expect(DIAGNOSIS_GUIDANCE).toContain('probe_name "pg_stat_all_tables"');
         expect(DIAGNOSIS_GUIDANCE).toContain('missing index');
     });
 

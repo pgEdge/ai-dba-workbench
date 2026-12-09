@@ -16,6 +16,7 @@ import {
     TOOL_GET_ALERT_HISTORY,
     TOOL_GET_ALERT_RULES,
     TOOL_QUERY_DATABASE,
+    TOOL_QUERY_DATASTORE,
     TOOL_GET_SCHEMA_INFO,
     TOOL_LIST_PROBES,
     TOOL_DESCRIBE_PROBE,
@@ -89,12 +90,24 @@ describe('ALERT_ANALYSIS_TOOLS', () => {
         expect(ALERT_ANALYSIS_TOOLS).toContain(TOOL_GET_BLACKOUTS);
     });
 
-    it('includes exactly 7 tools', () => {
-        expect(ALERT_ANALYSIS_TOOLS).toHaveLength(7);
+    // Issue #959: query_metrics cannot name the statement behind a
+    // latency alert, so alert analysis reads it from the datastore.
+    it('contains query_datastore for per-statement statistics', () => {
+        expect(ALERT_ANALYSIS_TOOLS).toContain(TOOL_QUERY_DATASTORE);
+        expect(TOOL_QUERY_DATASTORE.inputSchema.required).toEqual(['source']);
     });
 
-    it('is a subset of SERVER_ANALYSIS_TOOLS', () => {
+    it('includes exactly 8 tools', () => {
+        expect(ALERT_ANALYSIS_TOOLS).toHaveLength(8);
+    });
+
+    it('is, apart from query_datastore, a subset of SERVER_ANALYSIS_TOOLS', () => {
+        // Server analysis can query pg_stat_statements directly with
+        // query_database, so it does not need the datastore tool.
         for (const tool of ALERT_ANALYSIS_TOOLS) {
+            if (tool === TOOL_QUERY_DATASTORE) {
+                continue;
+            }
             expect(SERVER_ANALYSIS_TOOLS).toContain(tool);
         }
     });

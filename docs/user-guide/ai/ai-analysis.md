@@ -250,6 +250,9 @@ The following tools are available to the LLM:
   mean, standard deviation, minimum, and maximum values.
 - The `query_metrics` tool queries historical metric values with time-based
   aggregation.
+- The `query_datastore` tool returns individual rows of collected statistics,
+  such as the most expensive statements in `pg_stat_statements` or the tables
+  with the most sequential scans.
 
 ## Timeline Event Context
 

@@ -161,6 +161,15 @@ project adheres to
   rather than staying silent, and a failed store no longer raises
   `probe_unavailable` for a probe that needs an extension. (#950)
 
+- Delete an auto-detected cluster when its last server is deleted,
+  rather than hiding it. The hidden cluster kept its name, so adding a
+  binary or logical replication cluster's servers again logged a
+  duplicate-key error on `clusters_group_name_unique` and left them
+  out of any cluster, and a Spock cluster whose nodes were added again
+  stayed hidden. A cluster the user deleted from the navigator stays
+  hidden as before. Clusters hidden by earlier server deletions are
+  not removed retrospectively. (#963)
+
 - Wrap long identifiers, URLs and inline code in chat replies, error
   messages and system notices inside the message bubble rather than
   letting them run past its right edge. Fenced code blocks and tables

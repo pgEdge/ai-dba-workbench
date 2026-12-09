@@ -646,11 +646,16 @@ func (d *Datastore) CreateConnection(ctx context.Context, params ConnectionCreat
 // the rows of every table outside the metrics schema that would cascade
 // from the row (alerts, blackouts, thresholds, relationships and so
 // on). When the connection was the last member of an auto-detected
-// cluster, that cluster is soft-dismissed so it stops appearing in
-// autocomplete results (issue #238); user-created clusters
-// (auto_cluster_key IS NULL) are left alone, because auto-detection
-// only inserts rows for unseen auto_cluster_key values and an empty
-// auto-detected row would otherwise persist forever.
+// cluster, that cluster is deleted, so it stops appearing in
+// autocomplete results (issue #238) and does not linger as an orphan
+// (issue #963). Dismissing it instead left a row that still held its
+// name in its group, so re-adding the server, which gives a binary or
+// logical cluster a new auto_cluster_key, failed on
+// clusters_group_name_unique, and the dismissal hid a Spock cluster,
+// whose key does not change, for good. A cluster the user dismissed
+// keeps its row, since that row is what stops auto-detection
+// recreating it, and user-created clusters (auto_cluster_key IS NULL)
+// are left alone.
 //
 // The transaction runs under a local statement_timeout of
 // ConnectionDeleteTimeout, overriding the pool-wide one, so that a
@@ -710,23 +715,21 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	}
 
 	// If the connection belonged to an auto-detected cluster and
-	// that cluster is now empty, soft-dismiss the cluster so it
-	// disappears from autocomplete results. We perform the check
-	// inside the transaction to keep the decision and the UPDATE
+	// that cluster is now empty, delete it. We perform the check
+	// inside the transaction to keep the decision and the DELETE
 	// consistent against concurrent inserts.
 	if clusterID.Valid {
 		_, err = tx.Exec(ctx, `
-            UPDATE clusters
-            SET dismissed = TRUE,
-                updated_at = CURRENT_TIMESTAMP
+            DELETE FROM clusters
             WHERE id = $1
               AND auto_cluster_key IS NOT NULL
+              AND dismissed = FALSE
               AND NOT EXISTS (
                   SELECT 1 FROM connections WHERE cluster_id = $1
               )
         `, clusterID.Int64)
 		if err != nil {
-			return fmt.Errorf("failed to dismiss empty auto-detected cluster: %w", err)
+			return fmt.Errorf("failed to delete empty auto-detected cluster: %w", err)
 		}
 	}
 

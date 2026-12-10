@@ -159,8 +159,9 @@ func freeLoopbackAddr(t *testing.T) string {
 // against the test certificate, so a foreign listener that took the
 // port cannot pass for the server. It returns the address, the server,
 // the channel RunHTTP's result arrives on, and the client's connection
-// state from the readiness handshake.
-func startTLSServer(t *testing.T, certFile, keyFile string, roots *x509.CertPool) (
+// state from the readiness handshake. chainFile may be empty.
+func startTLSServer(t *testing.T, certFile, keyFile, chainFile string,
+	roots *x509.CertPool) (
 	string, *Server, <-chan error, tls.ConnectionState) {
 	t.Helper()
 
@@ -180,6 +181,7 @@ attempts:
 				TLSEnable: true,
 				CertFile:  certFile,
 				KeyFile:   keyFile,
+				ChainFile: chainFile,
 			})
 		}()
 
@@ -230,7 +232,7 @@ func TestRunHTTPServesOnlyTLS13(t *testing.T) {
 		t.Fatal("failed to add the test certificate to the root pool")
 	}
 
-	addr, server, runErr, state := startTLSServer(t, certFile, keyFile, roots)
+	addr, server, runErr, state := startTLSServer(t, certFile, keyFile, "", roots)
 
 	if state.Version != tls.VersionTLS13 {
 		t.Errorf("default client negotiated %s, want TLS 1.3",
@@ -249,6 +251,41 @@ func TestRunHTTPServesOnlyTLS13(t *testing.T) {
 			tls.VersionName(conn.ConnectionState().Version))
 		_ = conn.Close()
 	}
+
+	stopTLSServer(t, server, runErr)
+}
+
+// TestRunHTTPServesTheChain checks that the listener RunHTTP starts
+// sends the chain file's certificates after the server certificate:
+// ListenAndServeTLS reloads the key pair when given file names, which
+// drops the chain and serves one certificate.
+func TestRunHTTPServesTheChain(t *testing.T) {
+	t.Parallel()
+
+	certFile, keyFile := writeSelfSignedCert(t, t.TempDir())
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatalf("failed to read the certificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to add the test certificate to the root pool")
+	}
+
+	// The certificate file doubles as a one-certificate chain file.
+	_, server, runErr, state := startTLSServer(t, certFile, keyFile, certFile, roots)
+
+	if n := len(state.PeerCertificates); n != 2 {
+		t.Errorf("server sent %d certificates, want 2 with the chain", n)
+	}
+
+	stopTLSServer(t, server, runErr)
+}
+
+// stopTLSServer shuts down a server started by startTLSServer and
+// checks that RunHTTP then returns nil.
+func stopTLSServer(t *testing.T, server *Server, runErr <-chan error) {
+	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

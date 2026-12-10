@@ -51,23 +51,26 @@ func (m *MMRSelector) SelectChunks(chunks []ScoredChunk, maxChunks int) []Scored
 		maxScore = 1.0
 	}
 
-	normalizedChunks := make([]ScoredChunk, len(chunks))
-	copy(normalizedChunks, chunks)
-	for i := range normalizedChunks {
-		normalizedChunks[i].Score /= maxScore
+	// Keep the normalised relevance separately and track candidates by
+	// their index into chunks, so each selected chunk keeps its own
+	// original score however far MMR reorders the selection.
+	relevances := make([]float64, len(chunks))
+	remaining := make([]int, len(chunks))
+	for i := range chunks {
+		relevances[i] = chunks[i].Score / maxScore
+		remaining[i] = i
 	}
 
 	// MMR iterative selection
 	selected := []ScoredChunk{}
-	remaining := normalizedChunks
 
 	for len(selected) < maxChunks && len(remaining) > 0 {
 		bestIdx := -1
 		bestMMRScore := -math.MaxFloat64
 
-		for i, candidate := range remaining {
-			relevance := candidate.Score
-			diversity := m.diversityScore(candidate, selected)
+		for i, chunkIdx := range remaining {
+			relevance := relevances[chunkIdx]
+			diversity := m.diversityScore(chunks[chunkIdx], selected)
 
 			// MMR formula: λ * relevance + (1-λ) * diversity
 			mmrScore := m.lambda*relevance + (1.0-m.lambda)*diversity
@@ -82,10 +85,8 @@ func (m *MMRSelector) SelectChunks(chunks []ScoredChunk, maxChunks int) []Scored
 			break
 		}
 
-		// Add best candidate to selected (restore original score)
-		selectedChunk := remaining[bestIdx]
-		selectedChunk.Score = chunks[len(selected)].Score // Restore original score
-		selected = append(selected, selectedChunk)
+		// Add best candidate to selected, with its own original score
+		selected = append(selected, chunks[remaining[bestIdx]])
 
 		// Remove from remaining
 		remaining = append(remaining[:bestIdx], remaining[bestIdx+1:]...)

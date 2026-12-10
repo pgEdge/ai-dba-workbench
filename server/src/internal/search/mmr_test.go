@@ -350,3 +350,90 @@ func TestMMRBalancedSelection(t *testing.T) {
 		t.Errorf("expected first chunk from row 1, got row %v", result[0].SourceRowID)
 	}
 }
+
+// TestMMRSelectChunks_PreservesOwnScore checks that every selected chunk
+// carries its own original (un-normalised) score, including when the
+// diversity term picks chunks out of their original order (issue #982).
+func TestMMRSelectChunks_PreservesOwnScore(t *testing.T) {
+	type want struct {
+		rowID any
+		text  string
+		score float64
+	}
+
+	tests := []struct {
+		name      string
+		lambda    float64
+		maxChunks int
+		chunks    []ScoredChunk
+		want      []want
+	}{
+		{
+			name:      "relevance only keeps original order and raw scores",
+			lambda:    1.0,
+			maxChunks: 2,
+			chunks: []ScoredChunk{
+				{Text: "alpha beta", Score: 12.5, SourceRowID: 1},
+				{Text: "gamma delta", Score: 7.25, SourceRowID: 2},
+				{Text: "epsilon zeta", Score: 3.0, SourceRowID: 3},
+			},
+			want: []want{{1, "alpha beta", 12.5}, {2, "gamma delta", 7.25}},
+		},
+		{
+			name:      "diversity skips an adjacent chunk from the same row",
+			lambda:    0.0,
+			maxChunks: 2,
+			chunks: []ScoredChunk{
+				{Text: "postgresql query one", Score: 10.0, SourceRowID: 1, SourceColumn: "content", ChunkIndex: 0},
+				{Text: "postgresql query two", Score: 9.0, SourceRowID: 1, SourceColumn: "content", ChunkIndex: 1},
+				{Text: "mysql database info", Score: 8.0, SourceRowID: 2, SourceColumn: "content", ChunkIndex: 0},
+				{Text: "sqlite overview text", Score: 7.0, SourceRowID: 3, SourceColumn: "content", ChunkIndex: 0},
+			},
+			want: []want{{1, "postgresql query one", 10.0}, {2, "mysql database info", 8.0}},
+		},
+		{
+			name:      "balanced selection picks a lower ranked chunk before a similar one",
+			lambda:    0.5,
+			maxChunks: 3,
+			chunks: []ScoredChunk{
+				{Text: "alpha beta", Score: 4.0, SourceRowID: 1, SourceColumn: "content", ChunkIndex: 0},
+				{Text: "alpha gamma", Score: 3.8, SourceRowID: 1, SourceColumn: "content", ChunkIndex: 1},
+				{Text: "delta epsilon", Score: 2.0, SourceRowID: 2, SourceColumn: "content", ChunkIndex: 0},
+				{Text: "zeta theta", Score: 1.0, SourceRowID: 3, SourceColumn: "content", ChunkIndex: 0},
+			},
+			want: []want{
+				{1, "alpha beta", 4.0},
+				{2, "delta epsilon", 2.0},
+				{1, "alpha gamma", 3.8},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			original := make([]ScoredChunk, len(tt.chunks))
+			copy(original, tt.chunks)
+
+			result := NewMMRSelector(tt.lambda).SelectChunks(tt.chunks, tt.maxChunks)
+			if len(result) != len(tt.want) {
+				t.Fatalf("expected %d chunks, got %d", len(tt.want), len(result))
+			}
+
+			for i, w := range tt.want {
+				got := result[i]
+				if got.SourceRowID != w.rowID || got.Text != w.text || got.Score != w.score {
+					t.Errorf("chunk %d: expected row %v %q score %v, got row %v %q score %v",
+						i, w.rowID, w.text, w.score, got.SourceRowID, got.Text, got.Score)
+				}
+			}
+
+			for i := range original {
+				if tt.chunks[i].Text != original[i].Text || tt.chunks[i].Score != original[i].Score {
+					t.Errorf("input chunk %d was modified", i)
+				}
+			}
+		})
+	}
+}

@@ -54,6 +54,19 @@ monitored server;
 [Preparing Monitored Servers](monitored-database-privileges.md)
 describes those privileges.
 
+Store the password for a monitored server on the connection itself.
+The server and collector authenticate to a monitored server with the
+password stored on the connection, or with an empty password when
+none is stored, and never take one from the service account's
+`~/.pgpass` file, a password file named by `PGPASSFILE`, the
+`PGPASSWORD` environment variable, or a connection service file named
+by `PGSERVICE`. A connection that relied on one of those sources
+fails to authenticate until you add the password to it. A monitored
+server that trusts the connection's role, or authenticates it with a
+client certificate, needs no stored password. The datastore connection
+keeps the standard PostgreSQL defaults, so the `.pgpass` file and
+`PGPASSWORD` still work for it.
+
 ## Connection Targets and SSL Files
 
 The server checks the target and the SSL file settings of a connection

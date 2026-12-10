@@ -231,6 +231,15 @@ moved.
   `~/.postgresql/root.crt` and `PGSSLROOTCERT` deliberately still
   apply: they only tighten server verification and send nothing. The
   datastore connection is operator-configured and keeps the defaults.
+- The same builders must always set `password` (empty when none is
+  stored) and `passfile` to `connstring.EmptyPassfile` (`/dev/null`).
+  Otherwise pgx fills the password from `PGPASSWORD`, a `PGSERVICE`
+  entry or the service account's `~/.pgpass`, which it looks up by
+  `host` whilst the dial goes to `hostaddr`, so a user-chosen
+  `hostaddr` receives another server's password. The server sends the
+  empty password as the `password=` query parameter, because pgx's
+  URL parser drops an empty `user:@` password; `monitoredConnStringKeys`
+  must keep `passfile`.
 - pgx `ParseConfig` errors must never reach a response: they quote the
   connection string with the password redacted only on a best-effort
   basis, and name SSL file paths. `Client.ConnectTo` returns

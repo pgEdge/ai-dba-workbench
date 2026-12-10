@@ -2525,7 +2525,8 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "secret",
 			databaseOverride: "",
-			wantContains:     []string{"postgres://user:secret@localhost:5432/mydb"},
+			wantContains:     []string{"postgres://user:secret@localhost:5432/mydb?passfile=%2Fdev%2Fnull"},
+			wantNotContains:  []string{"password="},
 		},
 		{
 			name: "no password",
@@ -2537,7 +2538,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"postgres://user@localhost:5432/mydb"},
+			wantContains:     []string{"postgres://user@localhost:5432/mydb?passfile=%2Fdev%2Fnull&password="},
 			wantNotContains:  []string{":@"},
 		},
 		{
@@ -2600,7 +2601,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"?sslcertmode=disable&sslmode=require"},
+			wantContains:     []string{"?passfile=%2Fdev%2Fnull&password=&sslcertmode=disable&sslmode=require"},
 		},
 		{
 			name: "without ssl mode",

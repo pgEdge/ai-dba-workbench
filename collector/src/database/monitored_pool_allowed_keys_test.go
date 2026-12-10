@@ -104,7 +104,7 @@ func TestMonitoredConnStringKeysMatchBuilder(t *testing.T) {
 }
 
 // TestMonitoredPoolConfigRejectsUnlistedKeys checks that a monitored
-// connection string carrying servicefile, service or passfile is refused
+// connection string carrying servicefile or service is refused
 // with ErrInvalidMonitoredConnString, in keyword/value and URL form,
 // without the error repeating the string.
 func TestMonitoredPoolConfigRejectsUnlistedKeys(t *testing.T) {
@@ -114,11 +114,6 @@ func TestMonitoredPoolConfigRejectsUnlistedKeys(t *testing.T) {
 	if err := os.WriteFile(serviceFile,
 		[]byte("[redirect]\nhost=192.0.2.66\nsslmode=disable\n"), 0o600); err != nil {
 		t.Fatalf("write service file: %v", err)
-	}
-	passFile := filepath.Join(dir, "pgpass")
-	if err := os.WriteFile(passFile,
-		[]byte("*:*:*:*:pw-from-passfile\n"), 0o600); err != nil {
-		t.Fatalf("write passfile: %v", err)
 	}
 
 	base := "host=db.example.com port=5432 dbname=d user=u password=Sup3rSecretPw sslmode=require"
@@ -141,16 +136,14 @@ func TestMonitoredPoolConfigRejectsUnlistedKeys(t *testing.T) {
 		"with host":               base + " servicefile='" + serviceFile + "' service=redirect",
 		"servicefile":             base + " servicefile='" + serviceFile + "'",
 		"service":                 base + " service=redirect",
-		"passfile":                "host=db.example.com dbname=d user=u sslmode=require passfile='" + passFile + "'",
 		"url servicefile":         "postgresql://u:Sup3rSecretPw@db.example.com/d?servicefile=" + serviceFile + "&service=redirect",
-		"url passfile":            "postgresql://u@db.example.com/d?passfile=" + passFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := monitoredPoolConfig(connStr, 1, 0)
 			if !errors.Is(err, ErrInvalidMonitoredConnString) {
 				t.Fatalf("err = %v, want ErrInvalidMonitoredConnString", err)
 			}
-			for _, leak := range []string{"Sup3rSecretPw", serviceFile, passFile, "db.example.com"} {
+			for _, leak := range []string{"Sup3rSecretPw", serviceFile, "db.example.com"} {
 				if strings.Contains(err.Error(), leak) {
 					t.Errorf("error %q contains %q", err, leak)
 				}

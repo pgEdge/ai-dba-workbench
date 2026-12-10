@@ -705,9 +705,10 @@ func describeParseConfigError(err error) string {
 // parseMonitoredConnString parses a monitored connection string into a
 // pool configuration, refusing any key the builder does not emit before
 // pgx acts on it. pgx honors servicefile and service (whose entries
-// supply host, port and sslmode wherever the string omits them) and
-// reads passfile from disk, so a key slipped in by an escaping bug or a
-// future caller must not get that far. pgxpool (v5.12.0) has no
+// supply host, port and sslmode wherever the string omits them), so a
+// key slipped in by an escaping bug or a future caller must not get
+// that far. passfile is allowed because the builder always names an
+// empty one (connstring.EmptyPassfile). pgxpool (v5.12.0) has no
 // ParseConfigWithOptions, so pgconn checks the keys first, which it does
 // before touching the filesystem; every key pgx or pgxpool handle beyond
 // pgconn's is outside the allow-list, so the second parse fails only
@@ -814,6 +815,7 @@ var monitoredConnStringKeys = []string{
 	"dbname",
 	"user",
 	"password",
+	"passfile",
 	"sslmode",
 	"sslcert",
 	"sslkey",
@@ -876,13 +878,19 @@ func buildMonitoredConnectionParams(conn MonitoredConnection, databaseName strin
 
 	params["user"] = conn.Username
 
-	// Decrypt password if encrypted
+	// The password is always set, empty when none is stored, and the
+	// password file is pinned to an empty one, so that pgx never takes a
+	// password from PGPASSWORD, PGSERVICE or the collector's ~/.pgpass
+	// (keyed on host, whilst the dial goes to hostaddr); see
+	// connstring.EmptyPassfile.
+	params[connstring.PasswordKey] = ""
+	params[connstring.PassfileKey] = connstring.EmptyPassfile
 	if conn.PasswordEncrypted.Valid && conn.PasswordEncrypted.String != "" {
 		decryptedPassword, err := crypto.DecryptPassword(conn.PasswordEncrypted.String, serverSecret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decrypt password for connection %d: %w", conn.ID, err)
 		}
-		params["password"] = decryptedPassword
+		params[connstring.PasswordKey] = decryptedPassword
 	}
 
 	if err := checkMonitoredSSLPaths(conn, sslCertDir); err != nil {

@@ -179,8 +179,11 @@ Workbench set `proxy_read_timeout` to 300 seconds.
 A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` statement that fails or
 is cancelled leaves its new index behind, marked `INVALID`; queries do not use
 the index, but every write to the table still maintains it. When this happens,
-the error names each index the statement left behind and gives the
-`DROP INDEX CONCURRENTLY` statement that removes it.
+the error names each index left `INVALID` while the statement ran and gives the
+`DROP INDEX CONCURRENTLY` statement that removes it. Another session could
+have created one of those indexes concurrently, so confirm that an index
+belongs to this operation, for example with `\d` on the table, before you
+drop it.
 
 ### SQL Extraction
 

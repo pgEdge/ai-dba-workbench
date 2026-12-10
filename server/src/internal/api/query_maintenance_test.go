@@ -189,7 +189,7 @@ func TestReportInvalidIndexes(t *testing.T) {
 			map[string]string{"1": "old_idx"},
 			map[string]string{"1": "old_idx", "3": "b_idx", "2": `"A idx"`})
 		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
-		want := `left the INVALID indexes "A idx", b_idx behind`
+		want := `The indexes "A idx", b_idx were left INVALID while this statement ran`
 		if !strings.Contains(got.Error, want) ||
 			!strings.Contains(got.Error,
 				`DROP INDEX CONCURRENTLY "A idx"; DROP INDEX CONCURRENTLY b_idx;`) ||
@@ -204,7 +204,7 @@ func TestReportInvalidIndexes(t *testing.T) {
 			map[string]string{"5": "public.busy_idx"},
 			map[string]string{"5": "public.busy_idx", "6": "public.i"})
 		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
-		if !strings.Contains(got.Error, "left the INVALID index public.i behind") ||
+		if !strings.Contains(got.Error, "The index public.i was left INVALID while this statement ran") ||
 			strings.Contains(got.Error, "busy_idx") {
 			t.Errorf("error = %q", got.Error)
 		}
@@ -215,7 +215,9 @@ func TestReportInvalidIndexes(t *testing.T) {
 		list, _ := fakeLister(map[string]string{},
 			map[string]string{"7": "public.i"})
 		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
-		if !strings.Contains(got.Error, "left the INVALID index public.i behind") {
+		if !strings.Contains(got.Error, "The index public.i was left INVALID while this statement ran") ||
+			!strings.Contains(got.Error, "Another session could have created one concurrently") ||
+			!strings.Contains(got.Error, "confirm that each belongs to this operation") {
 			t.Errorf("error = %q", got.Error)
 		}
 	})
@@ -274,7 +276,7 @@ func TestExecuteQuery_FailedConcurrentIndexBuildReportsInvalidIndex(t *testing.T
 			rec.Body.String())
 	}
 	got := resp.Results[0].Error
-	if !strings.Contains(got, "left the INVALID index "+index+" behind") ||
+	if !strings.Contains(got, "The index "+index+" was left INVALID while this statement ran") ||
 		!strings.Contains(got, "DROP INDEX CONCURRENTLY "+index+";") {
 		t.Errorf("error = %q", got)
 	}

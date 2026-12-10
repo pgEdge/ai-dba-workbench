@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 	"github.com/pgedge/ai-workbench/server/internal/tsv"
@@ -289,10 +290,17 @@ func executeReadOnlyQuery(
 
 // safeToolQueryError sanitizes a query execution error for MCP tool
 // responses. For recognized PostgreSQL errors it returns the server
-// message; for known transient conditions it returns a descriptive
+// message, except for errors raised whilst connecting, which describe
+// whatever host the pool dialed and so are logged and replaced with
+// generic text; for known transient conditions it returns a descriptive
 // message. All other errors are logged and replaced with a generic
 // message to avoid leaking internal details.
 func safeToolQueryError(prefix string, err error) string {
+	if database.IsConnectFailure(err) {
+		log.Printf("Tool query connection error: %v", err)
+		return fmt.Sprintf("%sconnection error; the database may be unreachable", prefix)
+	}
+
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if pgErr.Detail != "" {

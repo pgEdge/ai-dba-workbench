@@ -18,6 +18,7 @@ import (
 	"maps"
 	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -188,6 +189,14 @@ func (m *MonitoredConnectionPoolManager) openConnections(connectionID int) int {
 	return total
 }
 
+// ErrNoConnectionSlot is wrapped by the error GetConnection and
+// GetConnectionForDatabase return when the context ends whilst they wait
+// for one of the connection's pool.max_connections_per_server slots.
+// Every slot is then held by another probe on a server the collector has
+// already reached, so the failure says nothing about whether that server
+// can be reached and must not be recorded as a connection failure.
+var ErrNoConnectionSlot = errors.New("no connection slot became free")
+
 // GetConnection retrieves a connection for a monitored database
 func (m *MonitoredConnectionPoolManager) GetConnection(ctx context.Context, conn MonitoredConnection, serverSecret string) (*pgxpool.Conn, error) {
 	return m.GetConnectionForDatabase(ctx, conn, "", serverSecret)
@@ -198,7 +207,7 @@ func (m *MonitoredConnectionPoolManager) GetConnection(ctx context.Context, conn
 func (m *MonitoredConnectionPoolManager) GetConnectionForDatabase(ctx context.Context, conn MonitoredConnection, databaseName string, serverSecret string) (*pgxpool.Conn, error) {
 	// Acquire a slot from the semaphore (blocks if all slots are in use)
 	if err := m.acquireSlot(ctx, conn.ID); err != nil {
-		return nil, fmt.Errorf("failed to acquire connection slot: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrNoConnectionSlot, err)
 	}
 
 	pgxConn, pending, err := m.acquireWithinCap(ctx, conn, databaseName, serverSecret)
@@ -821,6 +830,14 @@ var monitoredConnStringKeys = []string{
 	"connect_timeout",
 }
 
+// MonitoredConnectTimeout is the connect_timeout of every monitored
+// connection: the longest a connect attempt to one address of a
+// monitored server takes to fail. The scheduler holds the write of a
+// failed connect to connections.connection_error until this long after
+// the probe started, so that a refused port and a filtered one are
+// stored at the same time.
+const MonitoredConnectTimeout = 10 * time.Second
+
 // buildMonitoredConnectionParams returns the libpq parameters for a
 // monitored connection, with an optional database name override.
 // sslCertDir is connection_security.ssl_cert_dir, which every stored SSL
@@ -891,8 +908,8 @@ func buildMonitoredConnectionParams(conn MonitoredConnection, databaseName strin
 	// Set application name to identify monitoring connections
 	params["application_name"] = ApplicationName
 
-	// Set connection timeout (10 seconds)
-	params["connect_timeout"] = "10"
+	// Bound each address's connect attempt; see MonitoredConnectTimeout.
+	params["connect_timeout"] = strconv.Itoa(int(MonitoredConnectTimeout / time.Second))
 
 	return params, nil
 }

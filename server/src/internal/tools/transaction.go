@@ -50,7 +50,10 @@ type ReadOnlyTx = ManagedTx
 func BeginReadOnlyTx(ctx context.Context, pool *pgxpool.Pool) (rot *ManagedTx, errResp *mcp.ToolResponse, cleanup func()) {
 	tx, err := database.BeginRollbackOnlyTx(ctx, pool)
 	if err != nil {
-		resp, _ := mcp.NewToolError(fmt.Sprintf("Failed to begin transaction: %v", err)) //nolint:errcheck // NewToolError always succeeds
+		// Begin can dial a new connection, so its error may describe the
+		// host the pool reached; safeToolQueryError keeps that out of the
+		// response.
+		resp, _ := mcp.NewToolError(safeToolQueryError("Failed to begin transaction: ", err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp, func() {}
 	}
 

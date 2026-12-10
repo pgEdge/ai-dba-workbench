@@ -74,6 +74,10 @@ var (
 // orphan DBs would inflate per-test work and eventually exhaust
 // PostgreSQL's max_connections limit.
 func TestMain(m *testing.M) {
+	// Store a failed connect at once rather than hold it for
+	// MonitoredConnectTimeout, so that tests exercising one do not each
+	// wait ten seconds; TestHoldFailedConnect checks the hold.
+	defaultFailedConnectFloor = 0
 	code := m.Run()
 	teardownIntegration()
 	os.Exit(code)
@@ -686,8 +690,8 @@ func TestSchedulerExecuteProbeForServerWide_ConnectionFailure(t *testing.T) {
 	if !connErr {
 		t.Error("expected connection error for unreachable host")
 	}
-	if !strings.Contains(msg, "connection error") {
-		t.Errorf("unexpected error message: %s", msg)
+	if msg != database.StoredConnectionError {
+		t.Errorf("error message: got %q, want %q", msg, database.StoredConnectionError)
 	}
 }
 

@@ -73,6 +73,24 @@ healthy one at all. (A wholly unreachable server is far cheaper,
 around 1.5 to 2 slots, because `connect_timeout=10` fails its connect
 in ten seconds.)
 
+When that timeout expires, `executeProbeForConnection` stores
+`database.StoredConnectionError` and removes the pool only if the
+initial `GetConnection` failed (nothing was connected); a probe that
+connected and then ran out of time records a failed `probe_availability`
+row instead. A timeout spent waiting for one of the connection's
+`max_connections_per_server` slots is neither: `GetConnectionForDatabase`
+wraps `database.ErrNoConnectionSlot`, and the scheduler logs it through
+`logSlotWait` and skips the run without marking the server offline,
+because a busy server is reachable and `RemovePool` would block on the
+connections other probes hold. `stored_connection_error_test.go` and
+`TestExecuteProbe_ConnectionRequestFailures` cover the three cases.
+Before a changed error is written, `holdFailedConnect` sleeps until
+`failedConnectFloor` (`database.MonitoredConnectTimeout`, 10 s) has
+passed since the probe started, outside the 5 s datastore context, so
+a refused port is stored no sooner than a filtered one. The integration
+TestMain sets `defaultFailedConnectFloor = 0`; tests of the hold
+inject `ps.now` and `ps.sleep` rather than sleeping.
+
 `scheduler.max_concurrent_probes_per_connection` (default 2) is the
 answer: each connection gets its own counting semaphore in
 `ps.connSlots`, created lazily by `connSlotsFor` on first acquisition.

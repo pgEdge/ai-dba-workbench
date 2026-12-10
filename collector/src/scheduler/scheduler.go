@@ -64,7 +64,21 @@ type ProbeScheduler struct {
 	// startupJitter bounds the random delay applied before the first
 	// execution of a past-due probe.
 	startupJitter time.Duration
+
+	// failedConnectFloor is the least time after a probe starts at which
+	// it stores a failed connect in connections.connection_error; see
+	// holdFailedConnect. now and sleep are its clock, replaceable so that
+	// tests need not wait in real time.
+	failedConnectFloor time.Duration
+	now                func() time.Time
+	sleep              func(ctx context.Context, d time.Duration)
 }
+
+// defaultFailedConnectFloor is the failedConnectFloor NewProbeScheduler
+// sets. It is a variable so that the package's tests can lower it for
+// every scheduler they build, rather than wait it out on each failed
+// connect.
+var defaultFailedConnectFloor = database.MonitoredConnectTimeout
 
 // defaultMaxConcurrentProbes is used when the supplied configuration
 // reports a non-positive cap, which would otherwise deadlock every
@@ -123,6 +137,36 @@ func NewProbeScheduler(datastore *database.Datastore, poolManager *database.Moni
 		connSlots:        make(map[int]chan struct{}),
 		maxProbesPerConn: perConn,
 		startupJitter:    jitter,
+
+		failedConnectFloor: defaultFailedConnectFloor,
+		now:                time.Now,
+		sleep:              sleepContext,
+	}
+}
+
+// sleepContext waits for d, or until ctx ends if that is sooner.
+func sleepContext(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// holdFailedConnect waits, before a failed connect is stored, until
+// failedConnectFloor has passed since the probe started at startTime.
+// The server returns connections.connection_error, so the moment it is
+// written is visible to anyone who can save a connection and poll it. A
+// refused port, a failed password or a peer that closes fails within
+// milliseconds, whilst a filtered port or a silent host fails only when
+// connect_timeout expires, so writing at once would tell them apart and
+// let such a user scan the hosts and ports the collector can reach.
+// Holding every failure to the floor makes them look alike. The hold
+// ends early when the scheduler shuts down.
+func (ps *ProbeScheduler) holdFailedConnect(startTime time.Time) {
+	if remaining := ps.failedConnectFloor - ps.now().Sub(startTime); remaining > 0 {
+		ps.sleep(ps.ctx, remaining)
 	}
 }
 
@@ -647,6 +691,14 @@ func classifyProbeResult(metrics []map[string]any, err error) extensionStatus {
 	}
 }
 
+// logSlotWait logs a probe skipped because its context ended whilst it
+// waited for one of the connection's pool slots, which every other probe
+// on that server was holding; it is not a connection failure.
+func logSlotWait(probeName, connName string, maxWaitSeconds int) {
+	logger.Errorf("Skipping probe %s on %s: no connection slot became free within %d seconds; consider raising pool.max_connections_per_server or pool.monitored_max_wait_seconds",
+		probeName, connName, maxWaitSeconds)
+}
+
 // executeProbeForConnection executes a probe against a single monitored connection
 func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) {
 	config := probe.GetConfig()
@@ -664,7 +716,7 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		logger.Infof("Connection %d (%s) was updated, invalidated cached pool", conn.ID, conn.Name)
 	}
 
-	startTime := time.Now()
+	startTime := ps.now()
 
 	// Create a timeout context for this probe execution using configured timeout
 	// This ensures that if a connection hangs, we don't wait forever
@@ -689,19 +741,27 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		allMetrics, connectionError, connectionErrorMsg, extStatus, executed = ps.executeProbeForServerWide(execCtx, probe, conn)
 	}
 
-	// Check if we hit the timeout
+	// Check if we hit the timeout. A probe that timed out after it had
+	// connected is recorded as unavailable. One that timed out before any
+	// connection was established, which happens when
+	// monitored_max_wait_seconds is shorter than the time the dial takes
+	// to fail, has failed to connect like any other, so it falls through
+	// to store StoredConnectionError; returning here would leave the
+	// connection shown as initializing rather than offline.
 	if execCtx.Err() == context.DeadlineExceeded {
 		logger.Errorf("Probe %s execution timed out for connection %s (timeout: %d seconds)",
 			config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
-		// Record timeout as unavailable
-		var extName *string
-		if ep, ok := probe.(probes.ExtensionProbe); ok {
-			name := ep.GetExtensionName()
-			extName = &name
+		if !connectionError {
+			// Record timeout as unavailable
+			var extName *string
+			if ep, ok := probe.(probes.ExtensionProbe); ok {
+				name := ep.GetExtensionName()
+				extName = &name
+			}
+			reason := "probe execution timed out"
+			ps.recordAvailability(conn.ID, config.Name, extName, false, &reason)
+			return
 		}
-		reason := "probe execution timed out"
-		ps.recordAvailability(conn.ID, config.Name, extName, false, &reason)
-		return
 	}
 
 	// If we have metrics, store them all at once
@@ -745,6 +805,11 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 	}
 
 	if errorChanged {
+		// Hold before taking a datastore connection, so that the wait
+		// neither holds one nor eats into the write's own timeout.
+		if connectionError {
+			ps.holdFailedConnect(startTime)
+		}
 		dsCtx, dsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dsCancel()
 
@@ -965,16 +1030,20 @@ func (ps *ProbeScheduler) prepareDatabaseScopedProbe(ctx context.Context, config
 				config.Name, conn.Name)
 			return nil, 0, nil, false, "", false
 		}
+		if errors.Is(err, database.ErrNoConnectionSlot) {
+			logSlotWait(config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			return nil, 0, nil, false, "", false
+		}
 
 		// Check if this was a timeout/cancellation
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to monitored database %s for probe %s: %v",
 				conn.Name, config.Name, err)
 		}
-		return nil, 0, nil, true, fmt.Sprintf("connection error: %v", err), false
+		return nil, 0, nil, true, database.StoredConnectionError, false
 	}
 
 	// Detect and cache PostgreSQL version
@@ -1086,8 +1155,8 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		}
 
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s/%s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, dbName, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s/%s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, dbName, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to %s/%s for probe %s: %v",
 				conn.Name, dbName, config.Name, err)
@@ -1201,17 +1270,20 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 				config.Name, conn.Name)
 			return metrics, false, "", extStatus, false
 		}
+		if errors.Is(err, database.ErrNoConnectionSlot) {
+			logSlotWait(config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			return metrics, false, "", extStatus, false
+		}
 
 		// Check if this was a timeout/cancellation
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to monitored database %s for probe %s: %v",
 				conn.Name, config.Name, err)
 		}
-		errMsg := fmt.Sprintf("connection error: %v", err)
-		return metrics, true, errMsg, extStatus, false
+		return metrics, true, database.StoredConnectionError, extStatus, false
 	}
 
 	// Detect and cache PostgreSQL version

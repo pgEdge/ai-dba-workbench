@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"strings"
 	"testing"
 
@@ -336,6 +337,25 @@ func TestParseLimitOffset(t *testing.T) {
 	}
 }
 
+// timedOutConnectError returns the *pgconn.ConnectError pgx reports when
+// the dial for a connect fails because its context deadline expired.
+func timedOutConnectError(t *testing.T) error {
+	t.Helper()
+	cfg, err := pgconn.ParseConfig("postgres://u@192.0.2.1:5432/x?sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+	conn, err := pgconn.ConnectConfig(context.Background(), cfg)
+	if err == nil {
+		_ = conn.Close(context.Background())
+		t.Fatal("connect succeeded, want it to fail")
+	}
+	return err
+}
+
 func TestSafeToolQueryError(t *testing.T) {
 	cases := []struct {
 		name string
@@ -345,6 +365,18 @@ func TestSafeToolQueryError(t *testing.T) {
 		{"pg error", &pgconn.PgError{Message: "relation missing"}, "p: relation missing"},
 		{"pg error with detail", &pgconn.PgError{Message: "bad", Detail: "why"}, "p: bad (why)"},
 		{"wrapped pg error", fmt.Errorf("wrap: %w", &pgconn.PgError{Message: "inner"}), "p: inner"},
+		{"fatal pg error", &pgconn.PgError{Severity: "FATAL", Code: "XX000", Message: "secret"},
+			"p: connection error; the database may be unreachable"},
+		{"unlocalized panic", &pgconn.PgError{Severity: "PANIK", SeverityUnlocalized: "PANIC", Message: "secret"},
+			"p: connection error; the database may be unreachable"},
+		{"class 28 pg error", fmt.Errorf("connect: %w", &pgconn.PgError{Code: "28000", Message: "no pg_hba.conf entry for host 192.0.2.1, secret"}),
+			"p: connection error; the database may be unreachable"},
+		{"class 08 pg error", &pgconn.PgError{Code: "08006", Message: "secret"},
+			"p: connection error; the database may be unreachable"},
+		{"class 3D pg error", &pgconn.PgError{Code: "3D000", Message: "database \"secret\" does not exist"},
+			"p: connection error; the database may be unreachable"},
+		{"timed-out connect", timedOutConnectError(t),
+			"p: connection error; the database may be unreachable"},
 		{"deadline", context.DeadlineExceeded, "p: query timed out"},
 		{"canceled", fmt.Errorf("x: %w", context.Canceled), "p: query was canceled"},
 		{"connection", errors.New("dial tcp 192.0.2.1:5432: Connection Refused"),

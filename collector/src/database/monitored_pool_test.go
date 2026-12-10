@@ -12,6 +12,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -484,8 +485,9 @@ func TestPoolManager_GetConnection_SemaphoreExhausted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	mc := MonitoredConnection{ID: 5, Host: "h", Port: 5432, DatabaseName: "d", Username: "u"}
-	if _, err := m.GetConnection(ctx, mc, ""); err == nil {
-		t.Fatal("expected acquireSlot timeout")
+	_, err := m.GetConnection(ctx, mc, "")
+	if !errors.Is(err, ErrNoConnectionSlot) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetConnection error = %v, want ErrNoConnectionSlot wrapping the deadline", err)
 	}
 }
 

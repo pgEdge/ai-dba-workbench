@@ -532,6 +532,36 @@ connection name and error message. The probe is
 skipped for that connection and retries on the next
 interval.
 
+The scheduler stores only the fixed message
+`unable to connect to the database server`
+(`database.StoredConnectionError`) in the
+`connections.connection_error` column, never the
+pgx error. The server returns that column through
+the cluster and topology views, and the alerter
+copies it into connection alerts; pgx's error names
+the dialled address and tells a refused connection
+from a timeout, a TLS failure or a failed password,
+so storing it would let any user who can save a
+connection probe the network from the collector.
+
+The same message is stored when a probe's
+`pool.monitored_max_wait_seconds` deadline expires
+before the probe connects. A probe that connected
+and then ran out of time records a failed
+availability row instead, and a probe that timed
+out waiting for one of the connection's
+`max_connections_per_server` slots is logged and
+skipped, because the server is busy rather than
+unreachable. Recording or clearing the error leaves
+`connections.updated_at` unchanged.
+
+The scheduler writes a connect failure no sooner
+than ten seconds (`database.MonitoredConnectTimeout`,
+which is also the collector's `connect_timeout`)
+after the probe started, so a refused port and a
+filtered port are stored at the same point and
+polling the column cannot tell them apart.
+
 ### Execution Errors
 
 The scheduler logs execution errors with the probe

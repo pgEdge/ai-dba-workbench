@@ -12,11 +12,14 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // RowProcessor is a function that processes query rows and returns the result data
@@ -45,7 +48,7 @@ func ExecuteResourceQuery(ctx context.Context, client *Client, uri string, query
 	// Execute query
 	rows, err := pool.Query(ctx, query)
 	if err != nil {
-		return mcp.ResourceContent{}, fmt.Errorf("failed to query: %w", err)
+		return mcp.ResourceContent{}, resourceQueryError(uri, err)
 	}
 	defer rows.Close()
 
@@ -69,3 +72,30 @@ func ExecuteResourceQuery(ctx context.Context, client *Client, uri string, query
 	// Return formatted resource
 	return mcp.NewResourceSuccess(uri, "application/json", string(jsonData))
 }
+
+// resourceQueryError builds the error ExecuteResourceQuery returns when the
+// query cannot start. The MCP resources/read handler sends the error text
+// to the caller, and Query may dial a new connection whose error names
+// the dialed address or carries the target's FATAL message, so only a
+// PostgreSQL error raised by the statement itself is passed through. Any
+// other failure is logged and replaced with errFailedConnectReply.
+func resourceQueryError(uri string, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && !IsConnectFailure(err) {
+		return fmt.Errorf("failed to query: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "ERROR: Query for resource %s failed: %v\n", uri, err)
+	return errFailedConnectReply
+}
+
+// errFailedConnectReply stands in for a failed connect in a resource
+// reply. Its text is FailedConnectText, the reply the MCP tools and
+// resources give for any failed connect, and it matches ErrConnectFailed.
+var errFailedConnectReply error = failedConnectReply{}
+
+// failedConnectReply is the type of errFailedConnectReply. It carries no
+// cause, so nothing from the failure can be unwrapped from the reply.
+type failedConnectReply struct{}
+
+func (failedConnectReply) Error() string        { return FailedConnectText }
+func (failedConnectReply) Is(target error) bool { return target == ErrConnectFailed }

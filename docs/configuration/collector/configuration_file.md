@@ -141,7 +141,7 @@ command-line flags are not available for pool options.
 | `datastore_max_wait_seconds` | integer | `60` | 1 | `datastore_max_wait_seconds: 120` | Maximum wait time in seconds for an available datastore connection. | Probe storage fails if the timeout expires. |
 | `max_connections_per_server` | integer | `3` | 1 | `max_connections_per_server: 5` | Maximum number of connections the collector keeps open to each monitored server, counting idle connections as well as those in use. | The limit applies to each monitored connection, not to the collector as a whole; the server component's own connections to monitored servers are not covered. |
 | `monitored_max_idle_seconds` | integer | `300` (5 minutes) | 0 | `monitored_max_idle_seconds: 600` | Maximum idle time in seconds for monitored connections. | A value of `0` leaves the connection library's default of 30 minutes in effect. |
-| `monitored_max_wait_seconds` | integer | `120` | 1 | `monitored_max_wait_seconds: 60` | Maximum time in seconds for each monitored probe execution, including waiting for an available monitored connection and running the probe. | Probe execution fails if the timeout expires. |
+| `monitored_max_wait_seconds` | integer | `120` | 1 | `monitored_max_wait_seconds: 60` | Maximum time in seconds for each monitored probe execution, including waiting for an available monitored connection and running the probe. | A probe that has not connected when the limit expires marks the connection offline; one that has connected is recorded as timed out. |
 
 The `max_connections_per_server` limit covers every database on the server, so
 a probe that visits each database in turn closes idle connections to other
@@ -285,8 +285,8 @@ routinely monitors servers on the same host or network. The server refuses
 the same set of addresses when the server connects, whatever the server's
 `connection_security` settings say, so neither component connects to a
 link-local target. When no resolved address passes, the connection attempt
-fails with an error that says the host resolves only to addresses that
-connections are not permitted to.
+fails, and the collector log records an error that says the host resolves
+only to addresses that connections are not permitted to.
 
 ## Guidelines for Tuning the Collector
 

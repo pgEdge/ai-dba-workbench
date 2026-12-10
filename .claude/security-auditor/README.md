@@ -220,9 +220,35 @@ moved.
   connection string with the password redacted only on a best-effort
   basis, and name SSL file paths. `Client.ConnectTo` returns
   `ErrInvalidConnectionString` and the collector's
-  `createMonitoredPool` returns `ErrInvalidMonitoredConnString` (its
-  error lands in `connection_error`, which the API shows); both log the
-  detail through `describeParseConfigError`, which drops the string.
+  `createMonitoredPool` returns `ErrInvalidMonitoredConnString`; both
+  log the detail through `describeParseConfigError`, which drops the
+  string.
+- No connect or dial error for a monitored connection may reach a
+  response or a stored column: pgx's text names the address and port
+  and tells refused, timeout, TLS, dial-policy and the target's FATAL
+  apart, a network-probing oracle for anyone who can save a connection
+  (GHSA-gj3p-3mhc-8gr4). The scheduler stores only
+  `database.StoredConnectionError` in `connection_error`, including
+  when a probe's deadline expires before it connects, and logs the
+  error; migration 35 replaced older text there and in the description
+  of every `connection` alert, whatever its status, and nulled any
+  `ai_analysis` cached from the old text. A connect failure is written
+  no sooner than `database.MonitoredConnectTimeout` (10 s, the collector's
+  `connect_timeout`) after the probe started (`holdFailedConnect`), so
+  polling `connection_error` cannot tell a refusal from a timeout; a
+  host that resolves to several addresses can still take a multiple of
+  that, because pgx applies `connect_timeout` per address.
+  `SetConnectionError` must not stamp `updated_at`: `query_datastore`
+  returns that column, and the time of each failure tells a refusal
+  from a timeout. On the server, the issue #850 rule above covers the
+  connect itself; a pool can re-dial on any query, so `safeQueryError`,
+  `safeToolQueryError` (also used for `BeginReadOnlyTx`'s `Begin`) and
+  `ExecuteResourceQuery` replace any error that
+  `database.IsConnectFailure` matches (a `*pgconn.ConnectError`, which
+  is checked before the deadline branch so a timed-out dial is not
+  reported as a query timeout, or a FATAL or PANIC, or SQLSTATE class
+  08, 28 or 3D) with generic text; resources reply with
+  `database.FailedConnectText` and match `database.ErrConnectFailed`.
   The API's `openQueryPool` and `Datastore.ListDatabases` also return
   `ErrInvalidConnectionString`. No error may format a raw connection
   string: `Client.LoadMetadataFor` returns a fixed "connection not

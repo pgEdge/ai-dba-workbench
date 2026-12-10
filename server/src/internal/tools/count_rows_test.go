@@ -573,6 +573,14 @@ func TestValidateWhereClause(t *testing.T) {
 			wantError: true,
 			errorText: "--",
 		},
+		{
+			// Under standard_conforming_strings = off the backslashes
+			// escape the quotes, so the SELECT is code, not string text.
+			name:      "subquery that only escape strings expose",
+			clause:    `name = '\'' OR (SELECT 1)=1 OR '\'' = name`,
+			wantError: true,
+			errorText: "subquery (SELECT)",
+		},
 	}
 
 	for _, tt := range tests {

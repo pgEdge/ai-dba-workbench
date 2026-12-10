@@ -24,6 +24,10 @@ import (
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
 
+// radixIntegerMinVersionNum is the server_version_num of the first
+// release to accept hexadecimal, octal and binary integer literals.
+const radixIntegerMinVersionNum = 160000
+
 // callTool runs a tool handler with ctx injected as the registry would,
 // failing the test on a Go error.
 func callTool(t *testing.T, tool Tool, ctx context.Context, args map[string]any) mcp.ToolResponse {
@@ -119,7 +123,6 @@ func TestCountRows_Database(t *testing.T) {
 		"date(updated_at) <= current_date + 1 AND timezone('UTC', updated_at) IS NOT NULL",
 		"host('10.0.0.1/8'::inet) = '10.0.0.1' AND masklen('10.0.0.1/8'::inet) = 8",
 		`name COLLATE "C" = 'resolver-test' AND name COLLATE pg_catalog."default" LIKE ('resolver' || '%')`,
-		"port > 0x1F AND id >= 0b1 AND port > 0o17",
 		"'1 s'::interval second(3) > '0 s' AND updated_at > date '2000-01-01'",
 		"'{1}'::_int4 = '{1}'::int[] AND ('{' || name || '}')::text[] IS NOT NULL AND port::int8 > 0",
 	} {
@@ -132,6 +135,31 @@ func TestCountRows_Database(t *testing.T) {
 			}
 		})
 	}
+
+	// Hexadecimal, octal and binary integers are PostgreSQL 16 syntax.
+	// Older servers read 0x1F as 0 followed by the name x1F, so the
+	// filter must fail there rather than count.
+	t.Run("allowed filter: radix integers", func(t *testing.T) {
+		var versionNum int
+		if err := env.pool.QueryRow(context.Background(),
+			"SELECT current_setting('server_version_num')::int").
+			Scan(&versionNum); err != nil {
+			t.Fatalf("failed to read the server version: %v", err)
+		}
+		args := base()
+		args["where"] = "port > 0x1F AND id >= 0b1 AND port > 0o17"
+		resp := callTool(t, tool, ctx, args)
+		text := responseText(resp)
+		if versionNum >= radixIntegerMinVersionNum {
+			if resp.IsError || !strings.Contains(text, "Count: 1") {
+				t.Fatalf("got %+v, want a count of 1", resp)
+			}
+			return
+		}
+		if !resp.IsError || strings.Contains(text, "Count:") {
+			t.Fatalf("got %+v, want an error on a server before PostgreSQL 16", resp)
+		}
+	})
 
 	// Catalog readers, which PostgreSQL would run for any role, so
 	// count_rows must refuse them before they reach the database.

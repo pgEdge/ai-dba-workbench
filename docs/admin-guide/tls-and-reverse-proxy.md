@@ -100,7 +100,13 @@ when the group list names a group that OpenSSL does not recognise.
 
 The server's `http.trusted_proxies` list pairs with the operator's network
 controls; configure the list with the CIDR ranges of the reverse proxies that
-send `X-Forwarded-For` headers. See the
+send `X-Forwarded-For` headers. A list that contains either loopback address
+covers both `127.0.0.1` and `::1`; for a proxy on the same host, point
+`proxy_pass` at `127.0.0.1` rather than `localhost`. Because both loopback
+addresses are trusted together, the address family cannot separate a trusted
+proxy from another local forwarder, such as `ssh`, `socat` or a container port
+forwarder that relays remote clients over loopback; the server treats any
+process that reaches it over loopback as a trusted proxy. See the
 [server configuration reference](../configuration/server/configuration_file.md#http-server-properties)
 for details.
 

@@ -27,9 +27,12 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
-    # Proxy API requests to AI DBA server
+    # Proxy API requests to AI DBA server. Use 127.0.0.1 rather than
+    # localhost: localhost resolves to both 127.0.0.1 and ::1, and nginx
+    # alternates between them, so requests would reach the server from two
+    # different addresses.
     location /api/ {
-        proxy_pass http://localhost:8443;
+        proxy_pass http://127.0.0.1:8443;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -42,9 +45,9 @@ server {
         proxy_read_timeout 90s;
     }
 
-    # Proxy MCP endpoint
+    # Proxy MCP endpoint (127.0.0.1 rather than localhost, as above)
     location /mcp/ {
-        proxy_pass http://localhost:8443;
+        proxy_pass http://127.0.0.1:8443;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -92,6 +95,6 @@ server {
 #
 #     # ... rest of config same as HTTP block above ...
 #     # If the server's own TLS listener is enabled, change each
-#     # "proxy_pass http://localhost:8443" to https://localhost:8443; see
+#     # "proxy_pass http://127.0.0.1:8443" to https://127.0.0.1:8443; see
 #     # docs/admin-guide/upgrading-to-2.0.md.
 # }

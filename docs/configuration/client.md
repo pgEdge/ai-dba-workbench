@@ -184,7 +184,7 @@ server {
     index index.html;
 
     location /api/ {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
@@ -194,7 +194,7 @@ server {
     }
 
     location /mcp/ {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
@@ -208,7 +208,7 @@ server {
     }
 
     location = /health {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
@@ -238,5 +238,9 @@ may use server-sent events or streaming responses. The `/health` location
 proxies health check requests to the server. The `try_files` directive ensures
 that client-side routing works correctly by falling back to `index.html` for
 all unmatched paths.
+
+Each `proxy_pass` line names `127.0.0.1` rather than `localhost`, because
+`localhost` resolves to both `127.0.0.1` and `::1` and Nginx alternates between
+the two; add `127.0.0.1/32` to the server's `http.trusted_proxies` list.
 
 

@@ -12379,8 +12379,9 @@
           },
           "max_tokens": {
             "type": "integer",
-            "description": "Maximum tokens to target",
-            "default": 100000
+            "description": "Maximum tokens to target; 0 uses the default",
+            "default": 100000,
+            "minimum": 0
           },
           "messages": {
             "type": "array",
@@ -12394,8 +12395,9 @@
           },
           "recent_window": {
             "type": "integer",
-            "description": "Number of recent messages to always keep",
-            "default": 10
+            "description": "Number of recent messages to always keep; 0 uses the default",
+            "default": 10,
+            "minimum": 0
           }
         },
         "required": [

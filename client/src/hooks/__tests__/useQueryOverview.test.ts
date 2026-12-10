@@ -10,7 +10,11 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
-import { useQueryOverview, type QueryOverviewInput } from '../useQueryOverview';
+import {
+    useQueryOverview,
+    formatPlanSection,
+    type QueryOverviewInput,
+} from '../useQueryOverview';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -49,6 +53,12 @@ const mockApiFetch = vi.fn();
 
 vi.mock('../../utils/apiClient', () => ({
     apiFetch: (...args: unknown[]) => mockApiFetch(...args),
+}));
+
+const mockFetchTextPlan = vi.fn();
+
+vi.mock('../useQueryPlan', () => ({
+    fetchTextPlan: (...args: unknown[]) => mockFetchTextPlan(...args),
 }));
 
 // ---------------------------------------------------------------------------
@@ -104,6 +114,7 @@ describe('useQueryOverview', () => {
         mockLoading = false;
         mockError = null;
         mockApiFetch.mockResolvedValue(makeSuccessResponse());
+        mockFetchTextPlan.mockResolvedValue(null);
     });
 
     it('returns null summary when input is null', () => {
@@ -327,5 +338,81 @@ describe('useQueryOverview', () => {
         const queryLine =
             body.messages[0].content[0].text.split('\n')[0];
         expect(queryLine.length).toBeLessThan(220);
+    });
+
+    it('sends the EXPLAIN plan so the model can see existing indexes', async () => {
+        const plan =
+            'Index Scan using customers_pkey on customers'
+            + '  (cost=0.29..8.31 rows=1 width=64)\n'
+            + '  Index Cond: (id = $1)';
+        mockFetchTextPlan.mockResolvedValue(plan);
+        const input = makeInput({
+            queryText: 'SELECT * FROM customers WHERE id = $1',
+        });
+
+        renderHook(() => useQueryOverview(input));
+
+        await waitFor(() => {
+            expect(mockApiFetch).toHaveBeenCalledTimes(1);
+        });
+
+        expect(mockFetchTextPlan).toHaveBeenCalledWith(
+            'SELECT * FROM customers WHERE id = $1',
+            1,
+            'testdb',
+        );
+        const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
+        const text = body.messages[0].content[0].text;
+        expect(text).toContain('Execution plan (EXPLAIN, estimated):');
+        expect(text).toContain('Index Scan using customers_pkey');
+    });
+
+    it('says the plan is unavailable when it cannot be fetched', async () => {
+        renderHook(() => useQueryOverview(makeInput()));
+
+        await waitFor(() => {
+            expect(mockApiFetch).toHaveBeenCalledTimes(1);
+        });
+
+        const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
+        expect(body.messages[0].content[0].text).toContain(
+            'Execution plan: not available',
+        );
+    });
+
+    it('tells the model not to suggest an index the plan already uses', async () => {
+        renderHook(() => useQueryOverview(makeInput()));
+
+        await waitFor(() => {
+            expect(mockApiFetch).toHaveBeenCalledTimes(1);
+        });
+
+        const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
+        expect(body.system_prompt).toContain(
+            'never suggest creating an index the plan already uses',
+        );
+        expect(body.system_prompt).toContain(
+            'When no plan is supplied, do not recommend adding indexes',
+        );
+    });
+});
+
+describe('formatPlanSection', () => {
+    it('reports a missing plan', () => {
+        expect(formatPlanSection(null)).toBe(
+            'Execution plan: not available',
+        );
+    });
+
+    it('includes a short plan unchanged', () => {
+        expect(formatPlanSection('Seq Scan on t')).toBe(
+            'Execution plan (EXPLAIN, estimated):\nSeq Scan on t',
+        );
+    });
+
+    it('truncates a very long plan', () => {
+        const section = formatPlanSection('x'.repeat(5000));
+        expect(section).toContain('... (plan truncated)');
+        expect(section.length).toBeLessThan(4100);
     });
 });

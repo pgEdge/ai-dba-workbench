@@ -904,7 +904,7 @@ func TestRunSavepointed_BodyFails_RollbackReleaseSucceed(t *testing.T) {
 	}
 	wantSQL := []string{
 		"SAVEPOINT test",
-		"ROLLBACK TO SAVEPOINT test",
+		"ROLLBACK /* ai_dba_wb_internal */ TO SAVEPOINT test",
 		"RELEASE SAVEPOINT test",
 	}
 	if !equalStringSlice(tx.seen, wantSQL) {
@@ -918,7 +918,7 @@ func TestRunSavepointed_BodyFails_RollbackAlsoFails(t *testing.T) {
 	rollbackErr := errors.New("rollback broke")
 	tx := &fakeSavepointExecer{
 		execHandlers: map[string]error{
-			"ROLLBACK TO SAVEPOINT": rollbackErr,
+			"ROLLBACK /* ai_dba_wb_internal */ TO SAVEPOINT": rollbackErr,
 		},
 	}
 

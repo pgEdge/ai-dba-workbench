@@ -61,7 +61,10 @@ string; it will be stripped and the filter will silently stop working.
 `Tag` is idempotent, tolerates leading whitespace and newlines, and
 returns its input unchanged when there is no leading alphabetic
 keyword (a parenthesised sub-select, or SQL already prefixed with a
-comment).
+comment). It treats SQL as already tagged only when the comment sits
+straight after the leading keyword; the marker anywhere else (a user
+query's trailing comment or string literal inside an `EXPLAIN`) does
+not stop it tagging.
 
 ## Where the Tagging Lives
 
@@ -126,6 +129,30 @@ them individually would guarantee the next addition went untagged.
 `queryTagged` takes a `rowQuerier` interface rather than the pool so
 that the tagging can be asserted with a fake, without a database. The
 alerter has no source scanner.
+
+## The Server's Statements Against Monitored Databases
+
+The server tags the statements it composes around the query tool's
+Run and Validate actions and Ask Ellie's database tools (issue #960):
+`BEGIN`, `COMMIT` and `ROLLBACK` (through `database.BeginTaggedTx`,
+`BeginRollbackOnlyTx` and the `TaggedBegin`, `TaggedCommit` and
+`TaggedRollback` strings in `server/src/internal/database/tagged_tx.go`),
+`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, the
+savepoint statements, and the `EXPLAIN` commands built by
+`test_query`, `execute_explain` and validation. The client's Query
+Plan panel puts the marker after `EXPLAIN` itself
+(`WORKBENCH_SQL_MARKER` in `client/src/hooks/useQueryPlan.ts`). The
+statements Run and Ellie execute for the user are deliberately left
+untagged, since they are the user's workload. The Run path's
+read-only transaction ends with the tagged `COMMIT` on every path,
+including a failed `SET TRANSACTION READ ONLY`, because pgx's
+`Tx.Rollback` always sends a bare `rollback`.
+
+`pg_stat_statements` gives every `BEGIN`, every `COMMIT` and every
+`ROLLBACK` from one role in one database a single shared `queryid`
+whatever its text, and keeps the first text seen; `BEGIN READ ONLY`
+differs from `BEGIN`. Those three rows are hidden only where the
+Workbench's tagged form was recorded first for that role and database.
 
 ## Still Untagged
 

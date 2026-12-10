@@ -330,6 +330,16 @@ function extractJsonPlan(parsed: unknown): PlanNode[] | null {
 }
 
 /**
+ * Comment marking an EXPLAIN as the Workbench's own, so that the Top
+ * Queries panel's "Hide monitoring queries" filter hides it (issue
+ * #960). The token must match Marker in pkg/sqlmarker, which the
+ * server filters on. It goes straight after the EXPLAIN keyword
+ * because pg_stat_statements drops a comment that precedes the
+ * statement; see Tag in pkg/sqlmarker.
+ */
+export const WORKBENCH_SQL_MARKER = '/* ai_dba_wb_internal */';
+
+/**
  * Execute an EXPLAIN query via the standard query endpoint.
  */
 async function fetchExplain(
@@ -343,12 +353,12 @@ async function fetchExplain(
         // GENERIC_PLAN (PG 16+) plans parameterized queries
         // without needing actual parameter values.
         explainQuery = format === 'json'
-            ? `EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`
-            : `EXPLAIN (GENERIC_PLAN) ${query}`;
+            ? `EXPLAIN ${WORKBENCH_SQL_MARKER} (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`
+            : `EXPLAIN ${WORKBENCH_SQL_MARKER} (GENERIC_PLAN) ${query}`;
     } else {
         explainQuery = format === 'json'
-            ? `EXPLAIN (VERBOSE, FORMAT JSON) ${query}`
-            : `EXPLAIN ${query}`;
+            ? `EXPLAIN ${WORKBENCH_SQL_MARKER} (VERBOSE, FORMAT JSON) ${query}`
+            : `EXPLAIN ${WORKBENCH_SQL_MARKER} ${query}`;
     }
 
     const response = await apiFetch(

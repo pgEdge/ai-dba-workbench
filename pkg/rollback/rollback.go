@@ -44,6 +44,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 // Timeout bounds every rollback issued through this package.
@@ -96,10 +98,15 @@ type SimpleExec func(ctx context.Context, sql string) error
 // keeps the statement text inside this package so that Scan still sees
 // every rollback in the tree going through the bounded, non-cancelable
 // context.
+//
+// The statement carries sqlmarker.Comment, as does ToSavepoint's: every
+// rollback sent through this package is the Workbench's own, so the Top
+// Queries panel hides it with the rest of the Workbench's traffic
+// (GitHub issue #960).
 func Simple(ctx context.Context, exec SimpleExec) error {
 	rbCtx, cancel := Context(ctx)
 	defer cancel()
-	return exec(rbCtx, "ROLLBACK")
+	return exec(rbCtx, sqlmarker.Tag("ROLLBACK"))
 }
 
 // ToSavepoint issues ROLLBACK TO SAVEPOINT name on Context(ctx). The
@@ -112,6 +119,6 @@ func ToSavepoint[T any](ctx context.Context, tx Execer[T], name string) error {
 	}
 	rbCtx, cancel := Context(ctx)
 	defer cancel()
-	_, err := tx.Exec(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
+	_, err := tx.Exec(rbCtx, sqlmarker.Tag("ROLLBACK TO SAVEPOINT "+name))
 	return err
 }

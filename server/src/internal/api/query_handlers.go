@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 	"github.com/pgedge/ai-workbench/server/internal/tsv"
@@ -246,8 +247,10 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 	results := make([]statementResult, 0, len(statements))
 
 	if allReadOnly {
-		// Read-only path: execute inside a read-only transaction
-		tx, err := pool.Begin(ctx)
+		// Read-only path: execute inside a read-only transaction. Its
+		// control statements carry sqlmarker.Comment, so that the Top
+		// Queries panel can hide them (issue #960).
+		tx, err := database.BeginTaggedTx(ctx, pool)
 		if err != nil {
 			log.Printf("[ERROR] Failed to begin transaction for query: %v", err)
 			RespondError(w, http.StatusInternalServerError,
@@ -255,15 +258,24 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 			return
 		}
 
+		// Reached without a commit only when SET TRANSACTION READ ONLY
+		// failed, which aborts the transaction, or on a panic after it.
+		// End it with the tagged COMMIT rather than pgx's bare rollback
+		// (issue #960): PostgreSQL rolls an aborted transaction back
+		// and pgx reports pgx.ErrTxCommitRollback, and a read-only one
+		// has nothing to keep. It runs on the bounded, non-cancelable
+		// pkg/rollback context, since the request may be canceled.
 		committed := false
 		defer func() {
 			if !committed {
-				_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+				cleanupCtx, cancel := rollback.Context(ctx)
+				_ = tx.Commit(cleanupCtx) //nolint:errcheck // best effort, as rollback.Tx
+				cancel()
 			}
 		}()
 
 		// Enforce read-only transaction
-		_, err = tx.Exec(ctx, "SET TRANSACTION READ ONLY")
+		_, err = tx.Exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY"))
 		if err != nil {
 			log.Printf("[ERROR] Failed to set transaction read-only: %v", err)
 			RespondError(w, http.StatusInternalServerError,
@@ -282,8 +294,16 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		// If any statement errored, the transaction is aborted in
-		// PostgreSQL so we must rollback.  Otherwise commit cleanly.
+		// If any statement errored, the transaction is usually aborted
+		// in PostgreSQL, and a COMMIT then rolls it back, which pgx
+		// reports as pgx.ErrTxCommitRollback. Ending it through the
+		// tagged COMMIT either way, rather than through pgx's bare
+		// rollback, keeps the statement out of Top Queries (issue
+		// #960). The transaction is read-only, so committing one whose
+		// error was not PostgreSQL's keeps only what the user's earlier
+		// statements could commit on their own. On the error path the
+		// request context is often already canceled, so that commit
+		// runs on the bounded, non-cancelable pkg/rollback context.
 		hasError := false
 		for _, r := range results {
 			if r.Error != "" {
@@ -292,14 +312,20 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		if !hasError {
-			if err := tx.Commit(ctx); err != nil {
-				log.Printf("[ERROR] Failed to commit read-only transaction: %v", err)
+		commitCtx, cancelCommit := ctx, context.CancelFunc(func() {})
+		if hasError {
+			commitCtx, cancelCommit = rollback.Context(ctx)
+		}
+		err = tx.Commit(commitCtx)
+		cancelCommit()
+		committed = true
+		if err != nil && (!hasError || !errors.Is(err, pgx.ErrTxCommitRollback)) {
+			log.Printf("[ERROR] Failed to commit read-only transaction: %v", err)
+			if !hasError {
 				RespondError(w, http.StatusInternalServerError,
 					"Failed to execute query")
 				return
 			}
-			committed = true
 		}
 	} else {
 		// Write path: execute each statement individually outside a
@@ -1108,14 +1134,14 @@ func runSimpleStatementsWith(
 	readOnly bool,
 ) []statementResult {
 	if readOnly {
-		if err := exec(ctx, "BEGIN"); err != nil {
+		if err := exec(ctx, database.TaggedBegin); err != nil {
 			// No rollback here: a BEGIN that failed part-way leaves the
 			// connection in a transaction that nothing else will use,
 			// because the pool is built per request and pgxpool destroys
 			// a connection released with a non-idle transaction status.
 			return []statementResult{controlFailure("BEGIN", err, connectionID)}
 		}
-		if err := exec(ctx, "SET TRANSACTION READ ONLY"); err != nil {
+		if err := exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY")); err != nil {
 			rollbackSimple(ctx, exec, connectionID)
 			return []statementResult{
 				controlFailure("SET TRANSACTION READ ONLY", err, connectionID),
@@ -1137,7 +1163,7 @@ func runSimpleStatementsWith(
 	if readOnly {
 		if failed {
 			rollbackSimple(ctx, exec, connectionID)
-		} else if err := exec(ctx, "COMMIT"); err != nil {
+		} else if err := exec(ctx, database.TaggedCommit); err != nil {
 			rollbackSimple(ctx, exec, connectionID)
 			results = append(results,
 				controlFailure("COMMIT", err, connectionID))
@@ -1539,19 +1565,21 @@ func validateStatements(
 	}
 	defer poolConn.Release()
 
-	tx, err := poolConn.Begin(ctx)
+	// Every statement validation sends carries sqlmarker.Comment, so
+	// that the Top Queries panel can hide it (issue #960).
+	tx, err := database.BeginRollbackOnlyTx(ctx, poolConn)
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() {
-		_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+		_ = database.EndRollbackOnlyTx(ctx, tx) //nolint:errcheck // see pkg/rollback
 	}()
 
-	if _, err := tx.Exec(ctx, "SET TRANSACTION READ ONLY"); err != nil {
+	if _, err := tx.Exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY")); err != nil {
 		return nil, fmt.Errorf("set transaction read-only: %w", err)
 	}
-	if _, err := tx.Exec(ctx,
-		"SET LOCAL statement_timeout = '"+validateStatementTimeout+"'"); err != nil {
+	if _, err := tx.Exec(ctx, sqlmarker.Tag(
+		"SET LOCAL statement_timeout = '"+validateStatementTimeout+"'")); err != nil {
 		return nil, fmt.Errorf("set statement timeout: %w", err)
 	}
 
@@ -1603,8 +1631,8 @@ const sqlStateQueryCanceled = "57014"
 // EXPLAIN (GENERIC_PLAN), which arrived in PostgreSQL 16.
 func supportsGenericPlan(ctx context.Context, tx pgx.Tx) (bool, error) {
 	var versionNum int
-	err := tx.QueryRow(ctx,
-		"SELECT current_setting('server_version_num')::int").Scan(&versionNum)
+	err := tx.QueryRow(ctx, sqlmarker.Tag(
+		"SELECT current_setting('server_version_num')::int")).Scan(&versionNum)
 	if err != nil {
 		return false, err
 	}
@@ -1630,7 +1658,7 @@ func validateStatement(
 		}
 	}
 
-	if _, err := tx.Exec(ctx, "SAVEPOINT "+validateSavepoint); err != nil {
+	if _, err := tx.Exec(ctx, sqlmarker.Tag("SAVEPOINT "+validateSavepoint)); err != nil {
 		log.Printf("[ERROR] Failed to create validation savepoint: %v", err)
 		return statementValidation{
 			Query:  stmt,
@@ -1643,8 +1671,8 @@ func validateStatement(
 
 	// Undo any error state and drop the savepoint again. Both are best
 	// effort: a failure here shows up as an error on the next statement.
-	_ = rollback.ToSavepoint[pgconn.CommandTag](ctx, tx, validateSavepoint) //nolint:errcheck // see pkg/rollback
-	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+validateSavepoint)             //nolint:errcheck // best effort, see comment above
+	_ = rollback.ToSavepoint[pgconn.CommandTag](ctx, tx, validateSavepoint)    //nolint:errcheck // see pkg/rollback
+	_, _ = tx.Exec(ctx, sqlmarker.Tag("RELEASE SAVEPOINT "+validateSavepoint)) //nolint:errcheck // best effort, see comment above
 
 	if err == nil {
 		return statementValidation{Query: stmt, Status: validationValid}
@@ -1678,7 +1706,7 @@ func validateStatement(
 // the simple protocol would execute every command in it, including a
 // COMMIT that ends the read-only transaction.
 func runExplain(ctx context.Context, pgConn *pgconn.PgConn, explainSQL string) error {
-	sd, err := pgConn.Prepare(ctx, "", explainSQL, nil)
+	sd, err := pgConn.Prepare(ctx, "", sqlmarker.Tag(explainSQL), nil)
 	if err != nil {
 		return err
 	}

@@ -266,7 +266,7 @@ func TestValidateGenericPlan_ScriptedBackend(t *testing.T) {
 			name:        "single parameterised statement",
 			query:       "SELECT relname FROM pg_class WHERE relname = $1",
 			wantText:    []string{"Query is valid."},
-			wantParsed:  []string{"EXPLAIN (GENERIC_PLAN) SELECT relname FROM pg_class WHERE relname = $1"},
+			wantParsed:  []string{"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT relname FROM pg_class WHERE relname = $1"},
 			wantBindLen: []int{1},
 		},
 		{
@@ -276,8 +276,8 @@ func TestValidateGenericPlan_ScriptedBackend(t *testing.T) {
 				"Query is valid.",
 			},
 			wantParsed: []string{
-				"EXPLAIN (GENERIC_PLAN) SELECT $1::int",
-				"EXPLAIN (GENERIC_PLAN) SELECT $1::int + $2::int",
+				"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT $1::int",
+				"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT $1::int + $2::int",
 			},
 			wantBindLen: []int{1, 2},
 		},
@@ -291,8 +291,8 @@ func TestValidateGenericPlan_ScriptedBackend(t *testing.T) {
 				"Statement: SELECT * FROM no_such_table WHERE a = $1",
 			},
 			wantParsed: []string{
-				"EXPLAIN (GENERIC_PLAN) SELECT $1::int",
-				"EXPLAIN (GENERIC_PLAN) SELECT * FROM no_such_table WHERE a = $1",
+				"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT $1::int",
+				"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT * FROM no_such_table WHERE a = $1",
 			},
 			wantBindLen: []int{1},
 		},
@@ -305,7 +305,7 @@ func TestValidateGenericPlan_ScriptedBackend(t *testing.T) {
 				"planning failed at execute",
 			},
 			wantParsed: []string{
-				"EXPLAIN (GENERIC_PLAN) SELECT fail_at_execute($1)",
+				"EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) SELECT fail_at_execute($1)",
 			},
 			wantBindLen: []int{1},
 		},

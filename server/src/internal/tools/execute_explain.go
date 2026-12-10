@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -174,8 +175,8 @@ READ ONLY transaction to prevent side effects. However, be cautious with:
 			}
 			defer cleanup()
 
-			// Execute EXPLAIN
-			rows, err := rot.Tx.Query(ctx, explainQuery)
+			// Execute EXPLAIN, tagged so that Top Queries can hide it (issue #960)
+			rows, err := rot.Tx.Query(ctx, sqlmarker.Tag(explainQuery))
 			if err != nil {
 				return mcp.NewToolError(fmt.Sprintf("Error executing EXPLAIN: %v\n\nQuery: %s", err, explainQuery))
 			}

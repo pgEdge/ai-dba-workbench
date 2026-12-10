@@ -131,8 +131,8 @@ func TestToSavepoint(t *testing.T) {
 		err     error
 		wantSQL string
 	}{
-		{name: "success", spName: "pgvector_setup", wantSQL: "ROLLBACK TO SAVEPOINT pgvector_setup"},
-		{name: "error is returned", spName: "sp_1", err: want, wantSQL: "ROLLBACK TO SAVEPOINT sp_1"},
+		{name: "success", spName: "pgvector_setup", wantSQL: "ROLLBACK /* ai_dba_wb_internal */ TO SAVEPOINT pgvector_setup"},
+		{name: "error is returned", spName: "sp_1", err: want, wantSQL: "ROLLBACK /* ai_dba_wb_internal */ TO SAVEPOINT sp_1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,8 +185,8 @@ func TestSimple(t *testing.T) {
 			if !errors.Is(err, tc.err) {
 				t.Errorf("Simple error = %v, want %v", err, tc.err)
 			}
-			if sql != "ROLLBACK" {
-				t.Errorf("statement = %q, want %q", sql, "ROLLBACK")
+			if want := "ROLLBACK /* ai_dba_wb_internal */"; sql != want {
+				t.Errorf("statement = %q, want %q", sql, want)
 			}
 			assertBounded(t, seen, start)
 		})

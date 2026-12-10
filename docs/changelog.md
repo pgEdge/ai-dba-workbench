@@ -155,6 +155,30 @@ project adheres to
   switches the view back to the last server selected after you have
   chosen a cluster or the estate. (#957)
 
+- Fix the "Hide monitoring queries" toggle on the Top Queries panel
+  leaving the statements the server sends to a monitored database
+  around the query tool's Run and Validate actions and Ask Ellie's
+  database tools: the `BEGIN`, `COMMIT` and `ROLLBACK` that wrap them,
+  `SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, the
+  savepoint statements, and the `EXPLAIN` commands behind the Query
+  Plan panel, query validation and Ellie's `execute_explain` and
+  `test_query` tools. These now carry the same marker as the
+  collector's statements. The statements that Run and Ellie execute on
+  the user's behalf stay visible. `pg_stat_statements` counts every
+  `BEGIN`, `COMMIT` and `ROLLBACK` run by one role in one database as
+  a single entry and keeps the text it saw first, so those three are
+  hidden only where the Workbench's tagged statement was the first of
+  its kind for that role and database, which is the usual case when
+  the Workbench connects with a role of its own. The same rule applies
+  to `EXPLAIN`: a user's `EXPLAIN` that matches one the Workbench
+  recorded first for that role and database, apart from its constants,
+  is counted in the Workbench's hidden entry. As with the earlier
+  marker, entries already in the view keep their untagged text until
+  the statistics for the Workbench's connection role are reset on the
+  monitored instance, as the Server dashboard guide describes; avoid
+  `pg_stat_statements_reset()` without arguments, which discards every
+  role's statistics. (#960)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

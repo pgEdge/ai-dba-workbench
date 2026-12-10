@@ -31,9 +31,10 @@ import (
 // names older servers still use, and from the Spock 3.3, 4.0, 4.1, 5.0
 // and 6.0 install scripts, the pg_cron README, the pglogical 2
 // documentation and the pg_background README, with later additions from
-// the tablefunc, xml2 and pgTAP install scripts, the pgRouting, aws_s3,
-// orafce, pg_stat_monitor, pg_qualstats, pg_stat_kcache and
-// pg_wait_sampling documentation, and the Citus source. The match errs towards
+// the tablefunc, xml2, pgTAP, pg_repack, PostGIS, pg_ivm, oracle_fdw
+// and pgactive install scripts, the pgRouting, aws_s3, orafce,
+// pg_stat_monitor, pg_qualstats, pg_stat_kcache and pg_wait_sampling
+// documentation, and the Citus install scripts. The match errs towards
 // calling a query a write: a false positive costs one confirmation
 // click, whereas a false negative runs the function without one.
 //
@@ -141,6 +142,50 @@ var sideEffectingFunctionFamilies = []struct {
 		"_temptable", "_relcomp", "_relne", "_docomp", "_do_ne",
 		"_runem", "_runner", "_time_trials", "_def_is",
 	}},
+	// pg_repack's repack_apply runs the statements given to it as its
+	// first five arguments, and copy_data runs its second. Both live in
+	// the repack schema, which sideEffectingSchemas also lists; the names
+	// catch a call that relies on search_path. Taken from the pg_repack
+	// 1.5 install script, whose other functions take no SQL text.
+	{"pg_repack, which runs a query given as text", false, []string{
+		"repack_apply", "copy_data",
+	}},
+	// PostGIS raster's _add_raster_constraint runs its second argument
+	// with PL/pgSQL EXECUTE, and PUBLIC can execute it. A scan of the
+	// PostGIS, raster and topology install scripts for EXECUTE of a
+	// parameter found no other such function: the rest quote the names
+	// they are given, or are upgrade helpers dropped after the upgrade.
+	{"PostGIS raster, which runs a query given as text", false, []string{
+		"_add_raster_constraint",
+	}},
+	// pg_ivm's create_immv and restore_immv run the view definition
+	// given to them as text; they are in the pgivm schema from 1.10 and
+	// in pg_catalog before it.
+	{"pg_ivm, which runs a query given as text", false, []string{
+		"create_immv", "restore_immv",
+	}},
+	// Citus functions in pg_catalog that run a command or query given to
+	// them as text, besides the run_command_on_ prefix, taken from the
+	// Citus install and upgrade scripts; some exist only in older
+	// releases. The citus_internal schema is in sideEffectingSchemas.
+	{"Citus, which runs a command given as text", false, []string{
+		"master_run_on_worker", "citus_run_local_command",
+		"worker_apply_shard_ddl_command",
+		"worker_apply_inter_shard_ddl_command",
+		"worker_apply_sequence_command", "worker_create_or_replace_object",
+		"worker_create_or_alter_role", "alter_role_if_exists",
+		"worker_partition_query_result",
+		"worker_save_query_explain_analyze",
+		"create_intermediate_result", "broadcast_intermediate_result",
+		"worker_execute_sql_task", "worker_hash_partition_table",
+		"worker_range_partition_table",
+	}},
+	// oracle_fdw's oracle_execute runs a statement on the Oracle server,
+	// and pgactive's DDL replication function runs its argument locally
+	// before replicating it.
+	{"other extensions that run a statement given as text", false, []string{
+		"oracle_execute", "pgactive_replicate_ddl_command",
+	}},
 	{"third-party statistics resets", false, []string{
 		"pg_stat_monitor_reset", "pg_qualstats_reset",
 		"pg_stat_kcache_reset", "pg_wait_sampling_reset_profile",
@@ -236,15 +281,22 @@ var sideEffectingFunctionPrefixes = []string{
 // taken as a write: those of the replication and job-scheduling
 // extensions, whose functions mostly reconfigure the cluster or run SQL
 // later, aws_s3, whose query_export_to_s3 runs a query given as text
-// and table_import_from_s3 writes, and orafce's dbms_sql, which runs
-// dynamic SQL. A call qualified with one of these schemas is a write
-// whatever the function is called.
+// and table_import_from_s3 writes, orafce's dbms_sql, which runs
+// dynamic SQL, pg_repack's repack, whose functions rebuild tables and
+// run the statements given to them, Citus's citus_internal, which holds
+// its metadata functions and database_command, which runs a command
+// given as text, and pgactive, a replication extension. A call
+// qualified with one of these schemas is a write whatever the function
+// is called.
 var sideEffectingSchemas = map[string]bool{
-	"spock":     true,
-	"pglogical": true,
-	"cron":      true,
-	"aws_s3":    true,
-	"dbms_sql":  true,
+	"spock":          true,
+	"pglogical":      true,
+	"cron":           true,
+	"aws_s3":         true,
+	"dbms_sql":       true,
+	"repack":         true,
+	"citus_internal": true,
+	"pgactive":       true,
 }
 
 // sideEffectingFunctions is the union of the family lists, built once.
@@ -275,12 +327,14 @@ func isSideEffectingFunctionName(name string) bool {
 // notFieldSelectable holds the names the lists above match that
 // field-selection notation can never call, but that a query reads as a
 // column or relation after a dot: pg_cron's cron.job table has a
-// schedule column, whilst cron.schedule takes two arguments, and
+// schedule column, whilst cron.schedule takes two arguments,
 // pg_replication_origin_status is a catalog view that the
-// pg_replication_origin_ prefix matches.
+// pg_replication_origin_ prefix matches, and copy_data, a likely column
+// name, is pg_repack's function of two arguments.
 var notFieldSelectable = map[string]bool{
 	"schedule":                     true,
 	"pg_replication_origin_status": true,
+	"copy_data":                    true,
 }
 
 // isFieldSelectedFunctionName reports whether name, already folded to

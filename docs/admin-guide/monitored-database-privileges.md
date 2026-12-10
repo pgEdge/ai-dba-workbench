@@ -408,8 +408,9 @@ following properties:
   it as text or that acts outside the current transaction, such as the
   functions of the `dblink` and `tablefunc` extensions, the `xpath_table`
   function of the `xml2` extension, the test functions of pgTAP, the
-  `pgr_*` functions of pgRouting, or the `run_command_on_*` functions of
-  Citus.
+  `pgr_*` functions of pgRouting, the `run_command_on_*` functions of
+  Citus, the `repack_apply` and `copy_data` functions of `pg_repack`, or
+  the `_add_raster_constraint` function of PostGIS raster.
 - The role is not a superuser, and is not a member of
   `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`,
   `pg_execute_server_program`, or `pg_signal_backend`.

@@ -155,6 +155,18 @@ project adheres to
   switches the view back to the last server selected after you have
   chosen a cluster or the estate. (#957)
 
+- Tell Ellie and the alert analysis to check `pg_stat_statements` and
+  sequential scans before blaming slowness on connection load, and give
+  the alert analysis the `query_datastore` tool so that it can find the
+  statements and tables responsible. Both also check for an existing
+  index before recommending one, request a plan without rerunning a
+  slow statement, recommend only PostgreSQL features, pgEdge products
+  or software already in use rather than third-party tools such as
+  connection poolers, and convert figures to the same unit and show the
+  arithmetic for any speed-up or ratio. Previously Ellie could blame a
+  missing index on pool exhaustion and report a 13.9 s to 0.608 ms
+  improvement as 23 times faster. (#959)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

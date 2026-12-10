@@ -15,6 +15,7 @@ import {
     clearAlertAnalysisCache,
     type AlertInput,
 } from '../useAlertAnalysis';
+import { DIAGNOSIS_GUIDANCE } from '../../utils/analysisPrompts';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -171,6 +172,9 @@ describe('useAlertAnalysis', () => {
         expect(callArgs.messages[0].role).toBe('user');
         expect(callArgs.messages[0].content).toContain('High CPU Usage');
         expect(callArgs.systemPrompt).toContain('PostgreSQL database expert');
+        // Issue #959: the alert analysis blamed a missing index on pool
+        // exhaustion; it must check query statistics first.
+        expect(callArgs.systemPrompt).toContain(DIAGNOSIS_GUIDANCE);
     });
 
     it('analyze sets analysis result on success', async () => {

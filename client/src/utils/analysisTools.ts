@@ -117,6 +117,53 @@ export const TOOL_QUERY_METRICS: AnalysisTool = {
     },
 };
 
+export const TOOL_QUERY_DATASTORE: AnalysisTool = {
+    name: "query_datastore",
+    description: "Query one source in the Workbench's store of collected metrics (one source per probe, such as pg_stat_statements or pg_stat_all_tables) with structured parameters; SQL is not accepted. Unlike query_metrics, it returns individual rows with their identifying columns (queryid, query, schemaname, relname), so use it to find which statements or tables are expensive. Results are TSV; the line before the rows gives the total and the next page.",
+    inputSchema: {
+        type: "object",
+        properties: {
+            source: { type: "string", description: "Source to query: a probe name such as pg_stat_statements or pg_stat_all_tables." },
+            columns: { type: "array", items: { type: "string" }, description: "Columns to return. Name them: unnamed text values over 200 characters are cut." },
+            connection_ids: { type: "array", items: { type: "integer" }, description: "Limit to these connection IDs." },
+            time_start: { type: "string", description: "Start of the time range: a relative duration such as 1h or 7d, now, or an RFC 3339 timestamp. Default: one hour before time_end." },
+            time_end: { type: "string", description: "End of the time range, in the same forms as time_start. Default: now." },
+            filters: {
+                type: "array",
+                description: "Conditions every returned row must meet.",
+                items: {
+                    type: "object",
+                    properties: {
+                        column: { type: "string" },
+                        op: { type: "string", enum: ["=", "!=", "<", "<=", ">", ">=", "in", "not in", "like", "is null", "is not null"] },
+                        value: { type: "string", description: "The value to compare with, written as a string, for every operator except in, not in, is null and is not null." },
+                        values: { type: "array", items: { type: "string" }, description: "The values to match, for in and not in only." },
+                    },
+                    required: ["column", "op"],
+                },
+            },
+            shape: { type: "string", enum: ["rows", "latest", "aggregate"], description: "rows (default), latest (most recent row per connection and entity, such as each statement or table, within the time window) or aggregate, which needs aggregation." },
+            aggregation: { type: "string", enum: ["avg", "sum", "min", "max", "count"], description: "Aggregate function; required with shape aggregate, and only allowed with it." },
+            group_by: { type: "array", items: { type: "string" }, description: "Columns to group by; shape aggregate only." },
+            buckets: { type: "integer", minimum: 1, maximum: 500, description: "Divide the time range into this many buckets; shape aggregate only." },
+            order_by: {
+                type: "array",
+                description: "Ordering terms.",
+                items: {
+                    type: "object",
+                    properties: {
+                        column: { type: "string" },
+                        direction: { type: "string", enum: ["asc", "desc"] },
+                    },
+                    required: ["column"],
+                },
+            },
+            page_size: { type: "integer", description: "Rows per page. Default: 50, max: 200.", minimum: 1, maximum: 200 },
+        },
+        required: ["source"],
+    },
+};
+
 export const TOOL_QUERY_DATABASE: AnalysisTool = {
     name: "query_database",
     description: "Execute a read-only SQL query against a PostgreSQL connection. The Result line at the top states the rows shown and whether more exist. Values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.",
@@ -247,6 +294,10 @@ export const ALERT_ANALYSIS_TOOLS: AnalysisTool[] = [
     TOOL_GET_ALERT_RULES,
     TOOL_GET_METRIC_BASELINES,
     TOOL_QUERY_METRICS,
+    // query_metrics aggregates over time and drops statement and table
+    // identities, so finding the slow statement behind a latency alert
+    // needs the per-row datastore view (issue #959).
+    TOOL_QUERY_DATASTORE,
     TOOL_GET_BLACKOUTS,
     // Alert analysis emits remediation SQL, so it needs a way to
     // confirm real object and column names rather than guessing them.

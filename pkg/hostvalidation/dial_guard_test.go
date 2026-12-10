@@ -152,7 +152,7 @@ func TestLocalUseNAT64(t *testing.T) {
 
 	t.Run("public and private under every layout pass the floor", func(t *testing.T) {
 		for _, layout := range layouts {
-			for _, v4 := range []string{"198.51.100.7", "8.8.8.8", "10.0.0.5", "192.168.1.10", "0.0.0.0"} {
+			for _, v4 := range []string{"198.51.100.7", "8.8.8.8", "10.0.0.5", "192.168.1.10", "0.0.0.0", "168.63.129.17"} {
 				ip := localUseAddr(t, layout, v4)
 				if IsAlwaysBlockedIP(ip) {
 					t.Errorf("IsAlwaysBlockedIP(%s) (%s under /%d) = true, want false", ip, v4, layout)
@@ -165,6 +165,7 @@ func TestLocalUseNAT64(t *testing.T) {
 		for _, addr := range []string{
 			"64:ff9b:1::c633:6407",       // 198.51.100.7 under 64:ff9b:1::/96
 			"64:ff9b:1::a00:5",           // 10.0.0.5 under 64:ff9b:1::/96
+			"64:ff9b:1::a83f:8111",       // 168.63.129.17, beside the WireServer
 			"64:ff9b:1::",                // 0.0.0.0 under 64:ff9b:1::/96
 			"64:ff9b:1:fffe::c633:6407",  // 198.51.100.7 under 64:ff9b:1:fffe::/96
 			"64:ff9b:1:ffff:ffff:ffff::", // top of the /48
@@ -232,6 +233,32 @@ func TestLocalUseNAT64(t *testing.T) {
 	}
 	if localUseNAT64Readings(net.IP{1, 2, 3}) != nil {
 		t.Error("localUseNAT64Readings of a malformed IP should be nil")
+	}
+}
+
+// TestMetadataIPv4NetworksMatchFloor checks that metadataIPv4Networks
+// lists every IPv4 entry of alwaysBlockedNetworks except 0.0.0.0/8, so
+// that a new floor entry cannot be added to one list and not the other.
+func TestMetadataIPv4NetworksMatchFloor(t *testing.T) {
+	want := map[string]bool{}
+	for _, n := range alwaysBlockedNetworks {
+		if n.IP.To4() != nil && n.String() != "0.0.0.0/8" {
+			want[n.String()] = true
+		}
+	}
+	got := map[string]bool{}
+	for _, n := range metadataIPv4Networks {
+		got[n.String()] = true
+	}
+	for c := range want {
+		if !got[c] {
+			t.Errorf("metadataIPv4Networks lacks floor entry %s", c)
+		}
+	}
+	for c := range got {
+		if !want[c] {
+			t.Errorf("metadataIPv4Networks has %s, which is not an IPv4 floor entry", c)
+		}
 	}
 }
 

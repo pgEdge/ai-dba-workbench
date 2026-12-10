@@ -142,7 +142,10 @@ export const TOOL_QUERY_DATASTORE: AnalysisTool = {
                     required: ["column", "op"],
                 },
             },
-            shape: { type: "string", enum: ["rows", "latest", "aggregate"], description: "rows (default), latest (most recent row per connection and entity, such as each statement or table, within the time window) or aggregate." },
+            shape: { type: "string", enum: ["rows", "latest", "aggregate"], description: "rows (default), latest (most recent row per connection and entity, such as each statement or table, within the time window) or aggregate, which needs aggregation." },
+            aggregation: { type: "string", enum: ["avg", "sum", "min", "max", "count"], description: "Aggregate function; required with shape aggregate, and only allowed with it." },
+            group_by: { type: "array", items: { type: "string" }, description: "Columns to group by; shape aggregate only." },
+            buckets: { type: "integer", minimum: 1, maximum: 500, description: "Divide the time range into this many buckets; shape aggregate only." },
             order_by: {
                 type: "array",
                 description: "Ordering terms.",

@@ -97,6 +97,16 @@ describe('ALERT_ANALYSIS_TOOLS', () => {
         expect(TOOL_QUERY_DATASTORE.inputSchema.required).toEqual(['source']);
     });
 
+    // The server rejects shape aggregate without an aggregation, so the
+    // descriptor must offer one alongside that shape.
+    it('offers aggregation with shape aggregate', () => {
+        const props = TOOL_QUERY_DATASTORE.inputSchema.properties as Record<string, { enum?: string[] }>;
+        expect(props.shape.enum).toContain('aggregate');
+        expect(props.aggregation.enum).toEqual(['avg', 'sum', 'min', 'max', 'count']);
+        expect(props.group_by).toBeDefined();
+        expect(props.buckets).toBeDefined();
+    });
+
     it('includes exactly 8 tools', () => {
         expect(ALERT_ANALYSIS_TOOLS).toHaveLength(8);
     });

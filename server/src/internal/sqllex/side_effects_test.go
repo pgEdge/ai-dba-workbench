@@ -172,7 +172,7 @@ func TestCallsSideEffectingFunction(t *testing.T) {
 		{"spock 3.3 prune", "SELECT prune_conflict_tracking()", true},
 
 		// tablefunc runs the SQL it is given, so a write can ride in
-		// on dblink_exec inside a string (GHSA-xr2f-26wx-pwqv).
+		// on dblink_exec inside a string.
 		{"dblink_exec run by crosstab",
 			"SELECT * FROM crosstab($q$SELECT 'r'::text, 'c'::text, x FROM dblink_exec('dbname=x', 'INSERT INTO canary VALUES (1)') x$q$) AS ct(r text, c1 text)", true},
 		{"crosstab with a categories query",
@@ -715,13 +715,13 @@ func TestFieldSelection_NoCatalogNameMatches(t *testing.T) {
 	}
 }
 
-// TestTablefunc_WritesThroughReadOnlyTransaction pins
-// GHSA-xr2f-26wx-pwqv against a real server: tablefunc's crosstab and
-// connectby run the SQL they are given, so a dblink_exec inside a
-// string commits a write through its own session even from a read-only
-// transaction. Each statement must both write and be classified as a
-// write. It skips when tablefunc or dblink cannot be installed, or
-// dblink cannot connect back to the test server.
+// TestTablefunc_WritesThroughReadOnlyTransaction checks against a real
+// server that tablefunc's crosstab and connectby run the SQL they are
+// given, so a dblink_exec inside a string commits a write through its
+// own session even from a read-only transaction. Each statement must
+// both write and be classified as a write. It skips when tablefunc or
+// dblink cannot be installed, or dblink cannot connect back to the test
+// server.
 func TestTablefunc_WritesThroughReadOnlyTransaction(t *testing.T) {
 	env := setUpDblinkCanary(t, "tablefunc")
 	tf := env.extensionSchema
@@ -826,7 +826,7 @@ func setUpDblinkCanary(t *testing.T, extension string) dblinkCanary {
 		t.Skipf("%s or dblink is not available on the test server", extension)
 	}
 
-	schema := fmt.Sprintf("ghsa_%s_%d", extension, time.Now().UnixNano())
+	schema := fmt.Sprintf("sidefx_%s_%d", extension, time.Now().UnixNano())
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("failed to create schema: %v", err)
 	}

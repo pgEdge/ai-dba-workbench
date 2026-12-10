@@ -185,6 +185,13 @@ have created one of those indexes concurrently, so confirm that an index
 belongs to this operation, for example with `\d` on the table, before you
 drop it.
 
+The error names only indexes that were not already `INVALID` before the
+statement started and that no other session is still building, so it does not
+list an older leftover index. If the system cannot read the catalog before or
+after the statement, the error gives a general warning in place of index names
+and `DROP INDEX` statements; inspect the table with `\d` to find any `INVALID`
+index yourself.
+
 ### SQL Extraction
 
 The system extracts only executable SQL from code blocks. The extraction

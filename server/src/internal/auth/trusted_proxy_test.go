@@ -46,6 +46,28 @@ func TestIPExtractorTrustsRequest(t *testing.T) {
 			extractor: NewIPExtractor([]string{"10.0.0.0/8"}),
 			request:   request("203.0.113.9:4000"),
 		},
+		"from IPv6 loopback when only IPv4 loopback is listed": {
+			extractor: NewIPExtractor([]string{"127.0.0.1/32"}),
+			request:   request("[::1]:4000"),
+			want:      true,
+		},
+		"from IPv4 loopback when only IPv6 loopback is listed": {
+			extractor: NewIPExtractor([]string{"::1"}),
+			request:   request("127.0.0.1:4000"),
+			want:      true,
+		},
+		"from IPv6 loopback when no loopback is listed": {
+			extractor: NewIPExtractor([]string{"10.0.0.0/8"}),
+			request:   request("[::1]:4000"),
+		},
+		"from IPv4 loopback when no loopback is listed": {
+			extractor: NewIPExtractor([]string{"10.0.0.0/8"}),
+			request:   request("127.0.0.1:4000"),
+		},
+		"from IPv6 loopback when only another loopback host is listed": {
+			extractor: NewIPExtractor([]string{"127.0.0.2/32"}),
+			request:   request("[::1]:4000"),
+		},
 		"no proxies configured": {
 			extractor: NewIPExtractor(nil),
 			request:   request("10.1.2.3:4000"),

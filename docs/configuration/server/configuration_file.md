@@ -128,6 +128,17 @@ the `__Host-` name prefix, so a sibling subdomain that can set cookies can log
 users in as an attacker. Set `trusted_proxies` to the reverse proxy's address,
 or set `auth.oidc.allow_unprefixed_state_cookie` to `true` to accept the risk.
 
+The server treats the two loopback addresses as one proxy: when
+`trusted_proxies` contains `127.0.0.1` or `::1`, for example through
+`127.0.0.1/32`, `127.0.0.0/8` or `::1/128`, the server also trusts the other
+loopback address, and adds no other address. For a proxy on the same
+host, point `proxy_pass` at `127.0.0.1` rather than `localhost` and list the
+loopback address in `trusted_proxies`. Because the server trusts both
+loopback addresses together, the address family cannot separate a trusted
+proxy from another local forwarder, such as `ssh`, `socat` or a container port
+forwarder that relays remote clients over loopback; the server treats any
+process that reaches it over loopback as a trusted proxy.
+
 The server likewise refuses to start, whether or not federated login is
 enabled, when `auth.oidc.auth_params` names a parameter the Workbench sets
 itself, such as `state` or `redirect_uri`; the Single Sign-On guide lists those

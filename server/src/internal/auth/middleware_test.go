@@ -11,6 +11,7 @@ package auth
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -396,6 +397,69 @@ func TestNewIPExtractor(t *testing.T) {
 			t.Errorf("Expected 0 trusted proxies, got %d", len(extractor.TrustedProxies))
 		}
 	})
+
+	// Issue #954: a same-host proxy reached via "localhost" may connect
+	// from either loopback address, so trusting one trusts the other.
+	loopbackCases := []struct {
+		name        string
+		cidrs       []string
+		wantCount   int
+		wantV4      bool
+		wantV6      bool
+		wantMapped4 bool
+		// wantAppended, when set, is the network pairing must append last.
+		wantAppended string
+		// wantUntrusted lists addresses that must remain untrusted.
+		wantUntrusted []string
+	}{
+		{"127.0.0.1/32 adds ::1", []string{"127.0.0.1/32"}, 2, true, true, true, "::1/128", nil},
+		{"bare 127.0.0.1 adds ::1", []string{"127.0.0.1"}, 2, true, true, true, "::1/128", nil},
+		{"::1 adds 127.0.0.1", []string{"::1"}, 2, true, true, true, "127.0.0.1/32", nil},
+		{"::1/128 adds 127.0.0.1", []string{"::1/128"}, 2, true, true, true, "127.0.0.1/32", nil},
+		{"127.0.0.0/8 adds ::1", []string{"127.0.0.0/8"}, 2, true, true, true, "::1/128", nil},
+		{"no loopback adds nothing", []string{"10.0.0.0/8"}, 1, false, false, false, "", nil},
+		{"both already present adds nothing", []string{"127.0.0.1/32", "::1/128"}, 2, true, true, true, "", nil},
+		{"other loopback host adds nothing", []string{"127.0.0.2/32"}, 1, false, false, false, "", nil},
+		{"bare IPv4-mapped loopback is a single IPv4 host", []string{"::ffff:127.0.0.1"}, 2, true, true, true, "::1/128", []string{"::2", "127.0.0.2"}},
+		{"0.0.0.0/0 adds ::1", []string{"0.0.0.0/0"}, 2, true, true, true, "::1/128", []string{"::2"}},
+		{"::/0 adds 127.0.0.1", []string{"::/0"}, 2, true, true, true, "127.0.0.1/32", []string{"10.0.0.1"}},
+	}
+	for _, tc := range loopbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			extractor := NewIPExtractor(tc.cidrs)
+			if len(extractor.TrustedProxies) != tc.wantCount {
+				t.Errorf("Expected %d trusted proxies, got %d: %v", tc.wantCount, len(extractor.TrustedProxies), extractor.TrustedProxies)
+			}
+			if got := extractor.isTrustedProxy(net.ParseIP("127.0.0.1")); got != tc.wantV4 {
+				t.Errorf("127.0.0.1 trusted = %v, want %v", got, tc.wantV4)
+			}
+			if got := extractor.isTrustedProxy(net.ParseIP("::1")); got != tc.wantV6 {
+				t.Errorf("::1 trusted = %v, want %v", got, tc.wantV6)
+			}
+			if got := extractor.isTrustedProxy(net.ParseIP("::ffff:127.0.0.1")); got != tc.wantMapped4 {
+				t.Errorf("::ffff:127.0.0.1 trusted = %v, want %v", got, tc.wantMapped4)
+			}
+			if tc.wantAppended != "" && len(extractor.TrustedProxies) > 0 {
+				if got := extractor.TrustedProxies[len(extractor.TrustedProxies)-1].String(); got != tc.wantAppended {
+					t.Errorf("Expected %s to be appended, got %s", tc.wantAppended, got)
+				}
+			}
+			for _, ip := range tc.wantUntrusted {
+				if extractor.isTrustedProxy(net.ParseIP(ip)) {
+					t.Errorf("%s should not be trusted", ip)
+				}
+			}
+		})
+	}
+
+	t.Run("loopback pairing never widens beyond the two host addresses", func(t *testing.T) {
+		extractor := NewIPExtractor([]string{"127.0.0.1/32"})
+		for _, ip := range []string{"127.0.0.2", "::2", "::ffff:127.0.0.2"} {
+			if extractor.isTrustedProxy(net.ParseIP(ip)) {
+				t.Errorf("%s should not be trusted", ip)
+			}
+		}
+	})
 }
 
 // TestIPExtractor_ExtractIP tests secure IP extraction with various scenarios
@@ -523,6 +587,20 @@ func TestIPExtractor_ExtractIP(t *testing.T) {
 		ip := extractor.ExtractIP(req)
 		if ip != "2001:db8::1" {
 			t.Errorf("Expected '2001:db8::1', got %q", ip)
+		}
+	})
+
+	// Issue #954: with only 127.0.0.1 configured, a same-host proxy that
+	// connects from ::1 must still have its X-Forwarded-For trusted.
+	t.Run("IPv4 loopback configured trusts XFF from IPv6 loopback", func(t *testing.T) {
+		extractor := NewIPExtractor([]string{"127.0.0.1/32"})
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "[::1]:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.50")
+
+		ip := extractor.ExtractIP(req)
+		if ip != "203.0.113.50" {
+			t.Errorf("Expected '203.0.113.50', got %q", ip)
 		}
 	})
 

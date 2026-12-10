@@ -139,6 +139,13 @@ project adheres to
 
 ### Fixed
 
+- Send the certificates from the server's `http.tls.chain_file` after
+  the server certificate in the TLS handshake. The server read the
+  chain file but then loaded the certificate and key again without it,
+  so it sent only the server certificate unless `cert_file` already
+  held the full chain, and clients that do not cache intermediate
+  certificates failed to verify it. (#952)
+
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly
   continued, but the description, which is what the alert panel shows

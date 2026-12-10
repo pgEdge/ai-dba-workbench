@@ -118,7 +118,10 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 		}
 		httpServer.TLSConfig = tlsConfig
 
-		serveErr = httpServer.ListenAndServeTLS(config.CertFile, config.KeyFile)
+		// Pass empty file names: given either, ServeTLS reloads the key
+		// pair into TLSConfig.Certificates and drops the chain that
+		// loadTLSConfig appended.
+		serveErr = httpServer.ListenAndServeTLS("", "")
 	} else {
 		serveErr = httpServer.ListenAndServe()
 	}

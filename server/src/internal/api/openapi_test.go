@@ -520,3 +520,22 @@ func TestOpenAPINullableSchemasHaveNoEnum(t *testing.T) {
 		walk(name, schema)
 	}
 }
+
+// TestOpenAPICompactRequestLimitsHaveMinimum checks that the compaction
+// limits document the minimum of 0 that HandleCompact enforces (#981).
+func TestOpenAPICompactRequestLimitsHaveMinimum(t *testing.T) {
+	props := BuildOpenAPISpec().Components.Schemas["CompactRequest"].Properties
+	for _, field := range []string{"max_tokens", "recent_window"} {
+		p := props[field]
+		if p == nil || p.Minimum == nil || *p.Minimum != 0 {
+			t.Errorf("CompactRequest.%s should have minimum 0, got %+v", field, p)
+		}
+	}
+	data, err := json.Marshal(props["recent_window"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"minimum":0`) {
+		t.Errorf("recent_window JSON %s does not carry minimum 0", data)
+	}
+}

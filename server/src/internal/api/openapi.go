@@ -102,6 +102,7 @@ type OpenAPISchema struct {
 	Enum                 []string                  `json:"enum,omitempty"`
 	Default              any                       `json:"default,omitempty"`
 	Nullable             bool                      `json:"nullable,omitempty"`
+	Minimum              *int                      `json:"minimum,omitempty"`
 	Example              any                       `json:"example,omitempty"`
 }
 
@@ -965,8 +966,8 @@ func buildSchemas() map[string]*OpenAPISchema {
 					Type:  "array",
 					Items: &OpenAPISchema{Ref: "#/components/schemas/Message"},
 				},
-				"max_tokens":    {Type: "integer", Description: "Maximum tokens to target", Default: 100000},
-				"recent_window": {Type: "integer", Description: "Number of recent messages to always keep", Default: 10},
+				"max_tokens":    {Type: "integer", Description: "Maximum tokens to target; 0 uses the default", Default: 100000, Minimum: new(0)},
+				"recent_window": {Type: "integer", Description: "Number of recent messages to always keep; 0 uses the default", Default: 10, Minimum: new(0)},
 				"keep_anchors":  {Type: "boolean", Description: "Keep anchor messages"},
 				"options":       {Type: "object", Description: "Advanced compaction options"},
 			},

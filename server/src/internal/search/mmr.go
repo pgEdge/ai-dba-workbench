@@ -37,7 +37,9 @@ func NewMMRSelector(lambda float64) *MMRSelector {
 
 // SelectChunks applies MMR to select diverse, relevant chunks
 func (m *MMRSelector) SelectChunks(chunks []ScoredChunk, maxChunks int) []ScoredChunk {
-	if len(chunks) == 0 {
+	// "< 1" rather than "== 0": gosec G602 only treats the former as a
+	// lower bound, and flags chunks[0] below otherwise.
+	if len(chunks) < 1 {
 		return chunks
 	}
 

@@ -28,7 +28,9 @@ func (h *RBACHandler) handleGroupPrivileges(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if len(remaining) == 0 {
+	// "< 1" rather than "== 0": gosec G602 only treats the former as a
+	// lower bound, and flags the indexing below otherwise.
+	if len(remaining) < 1 {
 		http.NotFound(w, r)
 		return
 	}

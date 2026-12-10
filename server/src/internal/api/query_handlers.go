@@ -258,10 +258,19 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 			return
 		}
 
+		// Reached without a commit only when SET TRANSACTION READ ONLY
+		// failed, which aborts the transaction, or on a panic after it.
+		// End it with the tagged COMMIT rather than pgx's bare rollback
+		// (issue #960): PostgreSQL rolls an aborted transaction back
+		// and pgx reports pgx.ErrTxCommitRollback, and a read-only one
+		// has nothing to keep. It runs on the bounded, non-cancelable
+		// pkg/rollback context, since the request may be canceled.
 		committed := false
 		defer func() {
 			if !committed {
-				_ = rollback.Tx(ctx, tx) //nolint:errcheck // see pkg/rollback
+				cleanupCtx, cancel := rollback.Context(ctx)
+				_ = tx.Commit(cleanupCtx) //nolint:errcheck // best effort, as rollback.Tx
+				cancel()
 			}
 		}()
 

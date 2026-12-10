@@ -61,7 +61,10 @@ string; it will be stripped and the filter will silently stop working.
 `Tag` is idempotent, tolerates leading whitespace and newlines, and
 returns its input unchanged when there is no leading alphabetic
 keyword (a parenthesised sub-select, or SQL already prefixed with a
-comment).
+comment). It treats SQL as already tagged only when the comment sits
+straight after the leading keyword; the marker anywhere else (a user
+query's trailing comment or string literal inside an `EXPLAIN`) does
+not stop it tagging.
 
 ## Where the Tagging Lives
 
@@ -140,7 +143,10 @@ savepoint statements, and the `EXPLAIN` commands built by
 Plan panel puts the marker after `EXPLAIN` itself
 (`WORKBENCH_SQL_MARKER` in `client/src/hooks/useQueryPlan.ts`). The
 statements Run and Ellie execute for the user are deliberately left
-untagged, since they are the user's workload.
+untagged, since they are the user's workload. The Run path's
+read-only transaction ends with the tagged `COMMIT` on every path,
+including a failed `SET TRANSACTION READ ONLY`, because pgx's
+`Tx.Rollback` always sends a bare `rollback`.
 
 `pg_stat_statements` gives every `BEGIN`, every `COMMIT` and every
 `ROLLBACK` from one role in one database a single shared `queryid`

@@ -169,7 +169,10 @@ project adheres to
   a single entry and keeps the text it saw first, so those three are
   hidden only where the Workbench's tagged statement was the first of
   its kind for that role and database, which is the usual case when
-  the Workbench connects with a role of its own. As with the earlier
+  the Workbench connects with a role of its own. The same rule applies
+  to `EXPLAIN`: a user's `EXPLAIN` that matches one the Workbench
+  recorded first for that role and database, apart from its constants,
+  is counted in the Workbench's hidden entry. As with the earlier
   marker, entries already in the view keep their untagged text until
   the statistics for the Workbench's connection role are reset on the
   monitored instance, as the Server dashboard guide describes; avoid

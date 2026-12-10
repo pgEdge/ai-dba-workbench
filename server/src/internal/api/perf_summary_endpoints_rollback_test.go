@@ -106,7 +106,8 @@ CREATE TABLE metrics.pg_stat_activity (
     usename        text,
     client_addr    inet,
     client_hostname text,
-    query_id       bigint
+    query_id       bigint,
+    backend_type   text        DEFAULT 'client backend'
 );
 `
 

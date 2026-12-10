@@ -155,6 +155,12 @@ project adheres to
   switches the view back to the last server selected after you have
   chosen a cluster or the estate. (#957)
 
+- Show the real client address as a query's last observed client when
+  the query ran with parallel workers. Parallel workers report the
+  leader's query ID without a client address, so a worker sampled
+  after its leader made a TCP client show as `local`; only client
+  backends are now used to attribute a client. (#956)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

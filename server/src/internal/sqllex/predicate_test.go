@@ -119,6 +119,8 @@ func TestCheckPredicate(t *testing.T) {
 		{"LIKE after a call", "lower(x) LIKE ('a%') ESCAPE ('!')", ""},
 		{"SIMILAR TO a parenthesised pattern", "x SIMILAR TO ('a%')", ""},
 		{"LIKE after a literal", "'a' LIKE (x)", ""},
+		{"LIKE after a quoted name", `"x" LIKE (y)`, ""},
+		{"LIKE after a cast", "x::text LIKE (y)", ""},
 		{"COLLATE", `x COLLATE "C" = 'a' AND y COLLATE pg_catalog."default" < 'b'`, ""},
 		{"COLLATE unquoted", "x COLLATE ucs_basic = 'a'", ""},
 		{"hexadecimal, octal and binary integers", "x = 0x1F AND y = 0X1f AND z = 0o17 AND w = 0b101", ""},

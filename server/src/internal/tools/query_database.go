@@ -96,7 +96,8 @@ characters are truncated, marked with their full length; a query
 selecting one column reads values up to 20,000 characters. Output
 stops at 20,000 characters, so name the columns you need rather than
 SELECT *, and filter or aggregate in SQL rather than paging. Use
-count_rows for a total.
+count_rows for a user table's total, or SELECT count(*) for a system
+catalog or extension relation, which count_rows refuses.
 </result_size>`,
 			CompactDescription: `Execute read-only SQL against a monitored database; write operations are refused. Use list_connections for connection_id values. Returns TSV after a Result line stating the rows shown and whether more exist; values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.`,
 			InputSchema: mcp.InputSchema{

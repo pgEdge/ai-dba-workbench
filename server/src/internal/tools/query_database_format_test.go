@@ -204,13 +204,13 @@ func TestQueryDatabaseSummary(t *testing.T) {
 		{
 			name: "row cap", page: queryDatabasePage{Shown: 100, ValueChars: 200},
 			rowCapHit: true,
-			want:      "Result: rows 1-100; more rows exist. Next page: offset=100. Use count_rows for the total.",
+			want:      "Result: rows 1-100; more rows exist. Next page: offset=100. Use count_rows for a user table's total, or SELECT count(*) for a system catalog or extension relation.",
 		},
 		{
 			name: "budget with cut values", page: queryDatabasePage{Shown: 37, CutValues: 74, ValueChars: 200, OverBudget: true},
 			offset: 10, rowCapHit: true,
 			want: "Result: rows 11-47; more rows exist (output stopped at 20000 characters; " +
-				"select fewer columns to fit more rows). Next page: offset=47. Use count_rows for the total. " +
+				"select fewer columns to fit more rows). Next page: offset=47. Use count_rows for a user table's total, or SELECT count(*) for a system catalog or extension relation. " +
 				"74 values longer than 200 characters were truncated, marked …[truncated, N chars]; " +
 				"select that column alone to read values up to 20000 characters.",
 		},
@@ -218,7 +218,7 @@ func TestQueryDatabaseSummary(t *testing.T) {
 			name: "own offset", page: queryDatabasePage{Shown: 5, ValueChars: 200},
 			rowCapHit: true, ownOffset: true,
 			want: "Result: rows 1-5; more rows exist. The query sets its own OFFSET; change it to page. " +
-				"Use count_rows for the total.",
+				"Use count_rows for a user table's total, or SELECT count(*) for a system catalog or extension relation.",
 		},
 		{
 			name: "single column cut", page: queryDatabasePage{Shown: 1, CutValues: 1, ValueChars: 20000},

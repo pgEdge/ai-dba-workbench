@@ -41,9 +41,38 @@ The following table describes the settings on the `SETTINGS` tab:
 | SMTP Password | No | - | The password for SMTP authentication. |
 | From Address | Yes | - | The sender email address. |
 | From Name | No | - | The sender display name. |
-| Use TLS | No | On | Enables TLS encryption for the connection. |
+| Use TLS | No | On | Requires TLS encryption for the connection; see [Use TLS and STARTTLS](#use-tls-and-starttls). |
 | Enabled | No | On | Toggles the channel on or off. |
 | Estate Default | No | Off | Makes the channel active for every server that has no override; see [Estate Defaults](index.md#estate-defaults). |
+
+## Use TLS and STARTTLS
+
+The `Use TLS` setting decides whether a message may be sent without
+encryption. The alerter and the test send apply the same rules:
+
+- With `Use TLS` on and port 465, the connection uses implicit TLS.
+- With `Use TLS` on and any other port, the SMTP server must offer
+  STARTTLS; the delivery fails if the server does not offer STARTTLS or
+  the upgrade fails, rather than sending the message unencrypted. This
+  applies to a relay on a loopback address too.
+- With `Use TLS` off, the connection is upgraded with STARTTLS when the
+  server offers it; otherwise the message is sent unencrypted, and any
+  credentials follow the rules in
+  [Protecting SMTP Credentials](#protecting-smtp-credentials).
+
+Every TLS connection verifies the mail server's certificate against the
+SMTP host name, with or without `Use TLS`.
+
+!!! note "Check email channels before upgrading"
+
+    Releases after 2.0.0-beta1 enforce these rules. A channel with
+    `Use TLS` on that points at a server on port 25 or 587 without
+    STARTTLS delivered mail in plaintext before the upgrade, and fails
+    afterwards; the failure is intended behaviour, not an alerter
+    fault. Enable STARTTLS on the server, or, for a local relay on a
+    loopback address that cannot offer it, turn `Use TLS` off; the
+    relay's credentials are then still sent only to the loopback
+    address.
 
 ## Protecting SMTP Credentials
 

@@ -14123,7 +14123,7 @@
           },
           "smtp_use_tls": {
             "type": "boolean",
-            "description": "Whether the SMTP connection uses TLS"
+            "description": "Whether the SMTP connection requires TLS: implicit TLS on port 465, and STARTTLS on any other port"
           },
           "smtp_username_set": {
             "type": "boolean",
@@ -14247,7 +14247,7 @@
           },
           "smtp_use_tls": {
             "type": "boolean",
-            "description": "Use TLS for SMTP (email)"
+            "description": "Require TLS for SMTP (email): implicit TLS on port 465, and STARTTLS on any other port. Defaults to true on POST"
           },
           "smtp_username": {
             "type": "string",

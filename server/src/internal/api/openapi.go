@@ -1308,7 +1308,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"auth_type":      {Type: "string", Description: "Webhook auth type (e.g. bearer, basic)", Nullable: true},
 				"smtp_host":      {Type: "string", Description: "SMTP host (email)", Nullable: true},
 				"smtp_port":      {Type: "integer", Description: "SMTP port (email)"},
-				"smtp_use_tls":   {Type: "boolean", Description: "Whether the SMTP connection uses TLS"},
+				"smtp_use_tls":   {Type: "boolean", Description: "Whether the SMTP connection requires TLS: implicit TLS on port 465, and STARTTLS on any other port"},
 				"from_address":   {Type: "string", Description: "From address (email)", Nullable: true},
 				"from_name":      {Type: "string", Description: "From name (email)", Nullable: true},
 				// The Telegram chat ID addresses the destination chat
@@ -1365,7 +1365,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"smtp_port":               {Type: "integer", Description: "SMTP port (email)"},
 				"smtp_username":           {Type: "string", Description: "SMTP username (email). On PUT: omit to keep existing, empty string to clear, value to replace."},
 				"smtp_password":           {Type: "string", Description: "SMTP password (email). On PUT: omit to keep existing, empty string to clear, value to replace."},
-				"smtp_use_tls":            {Type: "boolean", Description: "Use TLS for SMTP (email)"},
+				"smtp_use_tls":            {Type: "boolean", Description: "Require TLS for SMTP (email): implicit TLS on port 465, and STARTTLS on any other port. Defaults to true on POST"},
 				"from_address":            {Type: "string", Description: "From address (email)"},
 				"from_name":               {Type: "string", Description: "From name (email)"},
 				"telegram_bot_token":      {Type: "string", Description: "Telegram bot token, in the form <bot id>:<token> (telegram). Required on POST for telegram channels and ignored on POST for every other channel type. On PUT: omit to keep existing, empty string to clear, value to replace. A PUT that changes channel_type to telegram revalidates the stored token. Never returned; the response exposes telegram_bot_token_set instead."},

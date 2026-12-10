@@ -308,11 +308,17 @@ The server's "send test notification" endpoint (`testChannel` in
 `hostvalidation.GuardedDialContext`, used as the `DialContext` of the
 HTTP client the Slack, Mattermost, generic webhook and Telegram senders
 share, and as the SMTP dial (`dialSMTP`) on both SMTP paths. The paths
-match the alerter's `sendEmail`: port 465 with TLS on is implicit TLS,
-and everything else upgrades with STARTTLS whenever the server
-advertises it, TLS setting or not. When STARTTLS is not advertised the
-exchange stays in plaintext: a message without credentials is sent
-unencrypted even with TLS on. Neither sender uses `smtp.PlainAuth`,
+match the alerter's `sendEmail`, and the STARTTLS rule for both is
+`smtptls.StartTLS` (`pkg/smtptls`): port 465 with TLS on is implicit
+TLS; any other port with TLS on must upgrade with STARTTLS
+(`StartTLS(client, cfg, true)` returns `smtptls.ErrSTARTTLSNotOffered`
+when it is not advertised, so the send fails before AUTH or the
+message, even to a loopback relay); with TLS off, STARTTLS is used when
+advertised and plaintext otherwise. Never call `client.StartTLS`
+directly or set `InsecureSkipVerify`: the `TLSRequirements` tests in
+both suites pin that a wrong-name certificate fails with zero AUTH
+commands (the fakes count them in `auths`) and zero messages. Neither
+sender uses `smtp.PlainAuth`,
 whose `isLocalhost` exception sends credentials in the clear to a host
 *named* `localhost`, `127.0.0.1` or `::1` wherever that name resolves
 (issue #843). Both use `smtpauth.PlainAuth` (`pkg/smtpauth`), built

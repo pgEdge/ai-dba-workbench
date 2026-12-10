@@ -139,6 +139,12 @@ project adheres to
 
 ### Fixed
 
+- Reject a negative `recent_window` or `max_tokens` in a
+  `POST /api/v1/chat/compact` request with `400 Bad Request`. A
+  negative `recent_window` previously made the handler panic and drop
+  the connection. The OpenAPI schema now states a minimum of 0 for
+  both fields. (#981)
+
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly
   continued, but the description, which is what the alert panel shows

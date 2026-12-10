@@ -162,6 +162,56 @@ export function formatLag(lagSeconds: number | null | undefined): string {
 }
 
 /**
+ * Units for replication lag axis ticks, smallest first: each applies
+ * to values below its limit, in seconds.
+ */
+const LAG_AXIS_UNITS: { limit: number; seconds: number; unit: string }[] = [
+    { limit: 0.001, seconds: 0.000001, unit: '\u00b5s' },
+    { limit: 1, seconds: 0.001, unit: 'ms' },
+    { limit: 60, seconds: 1, unit: 's' },
+    { limit: 3600, seconds: 60, unit: 'min' },
+    { limit: 86400, seconds: 3600, unit: 'hr' },
+    { limit: Infinity, seconds: 86400, unit: 'd' },
+];
+
+/**
+ * Three significant figures keep adjacent axis ticks distinct: ECharts
+ * places them at round steps, so neighbouring ticks never differ by
+ * less than a few per cent, whilst the conversion to minutes, hours or
+ * days is trimmed to a readable length (100 s shows as 1.67 min).
+ */
+const LAG_AXIS_FORMAT = new Intl.NumberFormat('en-US', {
+    maximumSignificantDigits: 3,
+    useGrouping: false,
+});
+
+/**
+ * Format a replication lag chart's y-axis tick, given in seconds.
+ * Unlike formatLag, which rounds anything under a second to whole
+ * milliseconds, this switches to microseconds below a millisecond and
+ * keeps the fractional digits a tick needs, so sub-millisecond ticks
+ * (0.3 ms, 0.6 ms, 0.9 ms, 1.2 ms) stay distinct instead of all
+ * reading "1 ms".
+ *
+ * @param lagSeconds - The tick value in seconds.
+ * @returns A formatted string such as "300 µs", "1.2 ms" or "1.5 min".
+ */
+export function formatLagAxisTick(lagSeconds: number): string {
+    if (lagSeconds === 0) {
+        return '0 ms';
+    }
+    const magnitude = Math.abs(lagSeconds);
+    let chosen = LAG_AXIS_UNITS[0];
+    for (const candidate of LAG_AXIS_UNITS) {
+        chosen = candidate;
+        if (magnitude < candidate.limit) {
+            break;
+        }
+    }
+    return `${LAG_AXIS_FORMAT.format(lagSeconds / chosen.seconds)} ${chosen.unit}`;
+}
+
+/**
  * Convert a raw PostgreSQL pg_settings value and unit into a
  * human-readable display string.
  *

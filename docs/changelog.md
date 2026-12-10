@@ -791,9 +791,12 @@ project adheres to
   error rather than as a query timeout. The collector records a failed
   connection no sooner than ten seconds after the probe started, so
   the time at which the message appears no longer shows whether the
-  port refused the connection or did not answer. A collector schema migration replaces the error text
-  already stored for connections and in the description of every
-  connection alert, whether active, acknowledged or cleared, and
+  port refused the connection or did not answer; when a host name
+  resolves to more than one address, the collector now connects to the
+  first address only, so set the connection's `hostaddr` where another
+  address should be used. A collector schema migration replaces the
+  error text already stored for connections and in the description of
+  every connection alert, whether active, acknowledged or cleared, and
   discards any AI analysis cached for those alerts. The collector no
   longer changes a connection's `updated_at` time when it records or
   clears a connection error. This removes the cause from the web

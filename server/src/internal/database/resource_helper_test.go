@@ -47,18 +47,77 @@ func TestExecuteResourceQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("processor error returns error", func(t *testing.T) {
-		// This test verifies that processor errors are properly propagated
-		// We can't easily test this without a real database or extensive mocking
-		// but the pattern is tested in integration tests
-		t.Skip("Requires real database connection or extensive mocking")
+	t.Run("no pool", func(t *testing.T) {
+		client := NewTestClient("postgres://test", map[string]TableInfo{})
+		_, err := ExecuteResourceQuery(context.Background(), client, "test://uri", "SELECT 1", nil)
+		if err == nil || !strings.Contains(err.Error(), "no connection pool") {
+			t.Errorf("err = %v, want the missing pool", err)
+		}
 	})
+}
 
-	t.Run("successful query execution", func(t *testing.T) {
-		// This test verifies the full happy path
-		// Requires real database connection
-		t.Skip("Requires real database connection - covered by integration tests")
-	})
+// TestExecuteResourceQuery_Database runs ExecuteResourceQuery against
+// the TEST_AI_WORKBENCH_SERVER instance, covering each return after the
+// query has been sent.
+func TestExecuteResourceQuery_Database(t *testing.T) {
+	pool := newListDatabasesTestPool(t)
+	client := NewTestClient("postgres://test", map[string]TableInfo{})
+	client.connections["postgres://test"].Pool = pool
+
+	// collect reads every row's first column, returning extra as the
+	// result when it is set, so that a case can hand back a value JSON
+	// cannot encode.
+	collect := func(extra any) RowProcessor {
+		return func(rows pgx.Rows) (any, error) {
+			var values []int
+			for rows.Next() {
+				var v int
+				if err := rows.Scan(&v); err != nil {
+					return nil, err
+				}
+				values = append(values, v)
+			}
+			if extra != nil {
+				return extra, nil
+			}
+			return map[string]any{"values": values}, nil
+		}
+	}
+	processorErr := errors.New("processor failed")
+
+	for _, tc := range []struct {
+		name      string
+		query     string
+		processor RowProcessor
+		wantText  string
+		wantErr   string
+	}{
+		{"success", "SELECT g FROM generate_series(1, 2) g", collect(nil), `"values": [`, ""},
+		{"processor error", "SELECT 1", func(pgx.Rows) (any, error) { return nil, processorErr }, "", "failed to process rows: processor failed"},
+		{"statement error", "SELECT * FROM resource_helper_no_such_table", collect(nil), "", "failed to query"},
+		{"row error", "SELECT 1 / (g - 2) FROM generate_series(1, 3) g", collect(nil), "", "error iterating rows"},
+		{"unencodable result", "SELECT 1", collect(make(chan int)), "", "failed to marshal JSON"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, err := ExecuteResourceQuery(context.Background(), client, "test://uri", tc.query, tc.processor)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+				}
+				if tc.name == "processor error" && !errors.Is(err, processorErr) {
+					t.Errorf("err = %v does not wrap the processor's error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ExecuteResourceQuery: %v", err)
+			}
+			if len(content.Contents) != 1 || content.MimeType != "application/json" ||
+				!strings.Contains(content.Contents[0].Text, tc.wantText) {
+				t.Errorf("content = %+v, want JSON containing %q", content, tc.wantText)
+			}
+		})
+	}
 }
 
 func TestRowProcessor(t *testing.T) {

@@ -84,12 +84,19 @@ wraps `database.ErrNoConnectionSlot`, and the scheduler logs it through
 because a busy server is reachable and `RemovePool` would block on the
 connections other probes hold. `stored_connection_error_test.go` and
 `TestExecuteProbe_ConnectionRequestFailures` cover the three cases.
-Before a changed error is written, `holdFailedConnect` sleeps until
-`failedConnectFloor` (`database.MonitoredConnectTimeout`, 10 s) has
-passed since the probe started, outside the 5 s datastore context, so
-a refused port is stored no sooner than a filtered one. The integration
-TestMain sets `defaultFailedConnectFloor = 0`; tests of the hold
-inject `ps.now` and `ps.sleep` rather than sleeping.
+A changed error is not written until `failedConnectFloor`
+(`database.MonitoredConnectTimeout`, 10 s) has passed since the probe
+started, so a refused port is stored no sooner than a filtered one.
+`scheduleFailedConnect` defers the write to a per-connection timer
+(`ps.afterFunc`, tracked in `ps.wg`, one per connection in
+`ps.pendingFailures`), so the probe releases its slots at once; only a
+probe that executed (`executed`) cancels it, and `Stop` drops them. The
+floor holds only because `firstAddressOnly` in `monitored_pool.go`
+truncates the lookup to one address (pgx gives each address its own
+`connect_timeout`). The integration TestMain records the production
+floor in `productionFailedConnectFloor`, then sets
+`defaultFailedConnectFloor = 0`; tests inject `ps.now` and a
+`fakeTimers.afterFunc` rather than waiting.
 
 `scheduler.max_concurrent_probes_per_connection` (default 2) is the
 answer: each connection gets its own counting semaphore in

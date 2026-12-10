@@ -65,6 +65,10 @@ var (
 	integration     *integrationFixture
 	integrationOnce sync.Once
 	integrationSkip string
+
+	// productionFailedConnectFloor is defaultFailedConnectFloor as the
+	// package sets it, saved by TestMain before it lowers the default.
+	productionFailedConnectFloor time.Duration
 )
 
 // TestMain ensures the integration fixture's database is dropped
@@ -76,7 +80,12 @@ var (
 func TestMain(m *testing.M) {
 	// Store a failed connect at once rather than hold it for
 	// MonitoredConnectTimeout, so that tests exercising one do not each
-	// wait ten seconds; TestHoldFailedConnect checks the hold.
+	// wait ten seconds; TestFailedConnectDelay checks the hold, and
+	// productionFailedConnectFloor keeps the floor a scheduler gets
+	// before the default is lowered.
+	production := NewProbeScheduler(nil, nil, testConfig{monitoredMaxWait: 1}, "")
+	productionFailedConnectFloor = production.failedConnectFloor
+	production.cancel()
 	defaultFailedConnectFloor = 0
 	code := m.Run()
 	teardownIntegration()

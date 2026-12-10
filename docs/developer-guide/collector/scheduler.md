@@ -560,7 +560,22 @@ than ten seconds (`database.MonitoredConnectTimeout`,
 which is also the collector's `connect_timeout`)
 after the probe started, so a refused port and a
 filtered port are stored at the same point and
-polling the column cannot tell them apart.
+polling the column cannot tell them apart. The
+probe does not wait for that point itself: it
+releases its concurrency slots at once and leaves
+the write to a timer, so an unreachable server does
+not hold up probes on other connections. Each
+connection has at most one write waiting; a later
+probe that connects cancels it, and stopping the
+scheduler drops it.
+
+The ten seconds bound every failed connect because
+the collector dials one address per connection. The
+driver applies `connect_timeout` to each address a
+host name resolves to, so the collector keeps only
+the first permitted address; a host whose first
+address does not answer needs its `hostaddr` set to
+the address to use.
 
 ### Execution Errors
 

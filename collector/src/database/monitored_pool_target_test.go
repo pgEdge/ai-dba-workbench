@@ -13,7 +13,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -205,5 +207,97 @@ func TestCreateMonitoredPool_DialsHostAddr(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "127.0.0.1:1") || strings.Contains(msg, "lookup") {
 		t.Errorf("err = %v, want a dial failure on 127.0.0.1:1", err)
+	}
+}
+
+// TestFirstAddressOnly checks that the lookup keeps only the first
+// resolved address and passes a lookup error through unchanged.
+func TestFirstAddressOnly(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("lookup failed")
+	cases := []struct {
+		name    string
+		addrs   []string
+		err     error
+		want    []string
+		wantErr error
+	}{
+		{"several addresses", []string{"192.0.2.1", "192.0.2.2", "2001:db8::1"}, nil, []string{"192.0.2.1"}, nil},
+		{"one address", []string{"192.0.2.1"}, nil, []string{"192.0.2.1"}, nil},
+		{"no address", nil, nil, nil, nil},
+		{"lookup error", []string{"192.0.2.1"}, lookupErr, nil, lookupErr},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := firstAddressOnly(func(context.Context, string) ([]string, error) {
+				return tc.addrs, tc.err
+			})
+			got, err := lookup(context.Background(), "db.example.com")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("addrs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFirstAddressOnly_DialsOneAddress checks that a connect to a name
+// resolving to a refused address and a filtered one dials the first
+// address only, so the connect fails as soon as the first is refused
+// rather than after the second times out. It covers every attempt pgx
+// makes, including the plain-text retry sslmode=prefer adds.
+func TestFirstAddressOnly_DialsOneAddress(t *testing.T) {
+	t.Parallel()
+	cfg, err := pgconn.ParseConfig("host=db.example.com port=5432 user=u dbname=d sslmode=prefer connect_timeout=10")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.LookupFunc = firstAddressOnly(func(context.Context, string) ([]string, error) {
+		// The first address refuses; the second stands for one that
+		// drops packets and would only fail at connect_timeout.
+		return []string{"192.0.2.1", "192.0.2.2"}, nil
+	})
+	var mu sync.Mutex
+	var dials []string
+	refused := errors.New("connection refused")
+	cfg.DialFunc = func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials = append(dials, addr)
+		return nil, refused
+	}
+	if _, err := pgconn.ConnectConfig(context.Background(), cfg); !errors.Is(err, refused) {
+		t.Fatalf("err = %v, want the refused dial", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dials) == 0 {
+		t.Fatal("no address was tried")
+	}
+	for _, addr := range dials {
+		if addr != "192.0.2.1:5432" {
+			t.Errorf("tried %s, want only 192.0.2.1:5432 (all dials: %v)", addr, dials)
+		}
+	}
+}
+
+// TestMonitoredPoolConfig_DialsFirstAddressOnly checks that the pool's
+// lookup is wrapped by firstAddressOnly: a name resolving to more than
+// one address still yields one.
+func TestMonitoredPoolConfig_DialsFirstAddressOnly(t *testing.T) {
+	t.Parallel()
+	cfg, err := monitoredPoolConfig("host=localhost port=5432 user=u dbname=d sslmode=disable", 1, 0)
+	if err != nil {
+		t.Fatalf("monitoredPoolConfig: %v", err)
+	}
+	addrs, err := cfg.ConnConfig.LookupFunc(context.Background(), "localhost")
+	if err != nil {
+		t.Fatalf("lookup localhost: %v", err)
+	}
+	if len(addrs) != 1 {
+		t.Errorf("addrs = %v, want exactly one", addrs)
 	}
 }

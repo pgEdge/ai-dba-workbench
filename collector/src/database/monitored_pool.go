@@ -767,8 +767,8 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 	// and cloud metadata addresses), leaving private and loopback
 	// targets, which collectors routinely monitor, to the server's
 	// save-time check.
-	config.ConnConfig.LookupFunc = hostvalidation.GuardedLookup(
-		hostvalidation.CheckAlwaysBlocked, config.ConnConfig.LookupFunc)
+	config.ConnConfig.LookupFunc = firstAddressOnly(hostvalidation.GuardedLookup(
+		hostvalidation.CheckAlwaysBlocked, config.ConnConfig.LookupFunc))
 
 	// Set max connection lifetime (use maxIdleSeconds as max conn lifetime)
 	// pgxpool will close connections that have been idle for this duration
@@ -776,6 +776,29 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 		config.MaxConnIdleTime = time.Duration(maxIdleSeconds) * time.Second
 	}
 	return config, nil
+}
+
+// firstAddressOnly returns a lookup that keeps only the first address
+// lookup returns. pgx (v5.12.0) gives every resolved address its own
+// connect_timeout, so a name with several addresses could take a
+// multiple of MonitoredConnectTimeout to fail, and how long it took
+// would tell a refused address from a filtered one however the
+// scheduler holds the stored error (see MonitoredConnectTimeout).
+// Trying one address bounds every connect failure by that timeout;
+// the cost is that a name whose first address does not answer is not
+// retried at the next, so a server with several addresses should be
+// saved with hostaddr set to the one to use.
+func firstAddressOnly(lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	return func(ctx context.Context, host string) ([]string, error) {
+		addrs, err := lookup(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) > 1 {
+			addrs = addrs[:1]
+		}
+		return addrs, nil
+	}
 }
 
 // createMonitoredPool creates a pgxpool.Pool for a monitored connection
@@ -832,10 +855,12 @@ var monitoredConnStringKeys = []string{
 
 // MonitoredConnectTimeout is the connect_timeout of every monitored
 // connection: the longest a connect attempt to one address of a
-// monitored server takes to fail. The scheduler holds the write of a
-// failed connect to connections.connection_error until this long after
-// the probe started, so that a refused port and a filtered one are
-// stored at the same time.
+// monitored server takes to fail and, since only one address is
+// tried (see firstAddressOnly), the longest any connect takes to
+// fail. The scheduler defers the write of a failed connect to
+// connections.connection_error until this long after the probe
+// started, so that a refused port and a filtered one are stored at the
+// same time.
 const MonitoredConnectTimeout = 10 * time.Second
 
 // buildMonitoredConnectionParams returns the libpq parameters for a

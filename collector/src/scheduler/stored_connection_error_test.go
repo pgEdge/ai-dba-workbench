@@ -370,14 +370,93 @@ func TestProbeDeadline_StoresConnectionErrorOnlyBeforeConnecting(t *testing.T) {
 	})
 }
 
-// TestHoldFailedConnect_RefusedDialIsNotStoredSooner runs a probe against
-// a closed loopback port, which fails within milliseconds, under a fake
-// clock on which the dial took 100ms. The scheduler must wait out the
-// rest of failedConnectFloor before it writes connection_error, so that
-// a refused port is stored no sooner than a filtered one, which fails
-// only when connect_timeout expires; the error is still NULL whilst it
-// waits and stored once it has.
-func TestHoldFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
+// fakeTimers stands in for time.AfterFunc, so that tests fire a
+// deferred failed-connect write when they choose rather than wait for it.
+type fakeTimers struct {
+	mu     sync.Mutex
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	d       time.Duration
+	f       func()
+	stopped bool
+	fired   bool
+}
+
+// afterFunc records the timer and returns a stop that, like
+// time.Timer.Stop, reports whether it stopped the timer before it fired.
+func (ft *fakeTimers) afterFunc(d time.Duration, f func()) func() bool {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	tm := &fakeTimer{d: d, f: f}
+	ft.timers = append(ft.timers, tm)
+	return func() bool {
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		if tm.stopped || tm.fired {
+			return false
+		}
+		tm.stopped = true
+		return true
+	}
+}
+
+// all returns a copy of the timers created so far.
+func (ft *fakeTimers) all() []fakeTimer {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	out := make([]fakeTimer, len(ft.timers))
+	for i, tm := range ft.timers {
+		out[i] = *tm
+	}
+	return out
+}
+
+// expire marks timer i as fired, so that stopping it fails as it does
+// for a real timer whose function has started, and returns its function
+// without running it.
+func (ft *fakeTimers) expire(t *testing.T, i int) func() {
+	t.Helper()
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	if i >= len(ft.timers) {
+		t.Fatalf("timer %d was never created (%d timers)", i, len(ft.timers))
+	}
+	tm := ft.timers[i]
+	if tm.stopped {
+		t.Fatalf("timer %d was stopped", i)
+	}
+	tm.fired = true
+	return tm.f
+}
+
+// waitGroupDone fails the test if wg does not reach zero within ten
+// seconds, which means a deferred write was left counted in it.
+func waitGroupDone(t *testing.T, wg *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a deferred failed-connect write was left in the wait group")
+	}
+}
+
+// TestScheduleFailedConnect_RefusedDialIsNotStoredSooner runs a probe
+// against a closed loopback port, which fails within milliseconds, under
+// a fake clock on which the dial took 100ms, with one global probe slot.
+// The scheduler must defer the connection_error write until the rest of
+// failedConnectFloor has passed, so that a refused port is stored no
+// sooner than a filtered one, which fails only when connect_timeout
+// expires. Whilst it waits, the probe must have given its slots back, so
+// that probes on other connections are not held up behind it; the error
+// is still NULL until the timer fires, and stored once it has.
+func TestScheduleFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
 	f := setupIntegration(t)
 	conn := database.MonitoredConnection{
 		ID:           seedTestConnection(t, f, fmt.Sprintf("hold-refused-%d", time.Now().UnixNano())),
@@ -391,7 +470,12 @@ func TestHoldFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
 	}
 	pm := database.NewMonitoredConnectionPoolManager(1, 5)
 	t.Cleanup(func() { _ = pm.Close() })
-	ps := NewProbeScheduler(f.ds, pm, schedulerConfig{datastoreMaxWait: 5, monitoredMaxWait: 5}, testServerSecret)
+	ps := NewProbeScheduler(f.ds, pm, schedulerConfig{
+		datastoreMaxWait:    5,
+		monitoredMaxWait:    5,
+		maxConcurrentProbes: 1,
+		maxProbesPerConn:    1,
+	}, testServerSecret)
 	t.Cleanup(ps.cancel)
 
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -404,38 +488,194 @@ func TestHoldFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
 		}
 		return start.Add(100 * time.Millisecond)
 	}
-	var slept []time.Duration
-	ps.sleep = func(_ context.Context, d time.Duration) {
-		slept = append(slept, d)
-		if connErr, _ := storedConnectionState(t, f, conn.ID); connErr.Valid {
-			t.Errorf("connection_error = %q was stored before the hold ended", connErr.String)
-		}
-	}
+	timers := &fakeTimers{}
+	ps.afterFunc = timers.afterFunc
 
 	ps.executeProbeForConnection(context.Background(), &failingProbe{}, conn)
 
 	want := database.MonitoredConnectTimeout - 100*time.Millisecond
-	if len(slept) != 1 || slept[0] != want {
-		t.Errorf("hold waits = %v, want one wait of %v", slept, want)
+	if got := timers.all(); len(got) != 1 || got[0].d != want {
+		t.Fatalf("deferred writes = %+v, want one of %v", got, want)
 	}
+	if connErr, _ := storedConnectionState(t, f, conn.ID); connErr.Valid {
+		t.Errorf("connection_error = %q was stored before the hold ended", connErr.String)
+	}
+
+	// With max_concurrent_probes at 1, a probe on another connection
+	// gets the global slot whilst the failure waits.
+	acquired := make(chan func(), 1)
+	go func() {
+		release, ok := ps.acquireProbeSlot(conn.ID + 1)
+		if !ok {
+			release = nil
+		}
+		acquired <- release
+	}()
+	select {
+	case release := <-acquired:
+		if release == nil {
+			t.Fatal("acquireProbeSlot refused another connection's probe")
+		}
+		release()
+	case <-time.After(10 * time.Second):
+		t.Fatal("a held failed connect kept the only probe slot from another connection")
+	}
+
+	timers.expire(t, 0)()
 	if connErr, _ := storedConnectionState(t, f, conn.ID); !connErr.Valid || connErr.String != database.StoredConnectionError {
 		t.Errorf("connection_error = %+v, want %q after the hold", connErr, database.StoredConnectionError)
 	}
+	waitGroupDone(t, &ps.wg)
 }
 
-// TestHoldFailedConnect waits only for what is left of the floor, not at
-// all once the floor has passed, and ends early on shutdown.
-func TestHoldFailedConnect(t *testing.T) {
+// TestScheduleFailedConnect covers the deferred write's bookkeeping
+// without a datastore: none of these cases may write, so a write would
+// fail on the nil datastore.
+func TestScheduleFailedConnect(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newHeldScheduler := func(t *testing.T) (*ProbeScheduler, *fakeTimers) {
+		t.Helper()
+		ps := NewProbeScheduler(nil, nil, testConfig{monitoredMaxWait: 1}, "")
+		t.Cleanup(ps.cancel)
+		ps.failedConnectFloor = 10 * time.Second
+		ps.now = func() time.Time { return start.Add(time.Second) }
+		timers := &fakeTimers{}
+		ps.afterFunc = timers.afterFunc
+		return ps, timers
+	}
+	pending := func(ps *ProbeScheduler) int {
+		ps.pendingFailuresMutex.Lock()
+		defer ps.pendingFailuresMutex.Unlock()
+		return len(ps.pendingFailures)
+	}
+
+	t.Run("repeated failures share one write", func(t *testing.T) {
+		t.Parallel()
+		ps, timers := newHeldScheduler(t)
+		ps.scheduleFailedConnect(1, start, "a")
+		ps.scheduleFailedConnect(1, start, "b")
+		ps.scheduleFailedConnect(2, start, "a")
+		if got := timers.all(); len(got) != 2 || got[0].d != 9*time.Second {
+			t.Errorf("deferred writes = %+v, want two of 9s", got)
+		}
+		if n := pending(ps); n != 2 {
+			t.Errorf("pending writes = %d, want 2", n)
+		}
+	})
+
+	t.Run("a connected probe cancels the write", func(t *testing.T) {
+		t.Parallel()
+		ps, timers := newHeldScheduler(t)
+		ps.scheduleFailedConnect(1, start, "a")
+		ps.cancelFailedConnect(1)
+		ps.cancelFailedConnect(2)
+		if got := timers.all(); len(got) != 1 || !got[0].stopped {
+			t.Errorf("deferred writes = %+v, want one, stopped", got)
+		}
+		if n := pending(ps); n != 0 {
+			t.Errorf("pending writes = %d, want 0", n)
+		}
+		waitGroupDone(t, &ps.wg)
+	})
+
+	t.Run("a timer stopped as it fires does not write", func(t *testing.T) {
+		t.Parallel()
+		ps, timers := newHeldScheduler(t)
+		ps.scheduleFailedConnect(1, start, "a")
+		fire := timers.expire(t, 0)
+		ps.cancelFailedConnect(1)
+		fire()
+		waitGroupDone(t, &ps.wg)
+	})
+
+	t.Run("a timer firing during shutdown does not write", func(t *testing.T) {
+		t.Parallel()
+		ps, timers := newHeldScheduler(t)
+		ps.scheduleFailedConnect(1, start, "a")
+		fire := timers.expire(t, 0)
+		ps.cancel()
+		fire()
+		if n := pending(ps); n != 0 {
+			t.Errorf("pending writes = %d, want 0", n)
+		}
+		waitGroupDone(t, &ps.wg)
+	})
+
+	t.Run("Stop drops waiting writes", func(t *testing.T) {
+		t.Parallel()
+		ps, timers := newHeldScheduler(t)
+		ps.scheduleFailedConnect(1, start, "a")
+		ps.scheduleFailedConnect(2, start, "a")
+		stopped := make(chan struct{})
+		go func() {
+			ps.Stop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Stop waited on a deferred failed-connect write")
+		}
+		for i, tm := range timers.all() {
+			if !tm.stopped {
+				t.Errorf("timer %d was not stopped", i)
+			}
+		}
+		if n := pending(ps); n != 0 {
+			t.Errorf("pending writes = %d, want 0", n)
+		}
+
+		ps.scheduleFailedConnect(3, start, "a")
+		if got := timers.all(); len(got) != 2 {
+			t.Errorf("a failure after Stop deferred a write: %+v", got)
+		}
+	})
+}
+
+// TestStoreConnectionError_WriteFailure checks that a failed write of
+// the error, or of its clearing, is logged rather than fatal: an ID
+// beyond the int4 range of connections.id cannot be sent, so both
+// statements fail.
+func TestStoreConnectionError_WriteFailure(t *testing.T) {
+	f := setupIntegration(t)
+	pm := database.NewMonitoredConnectionPoolManager(1, 5)
+	t.Cleanup(func() { _ = pm.Close() })
+	ps := NewProbeScheduler(f.ds, pm, schedulerConfig{datastoreMaxWait: 5, monitoredMaxWait: 5}, testServerSecret)
+	t.Cleanup(ps.cancel)
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const outOfRange = 1 << 40
+	msg := database.StoredConnectionError
+	ps.storeConnectionError(outOfRange, &msg)
+	ps.storeConnectionError(outOfRange, nil)
+
+	logged := buf.String()
+	for _, want := range []string{"Failed to set connection error", "Failed to clear connection error"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log does not contain %q:\n%s", want, logged)
+		}
+	}
+}
+
+// TestFailedConnectDelay checks that a failed connect waits only for
+// what is left of the floor, and not at all once the floor has passed,
+// and that the floor production uses is the monitored connect timeout.
+func TestFailedConnectDelay(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
 		elapsed time.Duration
-		want    []time.Duration
+		want    time.Duration
 	}{
-		{"fast failure waits out the floor", 2 * time.Second, []time.Duration{8 * time.Second}},
-		{"failure at the floor does not wait", 10 * time.Second, nil},
-		{"failure after the floor does not wait", 12 * time.Second, nil},
+		{"fast failure waits out the floor", 2 * time.Second, 8 * time.Second},
+		{"failure at the floor does not wait", 10 * time.Second, 0},
+		{"failure after the floor does not wait", 12 * time.Second, -2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -443,12 +683,8 @@ func TestHoldFailedConnect(t *testing.T) {
 			t.Cleanup(ps.cancel)
 			ps.failedConnectFloor = 10 * time.Second
 			ps.now = func() time.Time { return start.Add(tc.elapsed) }
-			var slept []time.Duration
-			ps.sleep = func(_ context.Context, d time.Duration) { slept = append(slept, d) }
-
-			ps.holdFailedConnect(start)
-			if fmt.Sprint(slept) != fmt.Sprint(tc.want) {
-				t.Errorf("waits = %v, want %v", slept, tc.want)
+			if got := ps.failedConnectDelay(start); got != tc.want {
+				t.Errorf("delay = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -457,32 +693,32 @@ func TestHoldFailedConnect(t *testing.T) {
 		t.Parallel()
 		ps := NewProbeScheduler(nil, nil, testConfig{monitoredMaxWait: 1}, "")
 		t.Cleanup(ps.cancel)
-		if ps.failedConnectFloor != defaultFailedConnectFloor || ps.now == nil || ps.sleep == nil {
+		if ps.failedConnectFloor != defaultFailedConnectFloor || ps.now == nil || ps.afterFunc == nil || ps.pendingFailures == nil {
 			t.Errorf("NewProbeScheduler left the hold unset: floor %v", ps.failedConnectFloor)
+		}
+		// TestMain builds a scheduler before it lowers the default, so
+		// this fails if either the default or NewProbeScheduler's use
+		// of it changes.
+		if productionFailedConnectFloor != database.MonitoredConnectTimeout {
+			t.Errorf("production floor = %v, want MonitoredConnectTimeout (%v)",
+				productionFailedConnectFloor, database.MonitoredConnectTimeout)
 		}
 		if database.MonitoredConnectTimeout != 10*time.Second {
 			t.Errorf("MonitoredConnectTimeout = %v, want the 10s connect_timeout", database.MonitoredConnectTimeout)
 		}
 	})
 
-	t.Run("shutdown ends the wait", func(t *testing.T) {
+	t.Run("timerAfterFunc runs the function and can be stopped", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		done := make(chan struct{})
-		go func() {
-			sleepContext(ctx, time.Hour)
-			close(done)
-		}()
+		ran := make(chan struct{})
+		timerAfterFunc(0, func() { close(ran) })
 		select {
-		case <-done:
+		case <-ran:
 		case <-time.After(10 * time.Second):
-			t.Fatal("sleepContext did not return when its context ended")
+			t.Fatal("timerAfterFunc did not run its function")
 		}
-	})
-
-	t.Run("a zero wait returns", func(t *testing.T) {
-		t.Parallel()
-		sleepContext(context.Background(), 0)
+		if stop := timerAfterFunc(time.Hour, func() {}); !stop() {
+			t.Error("stopping a timer that had not fired returned false")
+		}
 	})
 }

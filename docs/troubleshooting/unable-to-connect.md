@@ -16,6 +16,9 @@ Use the following checks to find the cause:
   the connection name and the full error.
 - Check the host, port, credentials and SSL settings of the connection
   against the error in the log.
+- Check whether the host name resolves to more than one address; the
+  collector connects to the first address only, so set the connection's
+  `hostaddr` when the server listens on another of them.
 
 When the server itself cannot connect to a monitored server, an MCP tool or
 resource reports `Failed to establish database connection` and the API

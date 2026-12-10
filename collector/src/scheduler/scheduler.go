@@ -67,11 +67,23 @@ type ProbeScheduler struct {
 
 	// failedConnectFloor is the least time after a probe starts at which
 	// it stores a failed connect in connections.connection_error; see
-	// holdFailedConnect. now and sleep are its clock, replaceable so that
-	// tests need not wait in real time.
+	// scheduleFailedConnect. now and afterFunc are its clock, replaceable
+	// so that tests need not wait in real time.
 	failedConnectFloor time.Duration
 	now                func() time.Time
-	sleep              func(ctx context.Context, d time.Duration)
+	afterFunc          func(d time.Duration, f func()) (stop func() bool)
+
+	// pendingFailures holds, by connection ID, the failed-connect write
+	// scheduleFailedConnect has deferred and not yet made. A connection
+	// has at most one, so the probes that fail on it whilst one waits add
+	// nothing, and a probe that connects cancels it.
+	pendingFailures      map[int]*pendingFailure
+	pendingFailuresMutex sync.Mutex
+}
+
+// pendingFailure is a failed-connect write waiting on its timer.
+type pendingFailure struct {
+	stop func() bool
 }
 
 // defaultFailedConnectFloor is the failedConnectFloor NewProbeScheduler
@@ -140,33 +152,118 @@ func NewProbeScheduler(datastore *database.Datastore, poolManager *database.Moni
 
 		failedConnectFloor: defaultFailedConnectFloor,
 		now:                time.Now,
-		sleep:              sleepContext,
+		afterFunc:          timerAfterFunc,
+		pendingFailures:    make(map[int]*pendingFailure),
 	}
 }
 
-// sleepContext waits for d, or until ctx ends if that is sooner.
-func sleepContext(ctx context.Context, d time.Duration) {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-	}
+// timerAfterFunc runs f in its own goroutine after d, returning the
+// timer's Stop.
+func timerAfterFunc(d time.Duration, f func()) func() bool {
+	return time.AfterFunc(d, f).Stop
 }
 
-// holdFailedConnect waits, before a failed connect is stored, until
-// failedConnectFloor has passed since the probe started at startTime.
+// failedConnectDelay returns how long a failed connect found by a probe
+// that started at startTime must wait before it is stored, so that it
+// is written failedConnectFloor after the probe started and no sooner.
 // The server returns connections.connection_error, so the moment it is
 // written is visible to anyone who can save a connection and poll it. A
 // refused port, a failed password or a peer that closes fails within
 // milliseconds, whilst a filtered port or a silent host fails only when
 // connect_timeout expires, so writing at once would tell them apart and
 // let such a user scan the hosts and ports the collector can reach.
-// Holding every failure to the floor makes them look alike. The hold
-// ends early when the scheduler shuts down.
-func (ps *ProbeScheduler) holdFailedConnect(startTime time.Time) {
-	if remaining := ps.failedConnectFloor - ps.now().Sub(startTime); remaining > 0 {
-		ps.sleep(ps.ctx, remaining)
+// Holding every failure to the floor makes them look alike.
+func (ps *ProbeScheduler) failedConnectDelay(startTime time.Time) time.Duration {
+	return ps.failedConnectFloor - ps.now().Sub(startTime)
+}
+
+// scheduleFailedConnect stores msg as the connection's error once
+// failedConnectDelay has passed, or at once if it already has. The wait
+// runs on a timer rather than in the probe, so that the probe gives its
+// global and per-connection slots back as soon as it has failed instead
+// of keeping them from probes on reachable servers. A connection already
+// waiting on a write keeps that one. The timer is tracked in ps.wg and
+// Stop cancels it, so it neither outlives the scheduler nor writes
+// during shutdown.
+func (ps *ProbeScheduler) scheduleFailedConnect(connectionID int, startTime time.Time, msg string) {
+	delay := ps.failedConnectDelay(startTime)
+	if delay <= 0 {
+		ps.storeConnectionError(connectionID, &msg)
+		return
+	}
+
+	ps.pendingFailuresMutex.Lock()
+	defer ps.pendingFailuresMutex.Unlock()
+	if _, waiting := ps.pendingFailures[connectionID]; waiting || ps.stopping() {
+		return
+	}
+	pending := &pendingFailure{}
+	ps.pendingFailures[connectionID] = pending
+	ps.wg.Add(1)
+	pending.stop = ps.afterFunc(delay, func() {
+		defer ps.wg.Done()
+		ps.pendingFailuresMutex.Lock()
+		current := ps.pendingFailures[connectionID] == pending
+		if current {
+			delete(ps.pendingFailures, connectionID)
+		}
+		ps.pendingFailuresMutex.Unlock()
+		if !current || ps.stopping() {
+			return
+		}
+		ps.storeConnectionError(connectionID, &msg)
+	})
+}
+
+// cancelFailedConnect drops the failed-connect write waiting for
+// connectionID, if there is one, because a later probe has connected.
+func (ps *ProbeScheduler) cancelFailedConnect(connectionID int) {
+	ps.pendingFailuresMutex.Lock()
+	defer ps.pendingFailuresMutex.Unlock()
+	ps.dropPendingFailure(connectionID)
+}
+
+// dropPendingFailure removes connectionID's pending write and stops its
+// timer, releasing the timer's hold on ps.wg if it had not yet fired; a
+// timer that has already fired finds itself removed and returns without
+// writing. The caller holds pendingFailuresMutex.
+func (ps *ProbeScheduler) dropPendingFailure(connectionID int) {
+	pending, ok := ps.pendingFailures[connectionID]
+	if !ok {
+		return
+	}
+	delete(ps.pendingFailures, connectionID)
+	if pending.stop() {
+		ps.wg.Done()
+	}
+}
+
+// storeConnectionError writes msg to the connection's connection_error,
+// or clears it when msg is nil. Writing an error also drops the cached
+// pool, so that the next probe dials afresh.
+func (ps *ProbeScheduler) storeConnectionError(connectionID int, msg *string) {
+	dsCtx, dsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dsCancel()
+
+	dsConn, dsErr := ps.datastore.GetConnectionWithContext(dsCtx)
+	if dsErr != nil {
+		logger.Errorf("Failed to get datastore connection for connection error update: %v", dsErr)
+		return
+	}
+	defer ps.datastore.ReturnConnection(dsConn)
+
+	if msg == nil {
+		if setErr := database.SetConnectionError(dsCtx, dsConn, connectionID, nil); setErr != nil {
+			logger.Errorf("Failed to clear connection error for connection %d: %v", connectionID, setErr)
+		}
+		return
+	}
+	if setErr := database.SetConnectionError(dsCtx, dsConn, connectionID, msg); setErr != nil {
+		logger.Errorf("Failed to set connection error for connection %d: %v", connectionID, setErr)
+	}
+	// Remove the cached pool so the next probe cycle creates a fresh one
+	if removeErr := ps.poolManager.RemovePool(connectionID); removeErr != nil {
+		logger.Errorf("Failed to remove cached pool for connection %d: %v", connectionID, removeErr)
 	}
 }
 
@@ -804,33 +901,18 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		}
 	}
 
-	if errorChanged {
-		// Hold before taking a datastore connection, so that the wait
-		// neither holds one nor eats into the write's own timeout.
-		if connectionError {
-			ps.holdFailedConnect(startTime)
+	// Only a probe that ran on the server cancels a failed-connect write
+	// still waiting; one skipped for want of a slot or a pool says
+	// nothing about whether the server can be reached.
+	switch {
+	case connectionError && errorChanged:
+		ps.scheduleFailedConnect(conn.ID, startTime, connectionErrorMsg)
+	case !connectionError:
+		if executed {
+			ps.cancelFailedConnect(conn.ID)
 		}
-		dsCtx, dsCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dsCancel()
-
-		dsConn, dsErr := ps.datastore.GetConnectionWithContext(dsCtx)
-		if dsErr != nil {
-			logger.Errorf("Failed to get datastore connection for connection error update: %v", dsErr)
-		} else {
-			if connectionError {
-				if setErr := database.SetConnectionError(dsCtx, dsConn, conn.ID, &connectionErrorMsg); setErr != nil {
-					logger.Errorf("Failed to set connection error for connection %d: %v", conn.ID, setErr)
-				}
-				// Remove the cached pool so the next probe cycle creates a fresh one
-				if removeErr := ps.poolManager.RemovePool(conn.ID); removeErr != nil {
-					logger.Errorf("Failed to remove cached pool for connection %d: %v", conn.ID, removeErr)
-				}
-			} else {
-				if setErr := database.SetConnectionError(dsCtx, dsConn, conn.ID, nil); setErr != nil {
-					logger.Errorf("Failed to clear connection error for connection %d: %v", conn.ID, setErr)
-				}
-			}
-			ps.datastore.ReturnConnection(dsConn)
+		if errorChanged {
+			ps.storeConnectionError(conn.ID, nil)
 		}
 	}
 
@@ -1456,6 +1538,13 @@ func (ps *ProbeScheduler) Stop() {
 	ps.cancel()
 	// Close the shutdown channel to signal goroutines
 	close(ps.shutdownChan)
+	// Drop failed-connect writes still waiting on their timers; the next
+	// start probes those servers again.
+	ps.pendingFailuresMutex.Lock()
+	for connectionID := range ps.pendingFailures {
+		ps.dropPendingFailure(connectionID)
+	}
+	ps.pendingFailuresMutex.Unlock()
 	// Wait for all goroutines to finish
 	ps.wg.Wait()
 	logger.Startup("Probe scheduler stopped")

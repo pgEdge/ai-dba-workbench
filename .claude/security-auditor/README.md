@@ -234,10 +234,12 @@ moved.
   of every `connection` alert, whatever its status, and nulled any
   `ai_analysis` cached from the old text. A connect failure is written
   no sooner than `database.MonitoredConnectTimeout` (10 s, the collector's
-  `connect_timeout`) after the probe started (`holdFailedConnect`), so
-  polling `connection_error` cannot tell a refusal from a timeout; a
-  host that resolves to several addresses can still take a multiple of
-  that, because pgx applies `connect_timeout` per address.
+  `connect_timeout`) after the probe started (the scheduler's
+  `scheduleFailedConnect`, on a timer so the probe's slots are freed),
+  so polling `connection_error` cannot tell a refusal from a timeout.
+  pgx applies `connect_timeout` per resolved address, so the collector
+  wraps its lookup in `firstAddressOnly` and dials one address;
+  removing that reopens the timing gap for multi-address hosts.
   `SetConnectionError` must not stamp `updated_at`: `query_datastore`
   returns that column, and the time of each failure tells a refusal
   from a timeout. On the server, the issue #850 rule above covers the

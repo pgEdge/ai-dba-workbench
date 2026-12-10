@@ -160,9 +160,11 @@ project adheres to
   statement such as `CREATE INDEX`, `REINDEX` or `VACUUM`; the nginx
   configurations that ship with the Workbench now allow `/api/` requests
   300 seconds to match. When a `CREATE INDEX CONCURRENTLY` or
-  `REINDEX CONCURRENTLY` fails or times out, the error now names the
-  `INVALID` index it left behind and the `DROP INDEX CONCURRENTLY`
-  statement that removes it. (#955)
+  `REINDEX CONCURRENTLY` fails or times out, the error now names each
+  index left `INVALID` while it ran, with the `DROP INDEX CONCURRENTLY`
+  statement that removes it, and asks you to confirm that the index
+  belongs to this operation before dropping it, since another session
+  could have created one concurrently. (#955)
 
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps

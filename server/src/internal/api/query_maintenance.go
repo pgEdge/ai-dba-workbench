@@ -195,28 +195,36 @@ const possibleInvalidIndexNote = "A failed concurrent index build can " +
 	"write still maintains; look for one with \\d on the table and " +
 	"remove it with DROP INDEX CONCURRENTLY."
 
-// invalidIndexNote describes the INVALID indexes a failed concurrent
-// index build left behind and the statements that remove them.
+// invalidIndexNote describes the indexes that were left INVALID while a
+// failed concurrent index build ran and the statements that remove them.
+// Another session could have created one of them concurrently, so it
+// asks the user to confirm each belongs to this operation before
+// dropping it rather than claiming that it does.
 func invalidIndexNote(names []string) string {
 	drops := make([]string, len(names))
 	for i, name := range names {
 		drops[i] = "DROP INDEX CONCURRENTLY " + name + ";"
 	}
-	subject := "the INVALID index " + names[0]
+	subject := "The index " + names[0] + " was"
 	if len(names) > 1 {
-		subject = "the INVALID indexes " + strings.Join(names, ", ")
+		subject = "The indexes " + strings.Join(names, ", ") + " were"
 	}
-	return fmt.Sprintf("The failed concurrent index build left %s "+
-		"behind, which queries do not use but every write still "+
-		"maintains; remove it before retrying with: %s",
+	return fmt.Sprintf("%s left INVALID while this statement ran; "+
+		"queries do not use an INVALID index but every write still "+
+		"maintains it. Another session could have created one "+
+		"concurrently, so confirm that each belongs to this operation "+
+		"(\\d on the table) before dropping it, then remove it before "+
+		"retrying with: %s",
 		subject, strings.Join(drops, " "))
 }
 
 // reportInvalidIndexes runs a statement through run and, when the
 // statement is a concurrent index build that fails, adds to its error
-// the INVALID indexes the build left behind and how to remove them
-// (issue #955). It compares the INVALID indexes before and after the
-// statement so that it names only the ones this statement created; when
+// the indexes left INVALID while it ran and how to remove them (issue
+// #955). It compares the INVALID indexes before and after the statement
+// so that it names only the ones that appeared while it ran, which are
+// probably its own but could belong to another session's concurrent
+// build, so the note asks the user to confirm before dropping them; when
 // either catalog read fails, it adds a general warning instead. The
 // read before the statement takes every INVALID index, including those
 // another session is still building, so that such a build failing while

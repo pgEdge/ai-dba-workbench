@@ -201,6 +201,11 @@ describe('DIAGNOSIS_GUIDANCE', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('missing index');
     });
 
+    it('flags stale and missing statements in the datastore', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('ignore rows whose collected_at is well before the newest');
+        expect(DIAGNOSIS_GUIDANCE).toContain('only the 1,000 statements with the highest total_exec_time');
+    });
+
     it('explains without rerunning the statement or sending placeholders', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('with analyze set to false');
         expect(DIAGNOSIS_GUIDANCE).toContain('placeholders such as $1');
@@ -213,6 +218,8 @@ describe('DIAGNOSIS_GUIDANCE', () => {
     it('checks for an existing index before recommending one', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('no existing index covers the columns');
         expect(DIAGNOSIS_GUIDANCE).toContain('the recommendation is unconfirmed');
+        expect(DIAGNOSIS_GUIDANCE).toContain('read the index definitions');
+        expect(DIAGNOSIS_GUIDANCE).toContain('index coverage is unconfirmed');
     });
 
     it('limits recommendations to software present in the estate or pgEdge', () => {

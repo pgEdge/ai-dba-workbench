@@ -139,6 +139,12 @@ project adheres to
 
 ### Fixed
 
+- Show each chunk's own relevance score in `similarity_search` results.
+  When the diversity filter picked chunks out of their ranked order,
+  each returned chunk carried the score of whichever chunk had held its
+  position in the ranking, so a lower-ranked chunk could be reported
+  with a higher score than it earned, and the other way round. (#982)
+
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly
   continued, but the description, which is what the alert panel shows

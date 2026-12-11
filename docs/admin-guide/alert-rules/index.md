@@ -170,8 +170,8 @@ Alert rules use three severity levels:
 
 Built-in rules are organized into the following categories:
 
-- Connection rules monitor database connections, session state, and TLS
-  configuration.
+- Connection rules monitor database connections, session state, TLS
+  configuration, and session encryption.
 - Replication rules monitor replication lag, slot status, Spock exceptions, and
   Spock conflict resolutions.
 - Performance rules monitor query performance and locking.
@@ -275,6 +275,92 @@ alerter builds no baselines or anomaly scores for them.
 An installation that must keep supporting TLS 1.2 clients can disable
 `tls_min_protocol_below_1_3`, either globally or for individual servers; see
 [Enabling and Disabling Rules](#enabling-and-disabling-rules).
+
+## Session Encryption Rules
+
+The connections category also includes two built-in rules that report what
+each server's sessions have actually negotiated, rather than what the server
+configuration allows. The configuration rules and the session rules are
+separate, so a server can raise either kind of alert without the other. Both
+session rules use info severity, the `>` operator with a threshold of 0, the
+`sessions` unit, and no extension requirement; both are enabled by default.
+
+The following table shows the built-in session encryption rules and the
+sessions that each metric counts:
+
+| Rule | Metric | Sessions counted |
+|------|--------|------------------|
+| `tls_sessions_below_1_3` | `pg_stat_connection_security.tls_below_13_count` | Sessions, WAL senders included, whose `pg_stat_ssl.version` is `SSLv2`, `SSLv3`, `TLSv1`, `TLSv1.1`, or `TLSv1.2` |
+| `unencrypted_network_sessions` | `pg_stat_connection_security.unencrypted_network_count` | Client backends and WAL senders from a non-loopback network address that use neither SSL nor GSSAPI encryption |
+
+The `tls_sessions_below_1_3` rule reports sessions that certainly use a
+classical key exchange, because the hybrid post-quantum groups exist only in
+TLS 1.3. The rule lists the protocol versions explicitly, so a session that
+negotiates a later version than TLS 1.3 is not counted. Common causes include
+a client built against an OpenSSL or libpq release too old to offer TLS 1.3,
+and a client configured to use TLS 1.2 at most. Upgrade the client, or raise
+`ssl_min_protocol_version` to `TLSv1.3` on the server so that older clients
+cannot connect at all; the `tls_min_protocol_below_1_3` configuration rule
+reports a server that still allows older versions.
+
+PostgreSQL does not report the key-exchange group that a session negotiated;
+`pg_stat_ssl` shows only the protocol version, cipher, and key size. The
+alerter therefore cannot confirm from the server that a TLS 1.3 session uses
+a hybrid post-quantum key exchange, and neither rule counts TLS 1.3 sessions.
+A client that negotiates TLS 1.3 but has no ML-KEM support, such as one built
+against OpenSSL earlier than 3.5, or one on Enterprise Linux 9 without the
+post-quantum crypto subpolicy, still uses a classical key exchange; neither
+rule can detect such a session.
+
+The `unencrypted_network_sessions` rule counts a session only when the
+session's `pg_stat_activity` row confirms a client backend or WAL sender with
+a client address. The rule excludes the following sessions:
+
+- sessions over a Unix-domain socket, which have no client address.
+- sessions from a loopback address in `127.0.0.0/8`, `::1`, or
+  `127.0.0.0/8` mapped into IPv6.
+- background processes, which `pg_stat_ssl` lists without encryption.
+- sessions with no matching `pg_stat_activity` row, which the alerter cannot
+  confirm as network clients.
+
+Both rules read the newest snapshot that the `pg_stat_connection_security`
+probe collected within the last 15 minutes; the probe runs every 300 seconds
+by default. The probe records each session by process ID only, so the
+alerter matches each session to the `pg_stat_activity` row with the same
+process ID to identify the user, client address, and application. Each rule
+raises at most one alert per monitored server, and the alert's object name
+lists up to five distinct sessions in sorted order, followed by `, +N more`
+when there are more.
+
+Each session appears in the object name in the form `user@address (app)`,
+with the following variations:
+
+- a WAL sender carries the prefix `replication`.
+- a session under the `tls_sessions_below_1_3` rule carries a suffix that
+  names the protocol version, such as `via TLSv1.2`.
+- a session with no matching `pg_stat_activity` row appears as `pid N`.
+- a session with no application name omits the parenthesised application.
+
+For example, the `tls_sessions_below_1_3` rule might report the following
+object name for a server with three TLS 1.2 sessions:
+
+```text
+app_user@192.0.2.10 (psql) via TLSv1.2, pid 4242 via TLSv1.2, replication replicator@192.0.2.20 (walreceiver) via TLSv1.2
+```
+
+The alerter refreshes the object name on each evaluation whilst the alert
+stays open, so the list follows sessions as they connect and disconnect. The
+alert clears through the normal threshold path once the count returns to 0.
+If the probe stops collecting, the server drops out of the rule's results and
+the alert stays open; the `metric_staleness` rule reports the stopped probe.
+The metrics are session counts for threshold rules, so the alerter builds no
+baselines or anomaly scores for them.
+
+The `pg_stat_activity` probe excludes its own session, but the
+`pg_stat_connection_security` probe does not. If the collector connects to a
+monitored server over TLS 1.2, the `tls_sessions_below_1_3` rule therefore
+counts the collector's sessions, and may name a session by process ID alone,
+as in `pid 4242 via TLSv1.2`.
 
 ## Replication Rules
 

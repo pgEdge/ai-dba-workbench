@@ -302,6 +302,20 @@ func (s *Server) initRateLimiter() error {
 				"         limited only per client address. Set it to a positive number of\n"+
 				"         attempts unless lockout is deliberately switched off.\n")
 	}
+	// Without a trusted proxy list, every password login behind a reverse
+	// proxy arrives with the proxy's address, so all clients share one
+	// failure count; a successful login does not clear it, so a handful of
+	// typos by anyone blocks password login for everyone until the window
+	// passes. The OIDC warnings cover the federated endpoints, so this one
+	// is printed whenever password login is enabled.
+	if s.cfg.HTTP.Auth.LocalEnabled() && len(s.cfg.HTTP.TrustedProxies) == 0 {
+		fmt.Fprintf(os.Stderr,
+			"WARNING: http.trusted_proxies is empty. Behind a reverse proxy every client\n"+
+				"         shares one count of failed password logins, so %d failures by anyone\n"+
+				"         within %d minutes block password login for everyone until they expire.\n"+
+				"         Set http.trusted_proxies to the reverse proxy's address.\n",
+			s.cfg.HTTP.Auth.RateLimitMaxAttempts, s.cfg.HTTP.Auth.RateLimitWindowMinutes)
+	}
 	return nil
 }
 

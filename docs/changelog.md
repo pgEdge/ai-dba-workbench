@@ -770,6 +770,9 @@ project adheres to
   against other accounts, so the per-address failure limit (by default
   10 failures in 15 minutes) never tripped; failures now expire only
   when the rate-limit window passes. OIDC logins were not affected.
+  Behind a reverse proxy, `http.trusted_proxies` must be set so that
+  clients do not share one failure count; the server now warns at
+  start-up when password login is enabled and the list is empty.
 
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback

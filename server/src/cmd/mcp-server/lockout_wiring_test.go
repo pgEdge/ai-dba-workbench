@@ -169,34 +169,63 @@ func TestInitAuthStoreReportsExistingStore(t *testing.T) {
 // start-up report. Lockout is the only per-account protection against
 // password guessing, since the rate limiter it sits beside is keyed on
 // the client address, so it does not stop guesses spread across many
-// addresses, and is not shared between replicas, so a deployment running without it has to be
-// told at every start rather than left to notice a missing line.
+// addresses, and is not shared between replicas, so a deployment
+// running without it has to be told at every start rather than left
+// to notice a missing line. The same report warns when password login
+// is enabled without a trusted proxy list, because behind a proxy every
+// client then shares one failure count.
 func TestInitRateLimiterReportsLockoutState(t *testing.T) {
+	const proxyWarning = "WARNING: http.trusted_proxies is empty"
+	disabled := false
 	tests := map[string]struct {
 		raw        *int
+		mutate     func(*config.Config)
 		want       string
 		unexpected string
 	}{
 		"omitted key reports the default": {
 			raw:        nil,
 			want:       "Account lockout enabled: 10 failed attempts",
-			unexpected: "WARNING",
+			unexpected: "WARNING: http.auth.max_failed_attempts_before_lockout",
 		},
 		"explicit value is reported": {
 			raw:        lockoutThreshold(5),
 			want:       "Account lockout enabled: 5 failed attempts",
-			unexpected: "WARNING",
+			unexpected: "WARNING: http.auth.max_failed_attempts_before_lockout",
 		},
 		"disabled lockout warns": {
 			raw:        lockoutThreshold(0),
 			want:       "WARNING: http.auth.max_failed_attempts_before_lockout is 0",
 			unexpected: "Account lockout enabled",
 		},
+		"password login without trusted proxies warns": {
+			want: proxyWarning + ". Behind a reverse proxy every client\n" +
+				"         shares one count of failed password logins, so 10 failures",
+			unexpected: "WARNING: http.auth.max_failed_attempts_before_lockout",
+		},
+		"trusted proxies configured": {
+			mutate: func(cfg *config.Config) {
+				cfg.HTTP.TrustedProxies = []string{"10.0.0.0/8"}
+			},
+			want:       "Account lockout enabled",
+			unexpected: proxyWarning,
+		},
+		"password login disabled": {
+			mutate: func(cfg *config.Config) {
+				cfg.HTTP.Auth.Local.Enabled = &disabled
+			},
+			want:       "Account lockout enabled",
+			unexpected: proxyWarning,
+		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			server := &Server{cfg: lockoutConfig(tc.raw)}
+			cfg := lockoutConfig(tc.raw)
+			if tc.mutate != nil {
+				tc.mutate(cfg)
+			}
+			server := &Server{cfg: cfg}
 
 			out := captureStderr(t, func() {
 				if err := server.initRateLimiter(); err != nil {

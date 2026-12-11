@@ -404,6 +404,10 @@ Auth store: /var/lib/ai-workbench/data/auth.db (1 user(s), 0 token(s))
 RBAC: 21 MCP privileges registered
 Rate limiting enabled: 10 attempts per 15 minutes per IP
 Account lockout enabled: 10 failed attempts before lockout
+WARNING: http.trusted_proxies is empty. Behind a reverse proxy every client
+         shares one count of failed password logins, so 10 failures by anyone
+         within 15 minutes block password login for everyone until they expire.
+         Set http.trusted_proxies to the reverse proxy's address.
 Server secret: loaded from /etc/pgedge/server.secret
 Datastore: connected to postgres@localhost:5432/ai_workbench
 Database configured: postgres@localhost:5432/ai_workbench (per-session connections)

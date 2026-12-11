@@ -323,14 +323,20 @@ a client address. The rule excludes the following sessions:
 - sessions with no matching `pg_stat_activity` row, which the alerter cannot
   confirm as network clients.
 
-Both rules read the newest snapshot that the `pg_stat_connection_security`
-probe collected within the last 15 minutes; the probe runs every 300 seconds
-by default. The probe records each session by process ID only, so the
-alerter matches each session to the `pg_stat_activity` row with the same
-process ID to identify the user, client address, and application. Each rule
-raises at most one alert per monitored server, and the alert's object name
-lists up to five distinct sessions in sorted order, followed by `, +N more`
-when there are more.
+Both rules read a snapshot that the `pg_stat_connection_security` probe
+collected within the last 15 minutes; the probe runs every 300 seconds by
+default. The probe records each session by process ID only, so the alerter
+matches each session to a `pg_stat_activity` row with the same process ID to
+identify the user, client address, and application. The alerter uses only a
+row that the `pg_stat_activity` probe collected at or after the snapshot, for
+a backend that had already started when the snapshot was taken; an earlier
+row could describe a backend that exited before another reused its process
+ID. Each rule therefore reads the newest snapshot that a later
+`pg_stat_activity` sample follows, so a new snapshot takes effect at the next
+`pg_stat_activity` sample, within 60 seconds by default. Each rule raises at
+most one alert per monitored server, and the alert's object name lists up to
+five distinct sessions in sorted order, followed by `, +N more` when there
+are more.
 
 Each session appears in the object name in the form `user@address (app)`,
 with the following variations:
@@ -351,8 +357,9 @@ app_user@192.0.2.10 (psql) via TLSv1.2, pid 4242 via TLSv1.2, replication replic
 The alerter refreshes the object name on each evaluation whilst the alert
 stays open, so the list follows sessions as they connect and disconnect. The
 alert clears through the normal threshold path once the count returns to 0.
-If the probe stops collecting, the server drops out of the rule's results and
-the alert stays open; the `metric_staleness` rule reports the stopped probe.
+If either probe stops collecting, the server drops out of the rule's results
+and the alert stays open; the `metric_staleness` rule reports the stopped
+probe.
 The metrics are session counts for threshold rules, so the alerter builds no
 baselines or anomaly scores for them.
 

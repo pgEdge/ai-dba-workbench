@@ -55,6 +55,16 @@ func secClientBackend(pid int, user, app, addr string) actRow {
 		offset: 30 * time.Second}
 }
 
+// activitySample is an activity row for a background process with no
+// security row, sampled 30 seconds after the reference time. It gives a
+// case whose sessions have no activity rows of their own a
+// pg_stat_activity sample after the reference snapshot, which the
+// session counts need before they evaluate that snapshot.
+func activitySample() actRow {
+	return actRow{pid: 1, backendType: "checkpointer", started: -time.Hour,
+		offset: 30 * time.Second}
+}
+
 // tlsSession is a security row in the reference snapshot.
 func tlsSession(pid int, version string) secRow {
 	return secRow{pid: pid, ssl: true, version: version}
@@ -155,7 +165,8 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 		act         []actRow
 		tls         want
 		unencrypted want
-		noRow       bool // no fresh security snapshot, so no row at all
+		noRow       bool          // no snapshot to evaluate, so no row at all
+		at          time.Duration // the evaluated snapshot, from the reference time
 	}{
 		{
 			name: "TLS 1.2 session",
@@ -177,6 +188,7 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 			name: "every version older than TLS 1.2",
 			sec: []secRow{tlsSession(104, "SSLv2"), tlsSession(105, "SSLv3"),
 				tlsSession(106, "TLSv1"), tlsSession(107, "TLSv1.1")},
+			act: []actRow{activitySample()},
 			tls: want{4, "pid 104 via SSLv2, pid 105 via SSLv3, " +
 				"pid 106 via TLSv1, pid 107 via TLSv1.1"},
 		},
@@ -237,6 +249,7 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 		{
 			name: "no matching activity row",
 			sec:  []secRow{tlsSession(170, "TLSv1.2"), plainSession(171)},
+			act:  []actRow{activitySample()},
 			tls:  want{1, "pid 170 via TLSv1.2"},
 		},
 		{
@@ -264,7 +277,23 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 			unencrypted: want{1, "holder_user@192.0.2.71"},
 		},
 		{
-			name: "nearest activity snapshot wins",
+			// A sampled before the snapshot, then exited; B reused the
+			// pid before the snapshot and exited before the next sample.
+			// A's remote address must not make B count as unencrypted,
+			// nor name B.
+			name: "activity sampled only before the snapshot is not used",
+			sec:  []secRow{plainSession(230), tlsSession(231, "TLSv1.2")},
+			act: []actRow{
+				{pid: 230, user: "earlier_user", addr: "192.0.2.100", backendType: "client backend",
+					started: -time.Hour, offset: -30 * time.Second},
+				{pid: 231, user: "earlier_user", addr: "192.0.2.101", backendType: "client backend",
+					started: -time.Hour, offset: -30 * time.Second},
+				activitySample(),
+			},
+			tls: want{1, "pid 231 via TLSv1.2"},
+		},
+		{
+			name: "earliest activity sample after the snapshot wins",
 			sec:  []secRow{plainSession(200)},
 			act: []actRow{
 				{pid: 200, user: "app_user", app: "early", addr: "192.0.2.80",
@@ -275,6 +304,34 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 					backendType: "client backend", started: -time.Hour, offset: 70 * time.Second},
 			},
 			unencrypted: want{1, "app_user@192.0.2.80 (near)"},
+		},
+		{
+			// The newest activity sample predates the newest security
+			// snapshot, so the snapshot before it is evaluated rather
+			// than one whose sessions cannot be matched yet.
+			name: "newest snapshot with no later activity sample is passed over",
+			sec: []secRow{
+				{pid: 240, offset: -5 * time.Minute},
+				plainSession(241),
+			},
+			act: []actRow{
+				{pid: 240, user: "app_user", addr: "192.0.2.110", backendType: "client backend",
+					started: -time.Hour, offset: -4 * time.Minute},
+			},
+			unencrypted: want{1, "app_user@192.0.2.110"},
+			at:          -5 * time.Minute,
+		},
+		{
+			// Every snapshot postdates the newest activity sample, as
+			// when the pg_stat_activity probe has stopped: no row, so an
+			// open alert neither clears nor is raised afresh.
+			name: "no activity sample after any snapshot",
+			sec:  []secRow{tlsSession(250, "TLSv1.2"), plainSession(251)},
+			act: []actRow{
+				{pid: 251, user: "app_user", addr: "192.0.2.120", backendType: "client backend",
+					started: -time.Hour, offset: -time.Minute},
+			},
+			noRow: true,
 		},
 		{
 			name: "summary is truncated after five identities",
@@ -372,9 +429,9 @@ func TestConnectionSecuritySessionCounts(t *testing.T) {
 				if got.DatabaseName != nil {
 					t.Errorf("%s: database_name = %q, want NULL", metric, *got.DatabaseName)
 				}
-				if !got.CollectedAt.Equal(ref) {
+				if wantAt := ref.Add(tt.at); !got.CollectedAt.Equal(wantAt) {
 					t.Errorf("%s: collected_at = %v, want the snapshot time %v",
-						metric, got.CollectedAt, ref)
+						metric, got.CollectedAt, wantAt)
 				}
 			}
 		})

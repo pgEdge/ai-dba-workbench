@@ -3102,17 +3102,23 @@ keep it, applied to the copy kept (see `sampleSource` and
   `.unencrypted_network_count` share `connectionSecuritySQL` in
   `metric_registry.go` and use the `scanWithObject` scan type
   (`connection_id, object_name, value, collected_at`, no database;
-  `object_name` NULL when the value is 0). They read only the newest
-  security snapshot per connection (15 minute cutoff, the probe runs every
-  300 seconds) and emit a row for every connection with one, 0 when
-  clean, so `clearWhenAbsent` stays false.
+  `object_name` NULL when the value is 0). Per connection they evaluate
+  one security snapshot (15 minute cutoff, the probe runs every 300
+  seconds): the newest one no later than the connection's newest
+  `pg_stat_activity` sample in the same window (`act_latest`, `latest`).
+  A row, 0 when clean, comes for every such connection, so
+  `clearWhenAbsent` stays false. A connection whose snapshots all postdate
+  its newest activity sample emits no row (activity probe stopped: alert
+  held open, `metric_staleness` explains); do not fall back to evaluating
+  the newest snapshot unmatched, which reports 0 unencrypted sessions and
+  clears true alerts.
 - The security probe stores pid only, so identity comes from
-  `metrics.pg_stat_activity` (60 second probe, 30 minute cutoff) on
-  `(connection_id, pid)` with `backend_start <= ` the security snapshot
-  time (pid reuse guard); among matches the latest `backend_start` wins,
-  then the activity snapshot nearest the security snapshot. Distance is a
-  `CASE` over interval subtraction and the address is
-  `split_part(client_addr::text, '/', 1)`, both for ColdFront.
+  `metrics.pg_stat_activity` on `(connection_id, pid)`, accepting only a
+  row with `collected_at >=` the snapshot and `backend_start <=` it (a
+  later sight of a backend already started at the snapshot proves it held
+  the pid; an earlier sample does not, since the pid may have been reused
+  in between). The earliest such row wins. The address is
+  `split_part(client_addr::text, '/', 1)`, for ColdFront.
 - TLS versions are an explicit list (`SSLv2` to `TLSv1.2`), never
   `<> 'TLSv1.3'`. The unencrypted count needs a matched activity row,
   `backend_type IN ('client backend', 'walsender')`, a non-NULL,

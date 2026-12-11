@@ -133,6 +133,10 @@ var metricSources = map[string]MetricSource{
 		Query: []QuerySource{q("pg_stat_wal", "failed_count")}, From: "hourly increase"},
 	"pg_stat_checkpointer.checkpoints_req_delta": {
 		Query: []QuerySource{q("pg_stat_checkpointer", "num_requested")}, From: "hourly increase"},
+	"pg_stat_connection_security.tls_below_13_count": {
+		From: "pg_stat_connection_security ssl_version; sessions on TLSv1.2 or older"},
+	"pg_stat_connection_security.unencrypted_network_count": {
+		From: "pg_stat_connection_security ssl and gss_encrypted with pg_stat_activity; non-loopback TCP sessions without encryption"},
 	"pg_stat_database.cache_hit_ratio": {
 		Query: []QuerySource{q("pg_stat_database", "blks_hit", "blks_read")}},
 	"pg_stat_database.deadlocks_delta": {

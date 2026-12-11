@@ -29,13 +29,16 @@ import (
 // condition the seeded replication_slot_inactive rule on
 // pg_replication_slots.inactive already covers. The pg_settings.tls_*
 // metrics are configuration flags read by the seeded TLS rules (GitHub
-// issue #950).
+// issue #950), and the pg_stat_connection_security metrics are session
+// counts read by the seeded observed-session rules (GitHub issue #985).
 var thresholdOnlyMetrics = []string{
 	"pg_replication_slots.inactive_count",
 	"pg_settings.max_connections",
 	"pg_settings.tls_hybrid_kex_missing",
 	"pg_settings.tls_hybrid_kex_needs_upgrade",
 	"pg_settings.tls_min_protocol_below_13",
+	"pg_stat_connection_security.tls_below_13_count",
+	"pg_stat_connection_security.unencrypted_network_count",
 }
 
 // TestThresholdOnlyMetrics_NotBaselined pins the exclusion: each metric

@@ -25,6 +25,17 @@ project adheres to
   disabled by default, since only a major-version upgrade clears it.
   All three stay quiet on servers with `ssl` off. (#950)
 
+- Add two built-in `connections` alert rules at info severity, enabled
+  by default, that report what sessions have actually negotiated:
+  `tls_sessions_below_1_3` counts sessions, replication included, using
+  TLS 1.2 or older, which cannot use hybrid post-quantum key exchange;
+  and `unencrypted_network_sessions` counts client and replication
+  sessions from a non-loopback address that use neither SSL nor GSSAPI
+  encryption. Each raises one alert per server whose object name lists
+  up to five offending sessions, and clears when the count returns to
+  0. PostgreSQL does not report the negotiated key-exchange group, so a
+  TLS 1.3 session cannot be confirmed as hybrid post-quantum. (#985)
+
 - Add a top-level `make test-changed` target that runs `test-all` only
   in the sub-projects a branch changes, including those that depend on
   a changed shared package, collector schema, or example

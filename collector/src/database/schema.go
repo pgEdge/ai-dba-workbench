@@ -4357,6 +4357,46 @@ func (sm *SchemaManager) registerMigrations() {
 			return nil
 		},
 	})
+
+	// Migration #34: Seed the built-in alert rules for observed session
+	// encryption (GitHub issue #985). Migration #33 reports what a
+	// server's configuration allows; these report what its sessions
+	// actually negotiated, from the pg_stat_connection_security probe:
+	//
+	//   - tls_sessions_below_1_3 counts sessions, replication included,
+	//     on TLS 1.2 or older. Those certainly use classical key
+	//     exchange, since hybrid post-quantum groups exist only in TLS
+	//     1.3. PostgreSQL does not report the key-exchange group a
+	//     session negotiated, so a TLS 1.3 session cannot be confirmed
+	//     as hybrid and is not counted either way.
+	//   - unencrypted_network_sessions counts client and replication
+	//     sessions from a non-loopback TCP address that use neither SSL
+	//     nor GSSAPI encryption.
+	//
+	// The alerter reports a count for every monitored server with a
+	// fresh security snapshot, 0 when clean, so "> 0" raises one alert
+	// per server and clears when the sessions go. metric_unit matches
+	// pg_stat_activity.count; severity is info, as for the configuration
+	// rules. ON CONFLICT (name) DO NOTHING preserves an operator's edits,
+	// as in migration #33, and the migration creates no objects, so it
+	// has nothing to describe with COMMENT ON.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     34,
+		Description: "Seed the observed session encryption built-in alert rules",
+		Up: func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `
+				INSERT INTO alert_rules (name, description, category, metric_name, metric_unit, default_operator, default_threshold, default_severity, default_enabled, required_extension, is_built_in)
+				VALUES
+					('tls_sessions_below_1_3', 'Sessions, replication included, are using TLS 1.2 or older, so they cannot use hybrid post-quantum key exchange; PostgreSQL does not report the key-exchange group, so a TLS 1.3 session cannot be confirmed as hybrid either', 'connections', 'pg_stat_connection_security.tls_below_13_count', 'sessions', '>', 0, 'info', TRUE, NULL, TRUE),
+					('unencrypted_network_sessions', 'Client or replication sessions from a non-loopback network address are using neither SSL nor GSSAPI encryption', 'connections', 'pg_stat_connection_security.unencrypted_network_count', 'sessions', '>', 0, 'info', TRUE, NULL, TRUE)
+				ON CONFLICT (name) DO NOTHING;
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to seed the observed session encryption alert rules: %w", err)
+			}
+			return nil
+		},
+	})
 }
 
 // statementTextUpdates holds, for each column that stores statement text,

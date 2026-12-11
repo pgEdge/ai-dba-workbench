@@ -108,25 +108,29 @@ func TestEngine_TriggerThresholdAlert_ObjectNameRefreshFailure(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	if _, err := pool.Exec(ctx, `
-		CREATE FUNCTION reject_object_name() RETURNS trigger
-		LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'object_name is read-only in this test';
-		END $$;
-		CREATE TRIGGER reject_object_name BEFORE UPDATE OF object_name
-		ON alerts FOR EACH ROW EXECUTE FUNCTION reject_object_name();
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
-	t.Cleanup(func() {
+	// The drop is deferred after cleanup, so it runs first, whilst the
+	// pool is still open; a t.Cleanup would run after cleanup had closed
+	// the pool and leave the function behind for the next run.
+	defer func() {
 		if _, err := pool.Exec(context.Background(), `
 			DROP TRIGGER IF EXISTS reject_object_name ON alerts;
 			DROP FUNCTION IF EXISTS reject_object_name();
 		`); err != nil {
 			t.Logf("drop trigger: %v", err)
 		}
-	})
+	}()
+	if _, err := pool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION reject_object_name() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'object_name is read-only in this test';
+		END $$;
+		CREATE OR REPLACE TRIGGER reject_object_name
+		BEFORE UPDATE OF object_name
+		ON alerts FOR EACH ROW EXECUTE FUNCTION reject_object_name();
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
 
 	metric := "pg_stat_connection_security.tls_below_13_count"
 	ruleID := insertTestAlertRule(t, pool, "object_name_refresh_failure", metric, ">", 0, "info")

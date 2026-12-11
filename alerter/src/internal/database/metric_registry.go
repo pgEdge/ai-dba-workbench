@@ -276,20 +276,16 @@ const pgSettingsTLSSQL = `
 				 AND pa.database_name = ''
 			)`
 
-// connectionSecurityWindow and connectionSecurityActivityWindow are the
-// collected_at cutoffs of the pg_stat_connection_security session counts
-// (GitHub issue #985). The security probe runs every 300 seconds, so the
-// fifteen minute window holds three snapshots and survives one or two
-// late collections, as for the other 300 second probes above; once the
-// probe stops for longer, the connection drops out of the result and its
-// alert stays open for the metric_staleness rule to explain. The
-// pg_stat_activity window is wider, so that a security snapshot near the
-// edge of its own window can still find activity snapshots on either
-// side of it.
-const (
-	connectionSecurityWindow         = "15 minutes"
-	connectionSecurityActivityWindow = "30 minutes"
-)
+// connectionSecurityWindow is the collected_at cutoff of the
+// pg_stat_connection_security session counts (GitHub issue #985), for
+// both the security snapshots and the pg_stat_activity samples matched
+// to them, since only an activity sample taken at or after a snapshot is
+// used. The security probe runs every 300 seconds, so the window holds
+// three snapshots and survives one or two late collections, as for the
+// other 300 second probes above; once the probe stops for longer, or the
+// pg_stat_activity probe does, the connection drops out of the result
+// and its alert stays open for the metric_staleness rule to explain.
+const connectionSecurityWindow = "15 minutes"
 
 // connectionSecurityMaxIdentities is how many session identities the
 // pg_stat_connection_security session counts name in an alert's
@@ -340,11 +336,12 @@ const sessionIdentityExpr = `CASE WHEN NOT matched
 			       END`
 
 // connectionSecuritySQL builds the latest query of a
-// pg_stat_connection_security session count (GitHub issue #985). It
-// returns one row for every connection with a security snapshot inside
-// connectionSecurityWindow: value is the number of sessions in that
-// connection's newest snapshot that match predicate, object_name a
-// summary of their distinct identities (NULL when there are none), and
+// pg_stat_connection_security session count (GitHub issue #985). For
+// each connection it evaluates one security snapshot inside
+// connectionSecurityWindow, the newest one taken no later than the
+// connection's newest pg_stat_activity sample: value is the number of
+// sessions in that snapshot that match predicate, object_name a summary
+// of their distinct identities (NULL when there are none), and
 // collected_at the snapshot's time. A clean connection therefore reports
 // 0, and an alert on it clears through the ordinary threshold path, so
 // clearWhenAbsent stays false.
@@ -353,16 +350,24 @@ const sessionIdentityExpr = `CASE WHEN NOT matched
 // no user, application or address, so each row is matched to the
 // pg_stat_activity row of the same connection and pid. The two probes
 // run on different schedules (60 and 300 seconds), so the snapshots
-// never share a time. An activity row only matches when its
-// backend_start is no later than the security snapshot, which rules out
-// a backend that reused the pid afterwards; of the rows left, the most
-// recently started backend is the one that held the pid at the time,
-// and among its rows the snapshot nearest the security snapshot wins,
-// with the later one breaking a tie. The distance is compared as an
-// interval through a CASE, not with abs() or EXTRACT, so the query runs
-// unchanged on PostgreSQL and on a ColdFront datastore's DuckDB (GitHub
-// issue #755); so does the address, which is rendered without host() or
-// a cast to inet.
+// never share a time. An activity row only matches when it was collected
+// at or after the security snapshot and its backend_start is no later
+// than the snapshot: a backend seen after the snapshot that had already
+// started by then is the one that held the pid at the snapshot. A row
+// collected before the snapshot proves nothing, since that backend may
+// have exited and another reused its pid before the snapshot. Among the
+// matching rows the earliest wins.
+//
+// The newest snapshot usually has no later activity sample for up to a
+// minute after it lands, so it is passed over until one arrives, rather
+// than evaluated with every session unmatched, which would report 0
+// unencrypted sessions and clear a true alert. A connection whose
+// snapshots all postdate its newest activity sample in the window (the
+// pg_stat_activity probe has stopped) emits no row: the open alert
+// neither clears nor is raised afresh, and metric_staleness reports the
+// stopped probe. Nothing here uses abs(), EXTRACT, host() or a cast to
+// inet, so the query runs unchanged on PostgreSQL and on a ColdFront
+// datastore's DuckDB (GitHub issue #755).
 //
 // identity is the expression naming one offending session; the summary
 // lists up to connectionSecurityMaxIdentities distinct identities in
@@ -371,8 +376,8 @@ const sessionIdentityExpr = `CASE WHEN NOT matched
 func connectionSecuritySQL(predicate, identity string) string {
 	pivot, summary := connectionSecuritySummaryColumns()
 	return fmt.Sprintf(connectionSecuritySQLTemplate,
-		connectionSecurityWindow, connectionSecurityActivityWindow,
-		identity, predicate, pivot, summary, connectionSecurityMaxIdentities)
+		connectionSecurityWindow, identity, predicate, pivot, summary,
+		connectionSecurityMaxIdentities)
 }
 
 // connectionSecuritySummaryColumns returns the summary CTE's pivot
@@ -391,15 +396,24 @@ func connectionSecuritySummaryColumns() (pivot, summary string) {
 }
 
 // connectionSecuritySQLTemplate is the query connectionSecuritySQL
-// formats. Its arguments are, in order: the security window, the
-// activity window, the identity expression, the predicate, the pivot
-// columns, the summary expression and connectionSecurityMaxIdentities.
+// formats. Its arguments are, in order: the window, the identity
+// expression, the predicate, the pivot columns, the summary expression
+// and connectionSecurityMaxIdentities.
 const connectionSecuritySQLTemplate = `
-			WITH latest AS (
+			WITH act_latest AS (
 				SELECT connection_id, MAX(collected_at) AS collected_at
-				FROM metrics.pg_stat_connection_security
+				FROM metrics.pg_stat_activity
 				WHERE collected_at > NOW() - INTERVAL '%[1]s'
 				GROUP BY connection_id
+			),
+			latest AS (
+				SELECT s.connection_id, MAX(s.collected_at) AS collected_at
+				FROM metrics.pg_stat_connection_security s
+				JOIN act_latest al
+				  ON al.connection_id = s.connection_id
+				 AND s.collected_at <= al.collected_at
+				WHERE s.collected_at > NOW() - INTERVAL '%[1]s'
+				GROUP BY s.connection_id
 			),
 			sec AS (
 				SELECT s.connection_id, s.pid, s.ssl, s.ssl_version,
@@ -416,18 +430,15 @@ const connectionSecuritySQLTemplate = `
 				       split_part(a.client_addr::text, '/', 1) AS client_addr,
 				       ROW_NUMBER() OVER (
 				           PARTITION BY sec.connection_id, sec.pid
-				           ORDER BY a.backend_start DESC,
-				                    CASE WHEN a.collected_at >= sec.collected_at
-				                         THEN a.collected_at - sec.collected_at
-				                         ELSE sec.collected_at - a.collected_at END,
-				                    a.collected_at DESC
+				           ORDER BY a.collected_at
 				       ) AS rn
 				FROM sec
 				JOIN metrics.pg_stat_activity a
 				  ON a.connection_id = sec.connection_id
 				 AND a.pid = sec.pid
+				 AND a.collected_at >= sec.collected_at
 				 AND a.backend_start <= sec.collected_at
-				WHERE a.collected_at > NOW() - INTERVAL '%[2]s'
+				WHERE a.collected_at > NOW() - INTERVAL '%[1]s'
 			),
 			sessions AS (
 				SELECT sec.connection_id, sec.pid, sec.ssl, sec.ssl_version,
@@ -442,9 +453,9 @@ const connectionSecuritySQLTemplate = `
 			),
 			offending AS (
 				SELECT connection_id, pid,
-				       %[3]s AS identity
+				       %[2]s AS identity
 				FROM sessions
-				WHERE %[4]s
+				WHERE %[3]s
 			),
 			counts AS (
 				SELECT connection_id, COUNT(*) AS sessions
@@ -459,16 +470,16 @@ const connectionSecuritySQLTemplate = `
 				FROM (SELECT DISTINCT connection_id, identity FROM offending) d
 			),
 			summary AS (
-				SELECT connection_id,%[5]s
+				SELECT connection_id,%[4]s
 				       COUNT(*) AS identities
 				FROM ranked
 				GROUP BY connection_id
 			)
 			SELECT l.connection_id,
 			       CASE WHEN s.i1 IS NULL THEN NULL
-			            ELSE %[6]s
-			                 || CASE WHEN s.identities > %[7]d
-			                         THEN ', +' || CAST(s.identities - %[7]d AS text) || ' more'
+			            ELSE %[5]s
+			                 || CASE WHEN s.identities > %[6]d
+			                         THEN ', +' || CAST(s.identities - %[6]d AS text) || ' more'
 			                         ELSE '' END
 			       END AS object_name,
 			       COALESCE(c.sessions, 0)::float AS value,

@@ -59,13 +59,14 @@ The server and collector authenticate to a monitored server with the
 password stored on the connection, or with an empty password when
 none is stored, and never take one from the service account's
 `~/.pgpass` file, a password file named by `PGPASSFILE`, the
-`PGPASSWORD` environment variable, or a connection service file named
-by `PGSERVICE`. A connection that relied on one of those sources
-fails to authenticate until you add the password to it. A monitored
-server that trusts the connection's role, or authenticates it with a
-client certificate, needs no stored password. The datastore connection
-keeps the standard PostgreSQL defaults, so the `.pgpass` file and
-`PGPASSWORD` still work for it.
+`PGPASSWORD` environment variable, or a service entry chosen by
+`PGSERVICE` (from `PGSERVICEFILE` or `~/.pg_service.conf`). A
+connection that relied on one of those sources fails to authenticate
+until you add the password to it. A monitored server that trusts the
+connection's role, or authenticates it with a client certificate,
+needs no stored password. The datastore connection keeps the
+standard PostgreSQL defaults, so the `.pgpass` file and `PGPASSWORD`
+still work for it.
 
 ## Connection Targets and SSL Files
 
@@ -145,8 +146,9 @@ A monitored connection presents a client certificate only when it sets
 both `ssl_cert_path` and `ssl_key_path`. Neither component falls back
 to the `~/.postgresql/postgresql.crt` and `postgresql.key` files of the
 service account, to the `PGSSLCERT` and `PGSSLKEY` environment
-variables, or to a connection service file named by `PGSERVICE`, for a
-connection to a monitored server. The two fields must be set together:
+variables, or to a service entry chosen by `PGSERVICE` (from
+`PGSERVICEFILE` or `~/.pg_service.conf`), for a connection to a
+monitored server. The two fields must be set together:
 the server refuses a create or update request that would leave a
 connection with only one of them, and a connection stored that way
 before this rule fails to connect, with an error naming both fields,

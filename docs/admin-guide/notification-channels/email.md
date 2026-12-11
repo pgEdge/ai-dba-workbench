@@ -68,8 +68,10 @@ SMTP host name, with or without `Use TLS`.
     Releases after 2.0.0-beta1 enforce these rules. A channel with
     `Use TLS` on that points at a server on port 25 or 587 without
     STARTTLS delivered mail in plaintext before the upgrade, and fails
-    afterwards; the failure is intended behaviour, not an alerter
-    fault. Enable STARTTLS on the server, or, for a local relay on a
+    afterwards, recording `SMTP server does not offer STARTTLS, and
+    the channel requires TLS` in the alert's notification history; the
+    failure is intended behaviour, not an alerter fault. Enable
+    STARTTLS on the server, or, for a local relay on a
     loopback address that cannot offer it, turn `Use TLS` off; the
     relay's credentials are then still sent only to the loopback
     address.
@@ -83,10 +85,11 @@ Workbench upgrades with STARTTLS because the server advertises it. Both forms
 accept TLS 1.2 or later for compatibility with mail servers, and negotiate
 TLS 1.3 when the mail server supports it.
 
-If the connection is not encrypted, the Workbench sends the credentials only
-when the address it actually connected to is a loopback address (`127.0.0.0/8`
-or `::1`), so that they cannot leave the host; a local mail relay therefore
-still works without TLS. The decision rests on the connected address rather
+If the connection is not encrypted, which is only possible with `Use TLS`
+off, the Workbench sends the credentials only when the address it actually
+connected to is a loopback address (`127.0.0.0/8` or `::1`), so that they
+cannot leave the host; a local mail relay with `Use TLS` off therefore still
+works without TLS. The decision rests on the connected address rather
 than the host name, so a host named `localhost` that resolves to any other
 address is treated like a remote server. In every other case the delivery or
 test send fails before the credentials are sent. A failed delivery records an

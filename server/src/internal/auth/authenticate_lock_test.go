@@ -12,36 +12,101 @@ package auth
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
-// The tests in this file replace compareHashAndPassword, so none of them
-// may run in parallel with each other or with any other test that does.
+// The tests in this file replace compareHashAndPassword,
+// generateFromPassword and loginLockedHook, so none of them may run in
+// parallel with each other or with any other test that does.
 
 const lockTestPassword = "Password12345"
 
-// blockingCompare replaces compareHashAndPassword with one that announces
-// each call on entered and then waits for release before running the real
-// comparison. It restores the original when the test ends, releasing any
-// call still waiting so that no goroutine is left blocked.
-func blockingCompare(t *testing.T) (entered <-chan struct{}, release func()) {
+// lockTestDeadline bounds each wait for another goroutine. It is reached
+// only when a regression leaves that goroutine blocked or makes it skip the
+// step being waited for, and then turns a hang into a prompt failure; a
+// passing test never waits for it.
+const lockTestDeadline = 30 * time.Second
+
+// gate holds each call of a replaced bcrypt function until the test
+// releases it, announcing the call on entered first.
+type gate struct {
+	entered chan struct{}
+	open    chan struct{}
+	once    sync.Once
+}
+
+func newGate(t *testing.T) *gate {
 	t.Helper()
+	g := &gate{entered: make(chan struct{}, 16), open: make(chan struct{})}
+	t.Cleanup(g.release)
+	return g
+}
 
-	in := make(chan struct{}, 16)
-	gate := make(chan struct{})
-	var once sync.Once
-	releaseFn := func() { once.Do(func() { close(gate) }) }
+func (g *gate) wait() {
+	g.entered <- struct{}{}
+	<-g.open
+}
 
+// release lets every held call, and every later one, through. It may be
+// called more than once.
+func (g *gate) release() { g.once.Do(func() { close(g.open) }) }
+
+// awaitEntry waits for a held call. It fails the test, after releasing the
+// gate and letting the operation finish, if the operation returns without
+// making the call or makes no progress before the deadline.
+func awaitEntry[T any](t *testing.T, g *gate, done <-chan T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-done:
+		t.Fatal("the operation finished without making the bcrypt call")
+	case <-time.After(lockTestDeadline):
+		g.release()
+		<-done
+		t.Fatal("the operation did not reach the bcrypt call")
+	}
+}
+
+// blockingCompare replaces compareHashAndPassword with one that waits on
+// the returned gate before running the real comparison. It restores the
+// original when the test ends, after releasing the gate so that no
+// goroutine is left blocked.
+func blockingCompare(t *testing.T) *gate {
+	t.Helper()
+	g := newGate(t)
 	saved := compareHashAndPassword
 	compareHashAndPassword = func(hash, pw []byte) error {
-		in <- struct{}{}
-		<-gate
+		g.wait()
 		return saved(hash, pw)
 	}
-	t.Cleanup(func() {
-		releaseFn()
-		compareHashAndPassword = saved
-	})
-	return in, releaseFn
+	t.Cleanup(func() { compareHashAndPassword = saved })
+	return g
+}
+
+// blockingGenerate does the same for generateFromPassword.
+func blockingGenerate(t *testing.T) *gate {
+	t.Helper()
+	g := newGate(t)
+	saved := generateFromPassword
+	generateFromPassword = func(pw []byte, cost int) ([]byte, error) {
+		g.wait()
+		return saved(pw, cost)
+	}
+	t.Cleanup(func() { generateFromPassword = saved })
+	return g
+}
+
+// assertLockFree fails the test if any reader or writer holds the store
+// lock. TryLock succeeds only if none does, so this needs no timing
+// assumption.
+func assertLockFree(t *testing.T, store *AuthStore, g *gate, done <-chan error) {
+	t.Helper()
+	if !store.mu.TryLock() {
+		g.release()
+		<-done
+		t.Fatal("the store lock is held during the bcrypt call")
+	}
+	store.mu.Unlock()
 }
 
 type authResult struct {
@@ -92,18 +157,18 @@ func TestAuthenticateUserReleasesLockDuringCompare(t *testing.T) {
 				tt.setup(t, store)
 			}
 
-			entered, release := blockingCompare(t)
+			g := blockingCompare(t)
 			done := make(chan authResult, 1)
 			go func() {
 				token, _, err := store.AuthenticateUser(tt.username, lockTestPassword)
 				done <- authResult{token, err}
 			}()
-			<-entered
+			awaitEntry(t, g, done)
 
 			// TryLock succeeds only if no reader or writer holds the
 			// lock, so this needs no timing assumption.
 			if !store.mu.TryLock() {
-				release()
+				g.release()
 				<-done
 				t.Fatal("AuthenticateUser holds the store lock during the bcrypt comparison")
 			}
@@ -114,7 +179,7 @@ func TestAuthenticateUserReleasesLockDuringCompare(t *testing.T) {
 				t.Fatalf("GetUser during a login: user = %v, err = %v", user, err)
 			}
 
-			release()
+			g.release()
 			res := <-done
 			if tt.name == "local user" {
 				if res.err != nil || res.token == "" {
@@ -127,12 +192,13 @@ func TestAuthenticateUserReleasesLockDuringCompare(t *testing.T) {
 	}
 }
 
-// TestAuthenticateUserConcurrentFailuresLockOutExactly runs as many wrong
-// password attempts as the lockout threshold, all inside bcrypt at once,
-// and checks that every one is counted and the account is locked out
-// exactly once.
+// TestAuthenticateUserConcurrentFailuresLockOutExactly runs more wrong
+// password attempts than the lockout threshold, all inside bcrypt at once,
+// and checks that they are counted up to the threshold and no further, and
+// that the account is locked out exactly once.
 func TestAuthenticateUserConcurrentFailuresLockOutExactly(t *testing.T) {
 	const threshold = 5
+	const attempts = threshold + 5
 
 	store, cleanup := createTestAuthStoreForStore(t)
 	defer cleanup()
@@ -141,10 +207,10 @@ func TestAuthenticateUserConcurrentFailuresLockOutExactly(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
-	entered, release := blockingCompare(t)
+	g := blockingCompare(t)
 	var wg sync.WaitGroup
-	errs := make(chan error, threshold)
-	for i := 0; i < threshold; i++ {
+	errs := make(chan error, attempts)
+	for i := 0; i < attempts; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -153,11 +219,16 @@ func TestAuthenticateUserConcurrentFailuresLockOutExactly(t *testing.T) {
 		}()
 	}
 	// Every attempt is inside bcrypt before any of them finishes.
-	for i := 0; i < threshold; i++ {
-		<-entered
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+	for i := 0; i < attempts; i++ {
+		awaitEntry(t, g, allDone)
 	}
-	release()
-	wg.Wait()
+	g.release()
+	<-allDone
 	close(errs)
 	for err := range errs {
 		if err == nil || err.Error() != "invalid username or password" {
@@ -197,29 +268,22 @@ func TestAuthenticateUserConcurrentFailuresLockOutExactly(t *testing.T) {
 func TestAuthenticateUserRechecksAccountBeforeSession(t *testing.T) {
 	tests := []struct {
 		name   string
-		change func(t *testing.T, store *AuthStore)
+		change func(store *AuthStore) error
 	}{
-		{"disabled", func(t *testing.T, store *AuthStore) {
-			if err := store.DisableUser("alice"); err != nil {
-				t.Fatalf("DisableUser: %v", err)
-			}
+		{"disabled", func(store *AuthStore) error {
+			return store.DisableUser("alice")
 		}},
-		{"deleted", func(t *testing.T, store *AuthStore) {
-			if err := store.DeleteUser("alice"); err != nil {
-				t.Fatalf("DeleteUser: %v", err)
-			}
+		{"deleted", func(store *AuthStore) error {
+			return store.DeleteUser("alice")
 		}},
-		{"password changed", func(t *testing.T, store *AuthStore) {
-			if err := store.UpdateUser("alice", "An0ther-Str0ng-Pass!", "", "", ""); err != nil {
-				t.Fatalf("UpdateUser: %v", err)
-			}
+		{"password changed", func(store *AuthStore) error {
+			return store.UpdateUser("alice", "An0ther-Str0ng-Pass!", "", "", "")
 		}},
-		{"federated", func(t *testing.T, store *AuthStore) {
-			if _, err := store.db.Exec(
+		{"federated", func(store *AuthStore) error {
+			_, err := store.db.Exec(
 				"UPDATE users SET auth_source = ? WHERE username = ?",
-				AuthSourceOIDC, "alice"); err != nil {
-				t.Fatalf("federating the account: %v", err)
-			}
+				AuthSourceOIDC, "alice")
+			return err
 		}},
 	}
 
@@ -231,15 +295,33 @@ func TestAuthenticateUserRechecksAccountBeforeSession(t *testing.T) {
 				t.Fatalf("CreateUser: %v", err)
 			}
 
-			entered, release := blockingCompare(t)
+			g := blockingCompare(t)
 			done := make(chan authResult, 1)
 			go func() {
 				token, _, err := store.AuthenticateUser("alice", lockTestPassword)
 				done <- authResult{token, err}
 			}()
-			<-entered
-			tt.change(t, store)
-			release()
+			awaitEntry(t, g, done)
+
+			// The change runs in its own goroutine so that, if the login
+			// held the store lock across bcrypt, the test fails at the
+			// deadline instead of deadlocking.
+			changed := make(chan error, 1)
+			go func() { changed <- tt.change(store) }()
+			select {
+			case err := <-changed:
+				if err != nil {
+					g.release()
+					<-done
+					t.Fatalf("changing the account: %v", err)
+				}
+			case <-time.After(lockTestDeadline):
+				g.release()
+				<-done
+				<-changed
+				t.Fatal("the account could not be changed whilst a login was inside bcrypt")
+			}
+			g.release()
 
 			res := <-done
 			if res.err == nil || res.err.Error() != "invalid username or password" {
@@ -293,5 +375,151 @@ func TestLoginHelpersFailClosedOnStoreErrors(t *testing.T) {
 	store.mu.Unlock()
 	if ok {
 		t.Error("a login was accepted when the account could not be re-read")
+	}
+}
+
+// TestAuthenticateUserHoldsLockForLockedSteps checks that the two steps of
+// AuthenticateUser that must not interleave with other writers hold the
+// store lock for writing: counting a failure, and re-checking the account
+// through to creating its session, so that a password change cannot commit
+// between the re-check and the session insert.
+func TestAuthenticateUserHoldsLockForLockedSteps(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		wantOK   bool
+	}{
+		{name: "session", password: lockTestPassword, wantOK: true},
+		{name: "failure count", password: "Wrong-Password-123"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, cleanup := createTestAuthStoreForStore(t)
+			defer cleanup()
+			if err := store.CreateUser("alice", lockTestPassword, "", "", ""); err != nil {
+				t.Fatalf("CreateUser: %v", err)
+			}
+
+			calls, unlocked := 0, 0
+			loginLockedHook = func() {
+				calls++
+				if store.mu.TryLock() {
+					unlocked++
+					store.mu.Unlock()
+				}
+			}
+			t.Cleanup(func() { loginLockedHook = nil })
+
+			token, _, err := store.AuthenticateUser("alice", tt.password)
+			if (err == nil) != tt.wantOK || (token != "") != tt.wantOK {
+				t.Fatalf("AuthenticateUser: token = %q, err = %v", token, err)
+			}
+			if calls != 1 {
+				t.Fatalf("the locked step ran %d times, want 1", calls)
+			}
+			if unlocked != 0 {
+				t.Error("the store lock was free during a step that must hold it")
+			}
+		})
+	}
+}
+
+// TestPasswordHashingRunsOutsideTheLock checks that every caller of
+// prepareHash, and so of bcrypt's hashing, leaves the store lock free whilst
+// it hashes, so that creating or re-passwording an account, provisioning a
+// federated user or unlinking one does not stall other requests.
+func TestPasswordHashingRunsOutsideTheLock(t *testing.T) {
+	newPassword := "An0ther-Str0ng-Pass!"
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, store *AuthStore)
+		run   func(store *AuthStore) error
+	}{
+		{name: "create user", run: func(store *AuthStore) error {
+			return store.CreateUser("bob", lockTestPassword, "", "", "")
+		}},
+		{name: "update user", run: func(store *AuthStore) error {
+			return store.UpdateUser("alice", newPassword, "", "", "")
+		}},
+		{name: "atomic update", run: func(store *AuthStore) error {
+			return store.UpdateUserAtomic("alice", UserUpdate{Password: &newPassword})
+		}},
+		{name: "federated provisioning", run: func(store *AuthStore) error {
+			_, err := store.ResolveFederatedUser(testIdentity(),
+				FederationOptions{ProvisionUsers: true})
+			return err
+		}},
+		{
+			name: "federated unlink",
+			setup: func(t *testing.T, store *AuthStore) {
+				linkedLocalUser(t, store, "carol")
+			},
+			run: func(store *AuthStore) error {
+				_, _, err := store.UnlinkFederatedIdentity("carol", false)
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, cleanup := createTestAuthStoreForStore(t)
+			defer cleanup()
+			if err := store.CreateUser("alice", lockTestPassword, "", "", ""); err != nil {
+				t.Fatalf("CreateUser: %v", err)
+			}
+			if tt.setup != nil {
+				tt.setup(t, store)
+			}
+
+			g := blockingGenerate(t)
+			done := make(chan error, 1)
+			go func() { done <- tt.run(store) }()
+			awaitEntry(t, g, done)
+			assertLockFree(t, store, g, done)
+
+			g.release()
+			if err := <-done; err != nil {
+				t.Fatalf("%s: %v", tt.name, err)
+			}
+		})
+	}
+}
+
+// TestUnusablePasswordHashRefusesAnEmptyHash checks that an empty hash,
+// which the empty password would verify against, is never handed back for
+// storing on a federated account.
+func TestUnusablePasswordHashRefusesAnEmptyHash(t *testing.T) {
+	store, cleanup := createTestAuthStoreForStore(t)
+	defer cleanup()
+
+	saved := generateFromPassword
+	generateFromPassword = func([]byte, int) ([]byte, error) { return []byte{}, nil }
+	t.Cleanup(func() { generateFromPassword = saved })
+
+	if got := store.unusablePasswordHash(); got.err == nil {
+		t.Errorf("unusablePasswordHash returned %q without an error", got.hash)
+	}
+}
+
+// TestProvisionFederatedUserLockedSurfacesDatabaseErrors covers the username
+// check failing once the caller holds the lock, which a closed database
+// cannot reach through ResolveFederatedUser because its subject lookup fails
+// first.
+func TestProvisionFederatedUserLockedSurfacesDatabaseErrors(t *testing.T) {
+	store, cleanup := createTestAuthStoreForStore(t)
+	defer cleanup()
+	if err := store.db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	identity := testIdentity()
+	store.mu.Lock()
+	_, err := store.provisionFederatedUserLocked(identity,
+		ExternalSubjectKey(identity.Issuer, identity.Subject), "unused")
+	store.mu.Unlock()
+	if err == nil {
+		t.Fatal("provisioning through a closed store succeeded")
 	}
 }

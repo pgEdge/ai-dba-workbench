@@ -485,8 +485,9 @@ project adheres to
   request wait and processed logins one at a time. The password is
   now checked with the lock released, and the lock is taken again
   only to record a failed attempt, apply lockout, or confirm that the
-  account is unchanged before creating the session; creating a user
-  or changing a password also hashes before taking the lock.
+  account is unchanged before creating the session; creating a user,
+  changing a password, and provisioning or unlinking a federated
+  account also hash before taking the lock.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

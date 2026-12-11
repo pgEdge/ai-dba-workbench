@@ -112,6 +112,17 @@ func dummyHashAtCost(cost int) ([]byte, error) {
 // outside tests replaces it.
 var compareHashAndPassword = bcrypt.CompareHashAndPassword
 
+// generateFromPassword is the bcrypt hashing prepareHash performs. It is a
+// variable only so that tests can confirm the store lock is free whilst a
+// password is hashed; nothing outside tests replaces it.
+var generateFromPassword = bcrypt.GenerateFromPassword
+
+// loginLockedHook, when a test sets it, runs inside each step of
+// AuthenticateUser that holds s.mu for writing (counting a failure, and
+// re-checking the account before creating its session), so that the test
+// can confirm the lock is held there. Nothing outside tests sets it.
+var loginLockedHook func()
+
 // testBcryptCost, when non-zero, is the bcrypt cost NewAuthStore gives
 // each new store in place of DefaultBcryptCost. It exists only so that
 // this package's TestMain can lower the cost for the whole test binary
@@ -1128,7 +1139,7 @@ func (s *AuthStore) prepareHash(password string) preparedHash {
 	cost := s.bcryptCost
 	s.mu.RUnlock()
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), cost)
+	hash, err := generateFromPassword([]byte(password), cost)
 	return preparedHash{hash: hash, err: err}
 }
 
@@ -1503,6 +1514,9 @@ func (s *AuthStore) AuthenticateUser(username, password string) (string, time.Ti
 		log.Printf("[AUTH] Authentication failed for user %s: account changed during sign-in", username)
 		return "", time.Time{}, errInvalidCredentials
 	}
+	if loginLockedHook != nil {
+		loginLockedHook()
+	}
 
 	return s.createSessionForUserLocked(user.Username, user.ID)
 }
@@ -1536,6 +1550,9 @@ func (s *AuthStore) readLoginUser(username string) (StoredUser, []byte, error) {
 func (s *AuthStore) recordFailedLogin(userID int64, username string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if loginLockedHook != nil {
+		loginLockedHook()
+	}
 
 	var attempts int
 	err := s.db.QueryRow(

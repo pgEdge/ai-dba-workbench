@@ -44,8 +44,10 @@ moved.
   concurrent failures lock out exactly once) or to re-check the
   account (same id, username and hash, enabled, local, not a service
   account) before creating the session. User create and password
-  updates hash before taking the lock via `prepareHash`. Federated
-  provisioning and unlinking still hash under the lock.
+  updates hash before taking the lock via `prepareHash`, and federated
+  provisioning and unlinking hash their unusable password the same way
+  (`unusablePasswordHash`), provisioning then re-checking the subject
+  under the lock before it inserts.
 - Session and service tokens are 32 random bytes from `crypto/rand`
   and are stored as SHA-256 hashes; the raw token is shown once.
 - Clients authenticate with a bearer token in the `Authorization`

@@ -10,6 +10,7 @@
 package database
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/pgedge/ai-workbench/pkg/anomaly"
@@ -22,6 +23,7 @@ const (
 	scanBasic        scanType = iota // (connection_id, value, collected_at)
 	scanWithDB                       // (connection_id, db_name, value, collected_at)
 	scanWithDBObject                 // (connection_id, db_name, object_name, value, collected_at)
+	scanWithObject                   // (connection_id, object_name, value, collected_at); NULL database, nullable object_name
 )
 
 // historicalScanType identifies how to scan historical metric query
@@ -105,6 +107,16 @@ type metricQueryConfig struct {
 	// cleaner quiet exactly where ordinary collection starts emptying
 	// the query. See GitHub issue #407.
 	absenceWindow time.Duration
+
+	// refreshObjectName tells the threshold engine to rewrite an open
+	// alert's object_name with each new violating value. Most object
+	// names identify the thing the alert is about, and the alert keeps
+	// the one it was raised with. The pg_stat_connection_security
+	// session counts (GitHub issue #985) instead put a summary of the
+	// offending sessions in object_name, one row per connection, and
+	// that summary goes stale as sessions come and go whilst the alert
+	// stays open, so those entries set this.
+	refreshObjectName bool
 }
 
 // cpuBusyPercentExpr and pseudoFilesystemExclusion are the SQL
@@ -264,6 +276,194 @@ const pgSettingsTLSSQL = `
 				 AND pa.database_name = ''
 			)`
 
+// connectionSecurityWindow and connectionSecurityActivityWindow are the
+// collected_at cutoffs of the pg_stat_connection_security session counts
+// (GitHub issue #985). The security probe runs every 300 seconds, so the
+// fifteen minute window holds three snapshots and survives one or two
+// late collections, as for the other 300 second probes above; once the
+// probe stops for longer, the connection drops out of the result and its
+// alert stays open for the metric_staleness rule to explain. The
+// pg_stat_activity window is wider, so that a security snapshot near the
+// edge of its own window can still find activity snapshots on either
+// side of it.
+const (
+	connectionSecurityWindow         = "15 minutes"
+	connectionSecurityActivityWindow = "30 minutes"
+)
+
+// connectionSecurityMaxIdentities is how many session identities the
+// pg_stat_connection_security session counts name in an alert's
+// object_name before counting the rest as "+N more".
+const connectionSecurityMaxIdentities = 5
+
+// tlsBelow13Predicate matches a security row for a session that
+// negotiated TLS 1.2 or older. The versions are listed explicitly rather
+// than written as ssl_version <> 'TLSv1.3', so that a future TLSv1.4
+// session is not reported. pg_stat_ssl.version holds the OpenSSL
+// protocol name, and these are every name older than TLSv1.3 that it can
+// report.
+const tlsBelow13Predicate = `ssl = TRUE
+			  AND ssl_version IN ('SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1', 'TLSv1.2')`
+
+// unencryptedNetworkPredicate matches a security row for a network
+// session that could have used TLS but is not encrypted at all: a client
+// backend or WAL sender, confirmed by its pg_stat_activity row, with a
+// client address that is neither NULL (a Unix-domain socket, which
+// cannot use SSL) nor loopback, and with neither SSL nor GSSAPI
+// encryption. Background processes appear in pg_stat_ssl with ssl false,
+// and a row with no matching pg_stat_activity row cannot be confirmed as
+// a network client, so neither counts. The loopback test reads the bare
+// address (see sessions in connectionSecuritySQL) and covers 127.0.0.0/8,
+// ::1 and 127.0.0.0/8 mapped into IPv6.
+const unencryptedNetworkPredicate = `ssl = FALSE
+			  AND COALESCE(gss_encrypted, FALSE) = FALSE
+			  AND matched
+			  AND backend_type IN ('client backend', 'walsender')
+			  AND client_addr IS NOT NULL
+			  AND client_addr <> ''
+			  AND client_addr NOT LIKE '127.%'
+			  AND client_addr <> '::1'
+			  AND lower(client_addr) NOT LIKE '::ffff:127.%'`
+
+// sessionIdentityExpr names a session in an alert's object_name:
+// "user@address (application)", prefixed "replication " for a WAL sender,
+// or "pid N" when no pg_stat_activity row matched.
+const sessionIdentityExpr = `CASE WHEN NOT matched
+			            THEN 'pid ' || CAST(pid AS text)
+			            ELSE CASE WHEN backend_type = 'walsender'
+			                      THEN 'replication ' ELSE '' END
+			                 || COALESCE(NULLIF(usename, ''), '?') || '@'
+			                 || COALESCE(NULLIF(client_addr, ''), 'local')
+			                 || CASE WHEN COALESCE(application_name, '') <> ''
+			                         THEN ' (' || application_name || ')'
+			                         ELSE '' END
+			       END`
+
+// connectionSecuritySQL builds the latest query of a
+// pg_stat_connection_security session count (GitHub issue #985). It
+// returns one row for every connection with a security snapshot inside
+// connectionSecurityWindow: value is the number of sessions in that
+// connection's newest snapshot that match predicate, object_name a
+// summary of their distinct identities (NULL when there are none), and
+// collected_at the snapshot's time. A clean connection therefore reports
+// 0, and an alert on it clears through the ordinary threshold path, so
+// clearWhenAbsent stays false.
+//
+// The security probe records pg_stat_ssl and pg_stat_gssapi by pid but
+// no user, application or address, so each row is matched to the
+// pg_stat_activity row of the same connection and pid. The two probes
+// run on different schedules (60 and 300 seconds), so the snapshots
+// never share a time. An activity row only matches when its
+// backend_start is no later than the security snapshot, which rules out
+// a backend that reused the pid afterwards; of the rows left, the most
+// recently started backend is the one that held the pid at the time,
+// and among its rows the snapshot nearest the security snapshot wins,
+// with the later one breaking a tie. The distance is compared as an
+// interval through a CASE, not with abs() or EXTRACT, so the query runs
+// unchanged on PostgreSQL and on a ColdFront datastore's DuckDB (GitHub
+// issue #755); so does the address, which is rendered without host() or
+// a cast to inet.
+//
+// identity is the expression naming one offending session; the summary
+// lists up to connectionSecurityMaxIdentities distinct identities in
+// sorted order, then ", +N more", pivoted with MAX(CASE ...) rather than
+// an ordered string_agg so that the result is the same on both engines.
+func connectionSecuritySQL(predicate, identity string) string {
+	summary := "s.i1"
+	pivot := ""
+	for i := 1; i <= connectionSecurityMaxIdentities; i++ {
+		pivot += fmt.Sprintf(`
+				       MAX(CASE WHEN rn = %d THEN identity END) AS i%d,`, i, i)
+		if i > 1 {
+			summary += fmt.Sprintf(` || COALESCE(', ' || s.i%d, '')`, i)
+		}
+	}
+	return fmt.Sprintf(`
+			WITH latest AS (
+				SELECT connection_id, MAX(collected_at) AS collected_at
+				FROM metrics.pg_stat_connection_security
+				WHERE collected_at > NOW() - INTERVAL '%[1]s'
+				GROUP BY connection_id
+			),
+			sec AS (
+				SELECT s.connection_id, s.pid, s.ssl, s.ssl_version,
+				       s.gss_encrypted, l.collected_at
+				FROM metrics.pg_stat_connection_security s
+				JOIN latest l
+				  ON l.connection_id = s.connection_id
+				 AND l.collected_at = s.collected_at
+				WHERE s.collected_at > NOW() - INTERVAL '%[1]s'
+			),
+			act AS (
+				SELECT sec.connection_id, sec.pid, a.usename,
+				       a.application_name, a.backend_type,
+				       split_part(a.client_addr::text, '/', 1) AS client_addr,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY sec.connection_id, sec.pid
+				           ORDER BY a.backend_start DESC,
+				                    CASE WHEN a.collected_at >= sec.collected_at
+				                         THEN a.collected_at - sec.collected_at
+				                         ELSE sec.collected_at - a.collected_at END,
+				                    a.collected_at DESC
+				       ) AS rn
+				FROM sec
+				JOIN metrics.pg_stat_activity a
+				  ON a.connection_id = sec.connection_id
+				 AND a.pid = sec.pid
+				 AND a.backend_start <= sec.collected_at
+				WHERE a.collected_at > NOW() - INTERVAL '%[2]s'
+			),
+			sessions AS (
+				SELECT sec.connection_id, sec.pid, sec.ssl, sec.ssl_version,
+				       sec.gss_encrypted, act.usename, act.application_name,
+				       act.backend_type, act.client_addr,
+				       act.pid IS NOT NULL AS matched
+				FROM sec
+				LEFT JOIN act
+				  ON act.connection_id = sec.connection_id
+				 AND act.pid = sec.pid
+				 AND act.rn = 1
+			),
+			offending AS (
+				SELECT connection_id, pid,
+				       %[3]s AS identity
+				FROM sessions
+				WHERE %[4]s
+			),
+			counts AS (
+				SELECT connection_id, COUNT(*) AS sessions
+				FROM offending
+				GROUP BY connection_id
+			),
+			ranked AS (
+				SELECT connection_id, identity,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY connection_id ORDER BY identity
+				       ) AS rn
+				FROM (SELECT DISTINCT connection_id, identity FROM offending) d
+			),
+			summary AS (
+				SELECT connection_id,%[5]s
+				       COUNT(*) AS identities
+				FROM ranked
+				GROUP BY connection_id
+			)
+			SELECT l.connection_id,
+			       CASE WHEN s.i1 IS NULL THEN NULL
+			            ELSE %[6]s
+			                 || CASE WHEN s.identities > %[7]d
+			                         THEN ', +' || CAST(s.identities - %[7]d AS text) || ' more'
+			                         ELSE '' END
+			       END AS object_name,
+			       COALESCE(c.sessions, 0)::float AS value,
+			       l.collected_at
+			FROM latest l
+			LEFT JOIN counts c ON c.connection_id = l.connection_id
+			LEFT JOIN summary s ON s.connection_id = l.connection_id
+		`, connectionSecurityWindow, connectionSecurityActivityWindow,
+		identity, predicate, pivot, summary, connectionSecurityMaxIdentities)
+}
+
 // metricRegistry maps metric names to their query configurations.
 // Each entry contains the SQL for the latest query and the scan type that
 // determines how to parse its rows. The historical query and its scan
@@ -353,6 +553,47 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 			FROM tls
 		`,
 		scan: scanBasic,
+	},
+
+	// The two pg_stat_connection_security session counts report what
+	// sessions have actually negotiated, alongside the pg_settings.tls_*
+	// flags above, which report what the server is configured to allow
+	// (GitHub issue #985). They read the newest security snapshot through
+	// connectionSecuritySQL, emit a row, 0 when clean, for every
+	// connection with a fresh snapshot, and put the offending sessions in
+	// object_name, which refreshObjectName keeps current on an open
+	// alert. Neither has a historical query: each is a presence count
+	// for a threshold rule, not a series to baseline.
+	//
+	// PostgreSQL does not report the key-exchange group a session
+	// negotiated: pg_stat_ssl has only the protocol version, cipher and
+	// key bits, and a TLS 1.3 cipher suite says nothing about key
+	// exchange. A TLS 1.3 session therefore cannot be confirmed as
+	// hybrid post-quantum from the server, and is counted by neither
+	// metric.
+
+	// pg_stat_connection_security.tls_below_13_count counts sessions
+	// using TLS 1.2 or older (tlsBelow13Predicate), which certainly use
+	// classical key exchange, since hybrid post-quantum groups exist only
+	// in TLS 1.3. Every such session counts, including one with no
+	// matching pg_stat_activity row, since ssl is only ever true for a
+	// client connection; that one is named by pid alone.
+	"pg_stat_connection_security.tls_below_13_count": {
+		probeName: "pg_stat_connection_security",
+		latestSQL: connectionSecuritySQL(tlsBelow13Predicate,
+			sessionIdentityExpr+" || ' via ' || ssl_version"),
+		scan:              scanWithObject,
+		refreshObjectName: true,
+	},
+
+	// pg_stat_connection_security.unencrypted_network_count counts
+	// network sessions that use neither SSL nor GSSAPI encryption
+	// (unencryptedNetworkPredicate).
+	"pg_stat_connection_security.unencrypted_network_count": {
+		probeName:         "pg_stat_connection_security",
+		latestSQL:         connectionSecuritySQL(unencryptedNetworkPredicate, sessionIdentityExpr),
+		scan:              scanWithObject,
+		refreshObjectName: true,
 	},
 
 	// Neither query requires a pg_settings row written within the last

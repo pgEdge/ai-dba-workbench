@@ -489,7 +489,8 @@ project adheres to
   statement there, and places any appended `LIMIT` on its own line. A
   statement still sending rows when it is stopped loses its
   connection, so the statements after it in the same request are
-  reported as not run.
+  reported as not run. The query plan viewer adds a closing line to a
+  text plan that was cut short at that limit.
 
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback

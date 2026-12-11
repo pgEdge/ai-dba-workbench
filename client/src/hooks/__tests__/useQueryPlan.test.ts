@@ -15,6 +15,7 @@ import {
     classifyExplainSupport,
     NON_EXPLAINABLE_PLAN_MESSAGE,
     PLANLESS_STATEMENT_MESSAGE,
+    TRUNCATED_PLAN_NOTICE,
 } from '../useQueryPlan';
 
 // ---------------------------------------------------------------------------
@@ -194,6 +195,36 @@ describe('useQueryPlan', () => {
 
         await waitFor(() => {
             expect(result.current.textPlan).toBe(planText);
+        });
+    });
+
+    it('marks a text plan the server truncated', async () => {
+        const textResponse = makeQueryResponse(
+            [['Append'], ['  ->  Result']],
+        );
+        const body = await textResponse.json();
+        body.results[0].truncated = true;
+        textResponse.json.mockResolvedValue(body);
+        const jsonResponse = makeQueryResponse(
+            [[JSON.stringify([{ Plan: { 'Node Type': 'Append' } }])]],
+        );
+
+        mockApiFetch
+            .mockResolvedValueOnce(textResponse)
+            .mockResolvedValueOnce(jsonResponse);
+
+        const { result } = renderHook(() =>
+            useQueryPlan(`SELECT ${testCounter}`, 1, 'testdb'),
+        );
+
+        await act(async () => {
+            result.current.fetch();
+        });
+
+        await waitFor(() => {
+            expect(result.current.textPlan).toBe(
+                `Append\n  ->  Result\n${TRUNCATED_PLAN_NOTICE}`,
+            );
         });
     });
 

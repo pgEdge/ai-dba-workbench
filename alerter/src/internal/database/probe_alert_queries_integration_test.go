@@ -222,6 +222,22 @@ func TestGetLatestMetricValuesScanTypes(t *testing.T) {
 		                   NOW() AS collected_at`,
 		scan: scanWithDBObject,
 	})
+	withTestMetric(t, "test.with_object", metricQueryConfig{
+		latestSQL: `SELECT * FROM (VALUES
+		                (1, 'pid 7'::text, 1.0::float, NOW()),
+		                (2, NULL::text, 0.0::float, NOW())
+		            ) v(connection_id, object_name, value, collected_at)
+		            ORDER BY connection_id`,
+		scan: scanWithObject,
+	})
+	withTestMetric(t, "test.with_object_bad_columns", metricQueryConfig{
+		latestSQL: `SELECT 1 AS connection_id, 2.0::float AS value`,
+		scan:      scanWithObject,
+	})
+	withTestMetric(t, "test.with_object_broken", metricQueryConfig{
+		latestSQL: `SELECT connection_id, object_name, value, collected_at FROM metrics.no_such_table`,
+		scan:      scanWithObject,
+	})
 	withTestMetric(t, "test.bad_scan", metricQueryConfig{
 		latestSQL: `SELECT 1`,
 		scan:      scanType(99),
@@ -245,6 +261,20 @@ func TestGetLatestMetricValuesScanTypes(t *testing.T) {
 	}
 	if len(values) != 1 || values[0].ObjectName == nil || *values[0].ObjectName != "tbl" {
 		t.Errorf("scanWithDBObject values = %+v", values)
+	}
+
+	values, err = ds.GetLatestMetricValues(ctx, "test.with_object")
+	if err != nil {
+		t.Fatalf("scanWithObject: %v", err)
+	}
+	if len(values) != 2 || values[0].ObjectName == nil || *values[0].ObjectName != "pid 7" ||
+		values[0].DatabaseName != nil || values[1].ObjectName != nil || values[1].Value != 0 {
+		t.Errorf("scanWithObject values = %+v", values)
+	}
+	for _, name := range []string{"test.with_object_bad_columns", "test.with_object_broken"} {
+		if _, err := ds.GetLatestMetricValues(ctx, name); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
 	}
 
 	if _, err := ds.GetLatestMetricValues(ctx, "test.bad_scan"); !errors.Is(err, ErrMetricNotSupported) {

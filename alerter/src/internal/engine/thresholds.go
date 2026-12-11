@@ -278,6 +278,7 @@ func (e *Engine) triggerThresholdAlert(ctx context.Context, rule *database.Alert
 			e.debugLog("Updated metric value for existing alert %s: %s -> %.2f",
 				rule.Name, formatMetricValue(existing.MetricValue), value)
 		}
+		e.refreshAlertObjectName(ctx, rule, existing, objectName)
 
 		// If the alert was acknowledged but the severity has changed,
 		// reactivate it so the user sees the severity change. Skip this
@@ -349,6 +350,34 @@ func (e *Engine) triggerThresholdAlert(ctx context.Context, rule *database.Alert
 
 	// Queue alert notification for async processing by worker pool
 	e.queueNotification(alert, database.NotificationTypeAlertFire)
+}
+
+// refreshAlertObjectName rewrites an open alert's object_name with the
+// newest violating value's, for a metric whose object_name lists the
+// sessions behind the value rather than naming the alert's subject (see
+// MetricRefreshesObjectName). Other metrics keep the object the alert was
+// raised with. A failed write is logged and leaves the alert otherwise
+// updated.
+func (e *Engine) refreshAlertObjectName(ctx context.Context, rule *database.AlertRule, existing *database.Alert, objectName *string) {
+	if !e.datastore.MetricRefreshesObjectName(rule.MetricName) {
+		return
+	}
+	if sameObjectName(existing.ObjectName, objectName) {
+		return
+	}
+	if err := e.datastore.UpdateAlertObjectName(ctx, existing.ID, objectName); err != nil {
+		e.log("ERROR: Failed to update object name for alert %d: %v", existing.ID, err)
+		return
+	}
+	existing.ObjectName = objectName
+}
+
+// sameObjectName reports whether two nullable object names are equal.
+func sameObjectName(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // evaluateMetricStaleness checks for probes whose data exceeds the configured

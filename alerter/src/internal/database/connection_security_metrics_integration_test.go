@@ -72,11 +72,14 @@ func plainSession(pid int) secRow {
 func newConnectionSecurityPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	pool := newColdFrontCompatPool(t)
-	for _, table := range []string{"pg_stat_connection_security", "pg_stat_activity"} {
-		if _, err := pool.Exec(context.Background(), fmt.Sprintf(
-			`CREATE TABLE metrics.%[1]s_default PARTITION OF metrics.%[1]s DEFAULT`,
-			table)); err != nil {
-			t.Fatalf("failed to create the default partition of %s: %v", table, err)
+	for _, stmt := range []string{
+		`CREATE TABLE metrics.pg_stat_connection_security_default
+		     PARTITION OF metrics.pg_stat_connection_security DEFAULT`,
+		`CREATE TABLE metrics.pg_stat_activity_default
+		     PARTITION OF metrics.pg_stat_activity DEFAULT`,
+	} {
+		if _, err := pool.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("failed to create a default partition: %v", err)
 		}
 	}
 	return pool

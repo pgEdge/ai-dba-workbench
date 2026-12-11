@@ -369,8 +369,17 @@ const sessionIdentityExpr = `CASE WHEN NOT matched
 // sorted order, then ", +N more", pivoted with MAX(CASE ...) rather than
 // an ordered string_agg so that the result is the same on both engines.
 func connectionSecuritySQL(predicate, identity string) string {
-	summary := "s.i1"
-	pivot := ""
+	pivot, summary := connectionSecuritySummaryColumns()
+	return fmt.Sprintf(connectionSecuritySQLTemplate,
+		connectionSecurityWindow, connectionSecurityActivityWindow,
+		identity, predicate, pivot, summary, connectionSecurityMaxIdentities)
+}
+
+// connectionSecuritySummaryColumns returns the summary CTE's pivot
+// columns, i1 to iN for N = connectionSecurityMaxIdentities, and the
+// expression joining them into the object_name list.
+func connectionSecuritySummaryColumns() (pivot, summary string) {
+	summary = "s.i1"
 	for i := 1; i <= connectionSecurityMaxIdentities; i++ {
 		pivot += fmt.Sprintf(`
 				       MAX(CASE WHEN rn = %d THEN identity END) AS i%d,`, i, i)
@@ -378,7 +387,14 @@ func connectionSecuritySQL(predicate, identity string) string {
 			summary += fmt.Sprintf(` || COALESCE(', ' || s.i%d, '')`, i)
 		}
 	}
-	return fmt.Sprintf(`
+	return pivot, summary
+}
+
+// connectionSecuritySQLTemplate is the query connectionSecuritySQL
+// formats. Its arguments are, in order: the security window, the
+// activity window, the identity expression, the predicate, the pivot
+// columns, the summary expression and connectionSecurityMaxIdentities.
+const connectionSecuritySQLTemplate = `
 			WITH latest AS (
 				SELECT connection_id, MAX(collected_at) AS collected_at
 				FROM metrics.pg_stat_connection_security
@@ -460,9 +476,7 @@ func connectionSecuritySQL(predicate, identity string) string {
 			FROM latest l
 			LEFT JOIN counts c ON c.connection_id = l.connection_id
 			LEFT JOIN summary s ON s.connection_id = l.connection_id
-		`, connectionSecurityWindow, connectionSecurityActivityWindow,
-		identity, predicate, pivot, summary, connectionSecurityMaxIdentities)
-}
+		`
 
 // metricRegistry maps metric names to their query configurations.
 // Each entry contains the SQL for the latest query and the scan type that

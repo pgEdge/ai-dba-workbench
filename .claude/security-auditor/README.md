@@ -234,7 +234,8 @@ moved.
   of every `connection` alert, whatever its status, and nulled any
   `ai_analysis` cached from the old text. A connect failure is written
   no sooner than `database.MonitoredConnectTimeout` (10 s, the collector's
-  `connect_timeout`) after the probe started (the scheduler's
+  `connect_timeout`) plus `failedConnectMargin` (1 s, the setup before
+  pgx dials) after the probe started (the scheduler's
   `scheduleFailedConnect`, on a timer so the probe's slots are freed),
   so polling `connection_error` cannot tell a refusal from a timeout.
   pgx applies `connect_timeout` per resolved address, so the collector

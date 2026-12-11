@@ -556,11 +556,14 @@ unreachable. Recording or clearing the error leaves
 `connections.updated_at` unchanged.
 
 The scheduler writes a connect failure no sooner
-than ten seconds (`database.MonitoredConnectTimeout`,
-which is also the collector's `connect_timeout`)
-after the probe started, so a refused port and a
-filtered port are stored at the same point and
-polling the column cannot tell them apart. The
+than eleven seconds after the probe started: the
+ten seconds of `database.MonitoredConnectTimeout`,
+which is also the collector's `connect_timeout`,
+plus a one-second margin (`failedConnectMargin`)
+for the probe's setup before it dials. A refused
+port and a filtered port are therefore stored at
+the same point, and polling the column cannot tell
+them apart. The
 probe does not wait for that point itself: it
 releases its concurrency slots at once and leaves
 the write to a timer, so an unreachable server does
@@ -569,7 +572,7 @@ connection has at most one write waiting; a later
 probe that connects cancels it, and stopping the
 scheduler drops it.
 
-The ten seconds bound every failed connect because
+The timeout bounds every failed connect because
 the collector dials one address per connection. The
 driver applies `connect_timeout` to each address a
 host name resolves to, so the collector keeps only

@@ -789,7 +789,7 @@ project adheres to
   including when a probe runs out of time before it connects, and a
   connect that times out during a query is reported as a connection
   error rather than as a query timeout. The collector records a failed
-  connection no sooner than ten seconds after the probe started, so
+  connection no sooner than eleven seconds after the probe started, so
   the time at which the message appears no longer shows whether the
   port refused the connection or did not answer; when a host name
   resolves to more than one address, the collector now connects to the

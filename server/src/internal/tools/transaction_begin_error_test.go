@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 )
 
 // TestBeginReadOnlyTx_DialFailureIsGeneric checks that when Begin has to
@@ -49,8 +50,8 @@ func TestBeginReadOnlyTx_DialFailureIsGeneric(t *testing.T) {
 		t.Fatal("error response has no content")
 	}
 	text := errResp.Content[0].Text
-	if !strings.Contains(text, "connection error; the database may be unreachable") {
-		t.Errorf("response = %q, want the generic connection error", text)
+	if text != database.FailedConnectText {
+		t.Errorf("response = %q, want %q", text, database.FailedConnectText)
 	}
 	if strings.Contains(text, "127.0.0.1") {
 		t.Errorf("response names the dialed address: %q", text)

@@ -86,11 +86,24 @@ type pendingFailure struct {
 	stop func() bool
 }
 
+// failedConnectMargin is added to MonitoredConnectTimeout to give the
+// failed-connect floor. A filtered port fails only once connect_timeout
+// has run from the moment pgx starts dialing, which is after the probe
+// started: the probe still has to open its pool, build and parse the
+// connection string and take the connection's slot and lock first,
+// which takes milliseconds unless another probe on the same connection
+// holds them. Without the margin a refused port would be stored at
+// exactly the floor whilst a filtered one is stored that much later.
+// pgx resolves a host name before its connect_timeout starts, so a
+// slow DNS lookup is not covered; that depends on the name rather than
+// on whether the port answers, and a stored hostaddr skips it.
+const failedConnectMargin = time.Second
+
 // defaultFailedConnectFloor is the failedConnectFloor NewProbeScheduler
 // sets. It is a variable so that the package's tests can lower it for
 // every scheduler they build, rather than wait it out on each failed
 // connect.
-var defaultFailedConnectFloor = database.MonitoredConnectTimeout
+var defaultFailedConnectFloor = database.MonitoredConnectTimeout + failedConnectMargin
 
 // defaultMaxConcurrentProbes is used when the supplied configuration
 // reports a non-positive cap, which would otherwise deadlock every

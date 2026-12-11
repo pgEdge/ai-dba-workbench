@@ -7,8 +7,8 @@ cause. The message deliberately omits the address, the port and the reason,
 such as a refused connection, a timeout, a TLS failure or a failed password,
 so that a user who can save a connection cannot use the message to discover
 which hosts and ports the collector can reach. For the same reason, the
-collector records a failed connection no sooner than ten seconds after the
-probe started, however quickly the attempt failed.
+collector records a failed connection no sooner than eleven seconds after
+the probe started, however quickly the attempt failed.
 
 Use the following checks to find the cause:
 

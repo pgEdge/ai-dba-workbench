@@ -78,9 +78,9 @@ var (
 // orphan DBs would inflate per-test work and eventually exhaust
 // PostgreSQL's max_connections limit.
 func TestMain(m *testing.M) {
-	// Store a failed connect at once rather than hold it for
-	// MonitoredConnectTimeout, so that tests exercising one do not each
-	// wait ten seconds; TestFailedConnectDelay checks the hold, and
+	// Store a failed connect at once rather than hold it for the
+	// failed-connect floor, so that tests exercising one do not each
+	// wait eleven seconds; TestFailedConnectDelay checks the hold, and
 	// productionFailedConnectFloor keeps the floor a scheduler gets
 	// before the default is lowered.
 	production := NewProbeScheduler(nil, nil, testConfig{monitoredMaxWait: 1}, "")

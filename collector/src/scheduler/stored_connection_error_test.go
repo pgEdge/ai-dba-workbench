@@ -480,7 +480,7 @@ func TestScheduleFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
 
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	calls := 0
-	ps.failedConnectFloor = database.MonitoredConnectTimeout
+	ps.failedConnectFloor = productionFailedConnectFloor
 	ps.now = func() time.Time {
 		calls++
 		if calls == 1 {
@@ -493,7 +493,7 @@ func TestScheduleFailedConnect_RefusedDialIsNotStoredSooner(t *testing.T) {
 
 	ps.executeProbeForConnection(context.Background(), &failingProbe{}, conn)
 
-	want := database.MonitoredConnectTimeout - 100*time.Millisecond
+	want := productionFailedConnectFloor - 100*time.Millisecond
 	if got := timers.all(); len(got) != 1 || got[0].d != want {
 		t.Fatalf("deferred writes = %+v, want one of %v", got, want)
 	}
@@ -699,9 +699,9 @@ func TestFailedConnectDelay(t *testing.T) {
 		// TestMain builds a scheduler before it lowers the default, so
 		// this fails if either the default or NewProbeScheduler's use
 		// of it changes.
-		if productionFailedConnectFloor != database.MonitoredConnectTimeout {
-			t.Errorf("production floor = %v, want MonitoredConnectTimeout (%v)",
-				productionFailedConnectFloor, database.MonitoredConnectTimeout)
+		if productionFailedConnectFloor != 11*time.Second {
+			t.Errorf("production floor = %v, want MonitoredConnectTimeout plus a 1s margin (11s)",
+				productionFailedConnectFloor)
 		}
 		if database.MonitoredConnectTimeout != 10*time.Second {
 			t.Errorf("MonitoredConnectTimeout = %v, want the 10s connect_timeout", database.MonitoredConnectTimeout)

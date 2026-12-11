@@ -858,9 +858,9 @@ var monitoredConnStringKeys = []string{
 // monitored server takes to fail and, since only one address is
 // tried (see firstAddressOnly), the longest any connect takes to
 // fail. The scheduler defers the write of a failed connect to
-// connections.connection_error until this long after the probe
-// started, so that a refused port and a filtered one are stored at the
-// same time.
+// connections.connection_error until this long, plus a fixed margin
+// covering the probe's setup before it dials, after the probe started,
+// so that a refused port and a filtered one are stored at the same time.
 const MonitoredConnectTimeout = 10 * time.Second
 
 // buildMonitoredConnectionParams returns the libpq parameters for a

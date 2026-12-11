@@ -85,8 +85,12 @@ because a busy server is reachable and `RemovePool` would block on the
 connections other probes hold. `stored_connection_error_test.go` and
 `TestExecuteProbe_ConnectionRequestFailures` cover the three cases.
 A changed error is not written until `failedConnectFloor`
-(`database.MonitoredConnectTimeout`, 10 s) has passed since the probe
-started, so a refused port is stored no sooner than a filtered one.
+(`database.MonitoredConnectTimeout`, 10 s, plus `failedConnectMargin`,
+1 s, for the setup between the probe's start and pgx's dial) has passed
+since the probe started, so a refused port and a filtered one are
+stored at the same time. pgx resolves the host before its
+`connect_timeout` context starts, so a slow DNS lookup is not covered;
+`hostaddr` skips it.
 `scheduleFailedConnect` defers the write to a per-connection timer
 (`ps.afterFunc`, tracked in `ps.wg`, one per connection in
 `ps.pendingFailures`), so the probe releases its slots at once; only a

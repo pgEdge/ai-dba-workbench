@@ -504,3 +504,24 @@ WHERE d.classid = 'pg_proc'::regclass
                     'pgrouting', 'adminpack')
   AND has_function_privilege('workbench_monitor', d.objid, 'EXECUTE');
 ```
+
+The `postgis_raster` extension also grants `EXECUTE` to `PUBLIC` on its
+functions, but revoking all of them would break any role that uses rasters,
+so the previous examples do not cover PostGIS. Of its functions, only
+`_add_raster_constraint` runs SQL given to it as text. In the following
+example, a superuser revokes `EXECUTE` on that function from `PUBLIC` and
+checks that the `workbench_monitor` role can no longer execute it; the example
+assumes the extension is installed in the `public` schema. A role that runs
+`AddRasterConstraints` needs `EXECUTE` on the function, so grant the privilege
+back to any such role. Run the statements in every database where the
+extension is installed, and again after `ALTER EXTENSION ... UPDATE`:
+
+```sql
+REVOKE EXECUTE ON FUNCTION public._add_raster_constraint(name, text)
+    FROM PUBLIC;
+
+SELECT has_function_privilege('workbench_monitor',
+    'public._add_raster_constraint(name, text)', 'EXECUTE');
+```
+
+The query returns `false` once the revoke has taken effect.

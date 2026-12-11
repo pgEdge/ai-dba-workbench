@@ -143,10 +143,11 @@ var sideEffectingFunctionFamilies = []struct {
 		"_runem", "_runner", "_time_trials", "_def_is",
 	}},
 	// pg_repack's repack_apply runs the statements given to it as its
-	// first five arguments, and copy_data runs its second. Both live in
-	// the repack schema, which sideEffectingSchemas also lists; the names
-	// catch a call that relies on search_path. Taken from the pg_repack
-	// 1.5 install script, whose other functions take no SQL text.
+	// first five arguments, and copy_data, which so far exists only on
+	// pg_repack's master branch, runs its second. Both live in the repack
+	// schema, which sideEffectingSchemas also lists; the names catch a
+	// call that relies on search_path. The other functions in the 1.5.3
+	// install script take no SQL text.
 	{"pg_repack, which runs a query given as text", false, []string{
 		"repack_apply", "copy_data",
 	}},
@@ -178,7 +179,7 @@ var sideEffectingFunctionFamilies = []struct {
 		"worker_save_query_explain_analyze",
 		"create_intermediate_result", "broadcast_intermediate_result",
 		"worker_execute_sql_task", "worker_hash_partition_table",
-		"worker_range_partition_table",
+		"worker_range_partition_table", "master_modify_multiple_shards",
 	}},
 	// oracle_fdw's oracle_execute runs a statement on the Oracle server,
 	// and pgactive's DDL replication function runs its argument locally

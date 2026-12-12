@@ -155,6 +155,12 @@ project adheres to
   switches the view back to the last server selected after you have
   chosen a cluster or the estate. (#957)
 
+- Stop the query AI Overview from suggesting an index that already
+  exists. The overview now sends the model the statement's estimated
+  `EXPLAIN` plan, so it can see which indexes the query already uses,
+  and tells it not to recommend new indexes when no plan is available.
+  (#964)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

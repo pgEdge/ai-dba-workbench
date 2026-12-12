@@ -382,6 +382,43 @@ async function fetchExplain(
 }
 
 /**
+ * Fetch the text EXPLAIN plan for a statement, for callers that
+ * only need the plan as context (such as the AI overview) rather
+ * than for display.  Reuses a text plan already cached by
+ * useQueryPlan, and resolves to null instead of rejecting when
+ * the statement cannot be explained or the request fails, so the
+ * caller can carry on without a plan.
+ */
+export async function fetchTextPlan(
+    query: string,
+    connectionId: number,
+    databaseName: string,
+): Promise<string | null> {
+    if (classifyExplainSupport(query) !== 'plan') {
+        return null;
+    }
+
+    const cached = planCache.get(
+        computeCacheKey(query, connectionId, databaseName),
+    );
+    if (
+        cached?.textPlan
+        && (Date.now() - cached.timestamp) < CACHE_TTL_MS
+    ) {
+        return cached.textPlan;
+    }
+
+    try {
+        const plan = await fetchExplain(
+            query, 'text', connectionId, databaseName,
+        );
+        return plan === '' ? null : plan;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Hook that fetches EXPLAIN plans for a PostgreSQL query in
  * both text and JSON formats.  Does not auto-fetch; the caller
  * must invoke the returned `fetch` function.

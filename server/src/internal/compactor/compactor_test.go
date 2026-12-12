@@ -436,3 +436,79 @@ func TestCompactor_CreateSummary(t *testing.T) {
 		t.Errorf("expected non-empty description")
 	}
 }
+
+// TestCompactor_CompactPaths covers the cache hit, LLM-enhanced summary and
+// tool-pair window adjustment paths through Compact.
+func TestCompactor_CompactPaths(t *testing.T) {
+	long := strings.Repeat("filler text ", 50)
+	history := func(n int) []Message {
+		msgs := make([]Message, 0, n)
+		for i := 0; i < n; i++ {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			msgs = append(msgs, createMessage(role, long))
+		}
+		return msgs
+	}
+
+	t.Run("second call is served from the cache", func(t *testing.T) {
+		msgs := history(12)
+		c := NewCompactor(CompactRequest{
+			MaxTokens:    100,
+			RecentWindow: 3,
+			Options:      &CompactionOptions{EnableCaching: true},
+		})
+		first := c.Compact(context.Background(), msgs)
+		if first.TokenEstimate == 0 {
+			t.Fatalf("first call should compute a token estimate")
+		}
+		second := c.Compact(context.Background(), msgs)
+		if second.TokenEstimate != 0 {
+			t.Errorf("cached TokenEstimate = %d, want 0", second.TokenEstimate)
+		}
+		if len(second.Messages) != len(first.Messages) {
+			t.Errorf("cached %d messages, want %d", len(second.Messages), len(first.Messages))
+		}
+	})
+
+	t.Run("LLM summarisation enhances the summary", func(t *testing.T) {
+		c := NewCompactor(CompactRequest{
+			MaxTokens:    100,
+			RecentWindow: 3,
+			Options: &CompactionOptions{
+				EnableSummarization:    true,
+				EnableLLMSummarization: true,
+			},
+		})
+		result := c.Compact(context.Background(), history(12))
+		if result.Summary == nil {
+			t.Fatalf("expected a summary")
+		}
+		if !strings.HasPrefix(result.Summary.Description, "[Enhanced context:") {
+			t.Errorf("description %q is not the enhanced form", result.Summary.Description)
+		}
+	})
+
+	t.Run("tool result at window start pulls the window back to index 1", func(t *testing.T) {
+		msgs := []Message{
+			createMessage("user", long),
+			toolUseMessage("query_database", map[string]any{"sql": "SELECT 1"}),
+			toolResultMessage(long),
+			createMessage("assistant", long),
+		}
+		c := NewCompactor(CompactRequest{MaxTokens: 10, RecentWindow: 2})
+		result := c.Compact(context.Background(), msgs)
+		kept := len(result.Messages)
+		if result.Summary != nil {
+			kept-- // the inserted summary message
+		}
+		if kept != len(msgs) {
+			t.Errorf("kept %d original messages, want %d", kept, len(msgs))
+		}
+		if result.CompactionInfo.AnchorCount != 1 {
+			t.Errorf("anchor count %d, want 1 (no middle messages)", result.CompactionInfo.AnchorCount)
+		}
+	})
+}

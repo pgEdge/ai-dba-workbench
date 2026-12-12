@@ -111,8 +111,10 @@ func (c *Compactor) Compact(ctx context.Context, messages []Message) CompactResp
 	// Use provider-specific token estimation if available
 	originalTokens := c.estimateTokens(messages)
 
-	// If already within limits or no messages, no compaction needed
-	if len(messages) == 0 || len(messages) <= c.recentWindow+1 || originalTokens <= c.maxTokens {
+	// If already within limits or no messages, no compaction needed.
+	// "< 1" rather than "== 0": gosec G602 only treats the former as a
+	// lower bound, and flags messages[0] below otherwise.
+	if len(messages) < 1 || len(messages) <= c.recentWindow+1 || originalTokens <= c.maxTokens {
 		result := CompactResponse{
 			Messages:      messages,
 			TokenEstimate: originalTokens,

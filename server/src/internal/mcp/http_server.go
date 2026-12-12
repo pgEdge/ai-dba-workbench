@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -202,20 +203,49 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read certificate chain: %w", err)
 		}
-
-		// Parse PEM-encoded chain and append DER blocks to certificate
-		for {
-			block, rest := pem.Decode(chainData)
-			if block == nil {
-				break
-			}
-			cert.Certificate = append(cert.Certificate, block.Bytes)
-			chainData = rest
+		chain, err := parseCertificateChain(chainData, cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid certificate chain %s: %w",
+				config.ChainFile, err)
 		}
+		cert.Certificate = append(cert.Certificate, chain...)
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	return tlsConfig, nil
+}
+
+// parseCertificateChain returns the DER bytes of each CERTIFICATE block
+// in a PEM chain file, in order, for the server to send after its leaf
+// certificate. Every block is sent to unauthenticated clients, so other
+// block types, such as a private key in a combined PEM file, are
+// skipped, as is a copy of the leaf. A CERTIFICATE block that does not
+// parse, or a file with no CERTIFICATE blocks, is an error.
+func parseCertificateChain(data, leaf []byte) ([][]byte, error) {
+	var chain [][]byte
+	found := false
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		found = true
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("failed to parse certificate: %w", err)
+		}
+		if bytes.Equal(block.Bytes, leaf) {
+			continue
+		}
+		chain = append(chain, block.Bytes)
+	}
+	if !found {
+		return nil, errors.New("no PEM CERTIFICATE blocks found")
+	}
+	return chain, nil
 }
 
 // handleHTTPRequest handles HTTP requests and translates them to JSON-RPC

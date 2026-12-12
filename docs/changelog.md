@@ -180,7 +180,10 @@ project adheres to
   chain file but then loaded the certificate and key again without it,
   so it sent only the server certificate unless `cert_file` already
   held the full chain, and clients that do not cache intermediate
-  certificates failed to verify it. (#952)
+  certificates failed to verify it. The server now sends only the chain
+  file's certificates, never a private key or other PEM block from it,
+  skips a repeated server certificate, and refuses to start when the
+  chain file holds no valid certificates. (#952)
 
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly

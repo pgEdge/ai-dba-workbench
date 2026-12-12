@@ -272,8 +272,9 @@ func TestRunHTTPServesTheChain(t *testing.T) {
 		t.Fatal("failed to add the test certificate to the root pool")
 	}
 
-	// The certificate file doubles as a one-certificate chain file.
-	_, server, runErr, state := startTLSServer(t, certFile, keyFile, certFile, roots)
+	// A second self-signed certificate stands in for an intermediate.
+	interFile, _ := writeSelfSignedCert(t, t.TempDir())
+	_, server, runErr, state := startTLSServer(t, certFile, keyFile, interFile, roots)
 
 	if n := len(state.PeerCertificates); n != 2 {
 		t.Errorf("server sent %d certificates, want 2 with the chain", n)

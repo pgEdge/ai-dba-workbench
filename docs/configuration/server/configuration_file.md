@@ -78,7 +78,7 @@ and authentication rate limiting.
 | `tls.enabled` | bool | `false` | Enable TLS (TLS 1.3 only); see [Direct TLS on the Server](../../admin-guide/tls-and-reverse-proxy.md#direct-tls-on-the-server) |
 | `tls.cert_file` | string | | Certificate file |
 | `tls.key_file` | string | | Private key file |
-| `tls.chain_file` | string | | Certificate chain |
+| `tls.chain_file` | string | | PEM file of intermediate certificates, sent after `cert_file`; other PEM blocks are ignored |
 | `trusted_proxies` | list | `[]` | Trusted proxy CIDRs; required behind a reverse proxy when OIDC login is enabled |
 | `cors_origin` | string | `""` | Allowed CORS origin |
 | `hsts_enabled` | bool | `false` | Send the Strict-Transport-Security header |

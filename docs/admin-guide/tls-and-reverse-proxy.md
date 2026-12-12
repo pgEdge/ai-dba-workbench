@@ -145,6 +145,15 @@ http:
     chain_file: "/etc/pgedge/certs/chain.pem"
 ```
 
+The `chain_file` option names a PEM file of intermediate certificates,
+which the server sends after the certificate in `cert_file` so that
+clients without a cached copy of the intermediates can verify the
+server. The server sends only the file's `CERTIFICATE` blocks and skips
+a copy of the server certificate, so a combined file holding the full
+chain and the private key can serve as all three options without the
+key leaving the host. The server refuses to start when the chain file
+contains no certificates or a certificate that does not parse.
+
 The server accepts TLS 1.3 connections only, and offers Go's hybrid
 post-quantum key exchanges (X25519MLKEM768, SecP256r1MLKEM768 and
 SecP384r1MLKEM1024) to clients that support them; other clients negotiate a

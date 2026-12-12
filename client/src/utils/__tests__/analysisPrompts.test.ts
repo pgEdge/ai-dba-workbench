@@ -201,6 +201,31 @@ describe('DIAGNOSIS_GUIDANCE', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('missing index');
     });
 
+    // Without the connection and database a statement or table cannot be
+    // placed in a multi-server estate, and alert analysis could blame
+    // another server's statement.
+    it('identifies and scopes rows by connection and database', () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'columns connection_id, database_name, queryid, query,',
+        );
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'columns connection_id, database_name, schemaname, relname,',
+        );
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            "in alert analysis always the alert's connection",
+        );
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            "on that row's connection_id and database_name",
+        );
+    });
+
+    it("skips the Workbench's own statements and catalog tables", () => {
+        expect(DIAGNOSIS_GUIDANCE).toContain('ai_dba_wb_probe or ai_dba_wb_internal');
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'schemaname not in pg_catalog, information_schema and pg_toast',
+        );
+    });
+
     it('flags stale and missing statements in the datastore', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain('ignore rows whose collected_at is well before the newest');
         expect(DIAGNOSIS_GUIDANCE).toContain('only the 1,000 statements with the highest total_exec_time');

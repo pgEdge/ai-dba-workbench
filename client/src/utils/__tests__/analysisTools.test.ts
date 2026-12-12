@@ -107,6 +107,14 @@ describe('ALERT_ANALYSIS_TOOLS', () => {
         expect(props.buckets).toBeDefined();
     });
 
+    // The description promises a next page, so the descriptor must let
+    // the model ask for one.
+    it('offers a page parameter', () => {
+        const props = TOOL_QUERY_DATASTORE.inputSchema.properties as Record<string, { type?: string; minimum?: number }>;
+        expect(props.page).toEqual(expect.objectContaining({ type: 'integer', minimum: 1 }));
+        expect(TOOL_QUERY_DATASTORE.description).toContain('the next page');
+    });
+
     it('includes exactly 8 tools', () => {
         expect(ALERT_ANALYSIS_TOOLS).toHaveLength(8);
     });

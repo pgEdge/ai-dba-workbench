@@ -158,6 +158,7 @@ export const TOOL_QUERY_DATASTORE: AnalysisTool = {
                     required: ["column"],
                 },
             },
+            page: { type: "integer", description: "Page of results to return. Default: 1; page * page_size may be at most 100000.", minimum: 1, maximum: 100000 },
             page_size: { type: "integer", description: "Rows per page. Default: 50, max: 200.", minimum: 1, maximum: 200 },
         },
         required: ["source"],

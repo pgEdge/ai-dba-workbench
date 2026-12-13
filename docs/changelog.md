@@ -170,7 +170,10 @@ project adheres to
   state cookie names, so the callback rejected the login. The server now
   trusts both loopback addresses when the list contains either one, and
   the packaged nginx configuration and documentation examples proxy to
-  `127.0.0.1` rather than `localhost`. (#954)
+  `127.0.0.1` rather than `localhost`. A bare IPv4-mapped entry such as
+  `::ffff:10.0.0.5` in `http.trusted_proxies` now trusts that single
+  IPv4 address; it previously became the IPv6 network `::/32`, which did
+  not trust the proxy at `10.0.0.5` but did trust `::1`. (#954)
 
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly

@@ -1222,6 +1222,21 @@ source of `query_datastore`; that is not a new exposure, since
 notification payloads or prompt templates without per-channel
 escaping, control-character removal and a length cap.
 
+## Trusted Proxies Pair the Loopback Addresses
+
+Since #954, `NewIPExtractor` (`server/src/internal/auth/middleware.go`)
+calls `pairLoopbackProxies`: when `http.trusted_proxies` covers one of
+`127.0.0.1` and `::1` but not the other, the other is added as a
+single-host network, so any forwarder on the loopback interface is a
+trusted proxy whichever family it uses. This is deliberate: a same-host
+nginx pointed at `localhost` alternates between the two, which made the
+OIDC state cookie name and the rate-limit key flip between requests.
+Do not report `::1` being trusted when only `127.0.0.1` is configured
+(or the reverse). Report any change that adds anything beyond those two
+host addresses, or that adds one when neither loopback is configured.
+A bare IPv4-mapped entry (`::ffff:a.b.c.d`) parses as that single IPv4
+host, not as `::/32`.
+
 ## Reporting
 
 Findings go in the audit report returned to the primary agent, with

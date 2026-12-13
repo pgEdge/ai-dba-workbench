@@ -433,7 +433,7 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 	const reader = "issue955_reader"
 	if _, err := setup.Exec(ctx, `DROP SCHEMA IF EXISTS issue955_s CASCADE;
 		DROP ROLE IF EXISTS `+reader+`;
-		CREATE ROLE `+reader+` LOGIN;
+		CREATE ROLE `+reader+`;
 		CREATE SCHEMA issue955_s;
 		CREATE TABLE issue955_s.issue955_sdup (c int);
 		INSERT INTO issue955_s.issue955_sdup VALUES (1), (1);
@@ -531,28 +531,18 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		}
 	}
 
-	// As a role without pg_read_all_stats, the other builds' progress
-	// rows hide their tables, so nothing in the settled read can be
-	// attributed.
-	readerCfg, err := pgxpool.ParseConfig(connStr)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
+	// As a role without pg_read_all_stats, set on the same connection so
+	// that no password is needed, the other builds' progress rows hide
+	// their tables, so nothing in the settled read can be attributed.
+	if _, err := conn.Exec(ctx, "SET ROLE "+reader); err != nil {
+		t.Fatalf("set role: %v", err)
 	}
-	readerCfg.ConnConfig.User = reader
-	readerCfg.ConnConfig.Password = ""
-	readerPool, err := pgxpool.NewWithConfig(ctx, readerCfg)
-	if err != nil {
-		t.Fatalf("connect as %s: %v", reader, err)
-	}
-	defer readerPool.Close()
-	readerConn, err := readerPool.Acquire(ctx)
-	if err != nil {
-		t.Fatalf("acquire as %s: %v", reader, err)
-	}
-	defer readerConn.Release()
-	indexes, err := listInvalidIndexes(readerConn.Conn().PgConn())(ctx, true)
+	indexes, err := list(ctx, true)
 	if err != nil {
 		t.Fatalf("listInvalidIndexes as %s: %v", reader, err)
+	}
+	if _, err := conn.Exec(ctx, "RESET ROLE"); err != nil {
+		t.Fatalf("reset role: %v", err)
 	}
 	for _, name := range []string{failed, busy, ccnew} {
 		found := false

@@ -11,6 +11,7 @@ package compactor
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 )
@@ -511,4 +512,29 @@ func TestCompactor_CompactPaths(t *testing.T) {
 			t.Errorf("anchor count %d, want 1 (no middle messages)", result.CompactionInfo.AnchorCount)
 		}
 	})
+}
+
+// TestCompactor_MaxIntRecentWindow checks that a recent window of
+// math.MaxInt leaves the messages untouched instead of overflowing the
+// window test in Compact and forcing compaction.
+func TestCompactor_MaxIntRecentWindow(t *testing.T) {
+	messages := []Message{createMessage("user", "Initial question")}
+	for i := 0; i < 19; i++ {
+		messages = append(messages, createMessage("assistant", "Response "+string(rune('A'+i))))
+	}
+
+	compactor := NewCompactor(CompactRequest{
+		Messages:     messages,
+		MaxTokens:    1,
+		RecentWindow: math.MaxInt,
+		KeepAnchors:  true,
+	})
+	result := compactor.Compact(context.Background(), messages)
+
+	if len(result.Messages) != len(messages) {
+		t.Errorf("Expected %d messages, got %d", len(messages), len(result.Messages))
+	}
+	if result.CompactionInfo.CompactedCount != len(messages) {
+		t.Errorf("Expected compacted count %d, got %d", len(messages), result.CompactionInfo.CompactedCount)
+	}
 }

@@ -137,8 +137,11 @@ project adheres to
   duplicate-key error on `clusters_group_name_unique` and left them
   out of any cluster, and a Spock cluster whose nodes were added again
   stayed hidden. A cluster the user deleted from the navigator stays
-  hidden as before. Clusters hidden by earlier server deletions are
-  not removed retrospectively. (#963)
+  hidden as before. Deleting the cluster also removes its blackouts,
+  blackout schedules, alert thresholds, probe settings and notification
+  channel overrides, which the hidden cluster used to keep. Clusters
+  hidden by earlier server deletions are not removed retrospectively.
+  (#963)
 
 - Wrap long identifiers, URLs and inline code in chat replies, error
   messages and system notices inside the message bubble rather than

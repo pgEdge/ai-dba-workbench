@@ -715,10 +715,21 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	}
 
 	// If the connection belonged to an auto-detected cluster and
-	// that cluster is now empty, delete it. We perform the check
-	// inside the transaction to keep the decision and the DELETE
-	// consistent against concurrent inserts.
+	// that cluster is now empty, delete it. Lock the cluster row first,
+	// in its own statement: that waits for any transaction still adding
+	// a connection to the cluster (its foreign key check holds a lock
+	// on the row), and the DELETE below then takes a fresh snapshot
+	// under READ COMMITTED and sees that connection. Folding the check
+	// into the DELETE alone would test emptiness against a snapshot
+	// taken before the wait, delete the cluster and let ON DELETE SET
+	// NULL silently undo the other transaction's assignment.
 	if clusterID.Valid {
+		if _, err = tx.Exec(ctx,
+			`SELECT 1 FROM clusters WHERE id = $1 FOR UPDATE`,
+			clusterID.Int64,
+		); err != nil {
+			return fmt.Errorf("failed to lock auto-detected cluster: %w", err)
+		}
 		_, err = tx.Exec(ctx, `
             DELETE FROM clusters
             WHERE id = $1

@@ -509,6 +509,142 @@ func TestDeleteConnection_ClusterDeleteFails(t *testing.T) {
 	}
 }
 
+// TestDeleteConnection_ConcurrentAssignmentKeepsCluster covers the
+// race in which another transaction adds a connection to an
+// auto-detected cluster whilst DeleteConnection removes the cluster's
+// last member. The delete must wait for that transaction and then
+// keep the cluster, rather than deleting it on a stale emptiness
+// check and letting ON DELETE SET NULL undo the assignment.
+func TestDeleteConnection_ConcurrentAssignmentKeepsCluster(t *testing.T) {
+	ds, pool, cleanup := newClusterDismissTestDatastore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	groupID := insertClusterDismissTestGroup(t, pool)
+	autoKey := "binary:concurrent-assign"
+	clusterID := insertConnectionDeleteTestCluster(
+		t, pool, "contested-cluster", &autoKey, groupID,
+	)
+	leaverID := insertConnectionDeleteTestConnection(
+		t, pool, "leaver", &clusterID,
+	)
+	newcomerID := insertConnectionDeleteTestConnection(
+		t, pool, "newcomer", nil,
+	)
+
+	// Assign the newcomer in a transaction left open, so its foreign
+	// key check holds a lock on the cluster row.
+	assignTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin assignment transaction: %v", err)
+	}
+	defer assignTx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := assignTx.Exec(ctx,
+		`UPDATE connections SET cluster_id = $1 WHERE id = $2`,
+		clusterID, newcomerID,
+	); err != nil {
+		t.Fatalf("assign newcomer: %v", err)
+	}
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- ds.DeleteConnection(context.Background(), leaverID)
+	}()
+
+	// Wait until the delete is blocked on the cluster row lock.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	for {
+		var blocked bool
+		if err := pool.QueryRow(waitCtx, `
+            SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE '%FROM clusters%'
+            )
+        `).Scan(&blocked); err != nil {
+			t.Fatalf("waiting for the delete to block: %v", err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-deleteDone:
+			t.Fatalf("DeleteConnection finished (err = %v) before it was seen blocking", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	if err := assignTx.Commit(ctx); err != nil {
+		t.Fatalf("commit assignment transaction: %v", err)
+	}
+	if err := <-deleteDone; err != nil {
+		t.Fatalf("DeleteConnection failed: %v", err)
+	}
+
+	if !clusterRowExists(t, pool, clusterID) {
+		t.Fatalf("cluster %d was deleted although a connection joined it", clusterID)
+	}
+	var newcomerCluster *int
+	if err := pool.QueryRow(ctx,
+		`SELECT cluster_id FROM connections WHERE id = $1`, newcomerID,
+	).Scan(&newcomerCluster); err != nil {
+		t.Fatalf("read newcomer cluster_id: %v", err)
+	}
+	if newcomerCluster == nil || *newcomerCluster != clusterID {
+		t.Fatalf("newcomer cluster_id = %v, want %d", newcomerCluster, clusterID)
+	}
+}
+
+// TestDeleteConnection_ClusterLockFails exercises the error branch
+// where locking the cluster row fails: another transaction holds the
+// row and the datastore's sessions run under a short lock_timeout.
+func TestDeleteConnection_ClusterLockFails(t *testing.T) {
+	_, pool, cleanup := newClusterDismissTestDatastore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	groupID := insertClusterDismissTestGroup(t, pool)
+	autoKey := "binary:lock-fail"
+	clusterID := insertConnectionDeleteTestCluster(
+		t, pool, "locked-cluster", &autoKey, groupID,
+	)
+	connID := insertConnectionDeleteTestConnection(
+		t, pool, "locked-conn", &clusterID,
+	)
+
+	holdTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin lock-holding transaction: %v", err)
+	}
+	defer holdTx.Rollback(ctx) //nolint:errcheck // test cleanup
+	if _, err := holdTx.Exec(ctx,
+		`SELECT 1 FROM clusters WHERE id = $1 FOR UPDATE`, clusterID,
+	); err != nil {
+		t.Fatalf("lock cluster row: %v", err)
+	}
+
+	cfg, err := pgxpool.ParseConfig(pool.Config().ConnString())
+	if err != nil {
+		t.Fatalf("parse pool config: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100ms"
+	shortPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create lock_timeout pool: %v", err)
+	}
+	defer shortPool.Close()
+
+	err = NewTestDatastore(shortPool).DeleteConnection(ctx, connID)
+	if err == nil || !strings.Contains(err.Error(), "failed to lock auto-detected cluster") {
+		t.Fatalf("DeleteConnection error = %v, want the cluster-lock wrap", err)
+	}
+	if connectionMarkedDeleted(t, pool, connID) {
+		t.Fatal("expected connection to stay unmarked after a rolled-back delete")
+	}
+}
+
 // TestDeleteConnection_OverridesPoolStatementTimeout is the regression
 // test for issue #480. The pool's statement_timeout is set far below
 // the time the DELETE takes (a BEFORE UPDATE trigger stands in for a

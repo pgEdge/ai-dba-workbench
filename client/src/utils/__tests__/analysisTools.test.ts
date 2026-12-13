@@ -107,6 +107,13 @@ describe('ALERT_ANALYSIS_TOOLS', () => {
         expect(props.buckets).toBeDefined();
     });
 
+    // The server allows shape latest on metric sources only.
+    it('limits shape latest to metric sources', () => {
+        const props = TOOL_QUERY_DATASTORE.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.shape.description).toContain('metric sources');
+        expect(props.shape.description).toContain('use rows for change-tracked sources');
+    });
+
     // The description promises a next page, so the descriptor must let
     // the model ask for one.
     it('offers a page parameter', () => {

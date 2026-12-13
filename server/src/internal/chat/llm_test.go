@@ -466,6 +466,7 @@ func TestSystemPromptDiagnosisGuidance(t *testing.T) {
 		"columns connection_id, database_name, schemaname, relname,",
 		"in alert analysis always the alert's connection",
 		"on that row's connection_id and database_name",
+		"also filter database_name to it in both lookups",
 		"ai_dba_wb_probe or ai_dba_wb_internal",
 		"schemaname not in pg_catalog, information_schema and pg_toast",
 		"with analyze set to false",

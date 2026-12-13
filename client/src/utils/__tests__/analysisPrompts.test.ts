@@ -217,6 +217,9 @@ describe('DIAGNOSIS_GUIDANCE', () => {
         expect(DIAGNOSIS_GUIDANCE).toContain(
             "on that row's connection_id and database_name",
         );
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'also filter database_name to it in both lookups',
+        );
     });
 
     it("skips the Workbench's own statements and catalog tables", () => {

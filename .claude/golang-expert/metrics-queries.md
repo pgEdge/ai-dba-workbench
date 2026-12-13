@@ -2811,6 +2811,12 @@ ordered by `collected_at DESC`, and is `LEFT JOIN`ed on all three of
 statement's most recent sample in the window) to fill the `client_addr`
 (via `clientAddrLabelExpr`, the repo's convention for rendering `inet`),
 `client_hostname` and `client_observed_at` columns of `TopQueryRow`.
+It reads only rows with `backend_type IN ('client backend', 'walsender')`
+(issue #956): a parallel worker carries its leader's `query_id`, `datid`
+and `usesysid` but a NULL `client_addr`, so reading it would label a TCP
+client `local`, whereas a logical walsender runs SQL with the
+subscriber's real address. `connectionGroupsQueryHead` counts client
+backends only, deliberately narrower.
 
 The three-way key is not optional. `pg_stat_statements` is keyed on
 `(userid, dbid, queryid, toplevel)`, so one `queryid` can appear once per

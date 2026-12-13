@@ -52,6 +52,11 @@ vi.mock('../../../Chart', () => ({
                     yAxis: { axisLabel: { formatter: (v: number) => string } };
                 }).yAxis.axisLabel.formatter(90),
             )}
+            data-axis-label-sub-ms={String(
+                (echartsOptions as {
+                    yAxis: { axisLabel: { formatter: (v: number) => string } };
+                }).yAxis.axisLabel.formatter(0.0003),
+            )}
             data-tooltip-value={String(
                 (echartsOptions as {
                     tooltip: { valueFormatter: (v: number) => string };
@@ -224,6 +229,9 @@ describe('ReplicationLagSection', () => {
         renderSection();
         const chart = screen.getByTestId('chart');
         expect(chart).toHaveAttribute('data-axis-label', '1.5 min');
+        // Sub-millisecond ticks need formatLagAxisTick; formatLag would
+        // round this to '0 ms' (issue #962).
+        expect(chart).toHaveAttribute('data-axis-label-sub-ms', '300 µs');
         expect(chart).toHaveAttribute('data-tooltip-value', '1.5 s');
     });
 

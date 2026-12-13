@@ -20,7 +20,7 @@ import {
     buildWindowCategories,
 } from '../metricsChart';
 import type { MetricQueryParams } from '../types';
-import { formatLag } from '../../../utils/formatters';
+import { formatLag, formatLagAxisTick } from '../../../utils/formatters';
 import KpiTile from '../KpiTile';
 import { Chart } from '../../Chart';
 import { KPI_GRID_SX } from '../styles';
@@ -255,7 +255,7 @@ const ReplicationLagSection: React.FC<ReplicationLagSectionProps> = ({
                             yAxis: {
                                 axisLabel: {
                                     formatter: (v: number) =>
-                                        formatLag(v),
+                                        formatLagAxisTick(v),
                                 },
                             },
                             tooltip: {

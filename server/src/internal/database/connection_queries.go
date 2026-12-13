@@ -680,12 +680,37 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 		return fmt.Errorf("failed to set delete connection statement timeout: %w", err)
 	}
 
+	// Lock the connection's auto-detected cluster before the
+	// connection itself, the order lockClusterMembers uses, so that a
+	// concurrent relationship edit in the cluster waits here rather
+	// than deadlocking. The cluster is read without a lock; the mark
+	// below returns the cluster the row was actually in, and the rare
+	// connection moved in between has its new cluster locked late.
+	var lockedClusterID int64
+	var currentCluster sql.NullInt64
+	err = tx.QueryRow(ctx,
+		`SELECT cluster_id FROM connections WHERE id = $1 AND deleted_at IS NULL`,
+		id,
+	).Scan(&currentCluster)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrConnectionNotFound
+		}
+		return fmt.Errorf("failed to read connection cluster: %w", err)
+	}
+	if currentCluster.Valid {
+		if err := lockAutoDetectedCluster(ctx, tx, currentCluster.Int64); err != nil {
+			return err
+		}
+		lockedClusterID = currentCluster.Int64
+	}
+
 	// Mark the row and capture the cluster it belonged to in one
 	// statement. The locked subquery reads cluster_id before the UPDATE
 	// clears it; doing both atomically avoids a window in which a
 	// concurrent transaction could move the connection to another
 	// cluster between a separate SELECT and UPDATE, causing us to
-	// dismiss the wrong cluster. A row already marked counts as
+	// delete the wrong cluster. A row already marked counts as
 	// missing, so a repeated DELETE answers 404.
 	var clusterID sql.NullInt64
 	err = tx.QueryRow(ctx, `
@@ -715,20 +740,15 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	}
 
 	// If the connection belonged to an auto-detected cluster and
-	// that cluster is now empty, delete it. Lock the cluster row first,
-	// in its own statement: that waits for any transaction still adding
-	// a connection to the cluster (its foreign key check holds a lock
-	// on the row), and the DELETE below then takes a fresh snapshot
-	// under READ COMMITTED and sees that connection. Folding the check
-	// into the DELETE alone would test emptiness against a snapshot
-	// taken before the wait, delete the cluster and let ON DELETE SET
-	// NULL silently undo the other transaction's assignment.
+	// that cluster is now empty, delete it. The cluster row is locked
+	// by now, so the DELETE, a later statement with a fresh snapshot
+	// under READ COMMITTED, sees any connection another transaction
+	// added to the cluster before the lock was granted.
 	if clusterID.Valid {
-		if _, err = tx.Exec(ctx,
-			`SELECT 1 FROM clusters WHERE id = $1 FOR UPDATE`,
-			clusterID.Int64,
-		); err != nil {
-			return fmt.Errorf("failed to lock auto-detected cluster: %w", err)
+		if clusterID.Int64 != lockedClusterID {
+			if err := lockAutoDetectedCluster(ctx, tx, clusterID.Int64); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, `
             DELETE FROM clusters
@@ -746,6 +766,26 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit delete connection transaction: %w", err)
+	}
+	return nil
+}
+
+// lockAutoDetectedCluster takes a FOR UPDATE lock on the cluster row
+// when it is an auto-detected cluster the user has not dismissed, the
+// only kind DeleteConnection may delete. The lock waits for any
+// transaction adding a connection to the cluster, whose foreign key
+// check holds a FOR KEY SHARE lock on the row; testing emptiness inside
+// the DELETE alone would use a snapshot taken before that wait, delete
+// the cluster and let ON DELETE SET NULL silently undo the assignment.
+func lockAutoDetectedCluster(ctx context.Context, tx pgx.Tx, clusterID int64) error {
+	if _, err := tx.Exec(ctx, `
+        SELECT 1 FROM clusters
+        WHERE id = $1
+          AND auto_cluster_key IS NOT NULL
+          AND dismissed = FALSE
+        FOR UPDATE
+    `, clusterID); err != nil {
+		return fmt.Errorf("failed to lock auto-detected cluster: %w", err)
 	}
 	return nil
 }

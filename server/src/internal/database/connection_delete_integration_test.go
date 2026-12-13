@@ -462,50 +462,106 @@ func TestDeleteConnection_DeleteStepFails(t *testing.T) {
 	}
 }
 
-// TestDeleteConnection_ClusterDeleteFails exercises the error branch
-// where the follow-up DELETE FROM clusters statement fails. We drop
-// the dismissed column on the clusters table after inserting a row
-// referencing an auto-detected cluster; the mark UPDATE then succeeds
-// inside the transaction but the DELETE fails with an
-// undefined-column error, which must be surfaced as a wrapped
-// "failed to delete empty auto-detected cluster" error.
-func TestDeleteConnection_ClusterDeleteFails(t *testing.T) {
-	ds, pool, cleanup := newClusterDismissTestDatastore(t)
-	defer cleanup()
-
-	ctx := context.Background()
-	groupID := insertClusterDismissTestGroup(t, pool)
-	autoKey := "binary:update-fail"
-	clusterID := insertConnectionDeleteTestCluster(
-		t, pool, "doomed-cluster", &autoKey, groupID,
-	)
-	connID := insertConnectionDeleteTestConnection(
-		t, pool, "doomed-conn", &clusterID,
-	)
-
-	// Drop the dismissed column. The cluster DELETE references it
-	// explicitly, so that statement will fail with an undefined-column
-	// error after the connection has been marked inside the
-	// transaction.
-	if _, err := pool.Exec(ctx, `ALTER TABLE clusters DROP COLUMN dismissed`); err != nil {
-		t.Fatalf("failed to drop dismissed column: %v", err)
+// TestDeleteConnection_StatementFails exercises the error branches
+// after the transaction has started. Each case breaks one statement
+// DeleteConnection runs against an auto-detected cluster's only
+// member; the error must carry that statement's wrap, and the rollback
+// must leave the connection unmarked.
+func TestDeleteConnection_StatementFails(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup string
+		want  string
+	}{
+		{
+			name:  "read cluster",
+			setup: `ALTER TABLE connections DROP COLUMN cluster_id`,
+			want:  "failed to read connection cluster",
+		},
+		{
+			name:  "lock cluster",
+			setup: `ALTER TABLE clusters DROP COLUMN dismissed`,
+			want:  "failed to lock auto-detected cluster",
+		},
+		{
+			name: "delete cluster",
+			setup: `
+                CREATE FUNCTION block_cluster_delete()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'cluster delete blocked by test trigger';
+                END;
+                $$;
+                CREATE TRIGGER block_cluster_delete
+                BEFORE DELETE ON clusters
+                FOR EACH ROW EXECUTE FUNCTION block_cluster_delete();
+            `,
+			want: "failed to delete empty auto-detected cluster",
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, pool, cleanup := newClusterDismissTestDatastore(t)
+			defer cleanup()
+			defer func() {
+				if _, err := pool.Exec(context.Background(),
+					`DROP FUNCTION IF EXISTS block_cluster_delete() CASCADE`,
+				); err != nil {
+					t.Logf("trigger teardown failed: %v", err)
+				}
+			}()
 
-	err := ds.DeleteConnection(ctx, connID)
-	if err == nil {
-		t.Fatal("DeleteConnection returned nil error after dismissed column dropped")
-	}
-	if errors.Is(err, ErrConnectionNotFound) {
-		t.Fatalf("DeleteConnection returned ErrConnectionNotFound; expected cluster-delete failure, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "failed to delete empty auto-detected cluster") {
-		t.Fatalf("DeleteConnection error = %v, want the cluster-delete wrap", err)
-	}
+			ctx := context.Background()
+			groupID := insertClusterDismissTestGroup(t, pool)
+			autoKey := "binary:statement-fails"
+			clusterID := insertConnectionDeleteTestCluster(
+				t, pool, "doomed-cluster", &autoKey, groupID,
+			)
+			connID := insertConnectionDeleteTestConnection(
+				t, pool, "doomed-conn", &clusterID,
+			)
+			if _, err := pool.Exec(ctx, tc.setup); err != nil {
+				t.Fatalf("setup failed: %v", err)
+			}
 
-	// The transaction must have rolled back; the connection row
-	// should stay unmarked.
-	if connectionMarkedDeleted(t, pool, connID) {
-		t.Fatal("expected connection to stay unmarked after a rolled-back delete")
+			err := ds.DeleteConnection(ctx, connID)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("DeleteConnection error = %v, want %q", err, tc.want)
+			}
+			if connectionMarkedDeleted(t, pool, connID) {
+				t.Fatal("expected connection to stay unmarked after a rolled-back delete")
+			}
+		})
+	}
+}
+
+// waitForClusterLockWait polls pg_stat_activity until a backend in the
+// test database is waiting on a lock in a statement on clusters, or
+// fails the test if done delivers first.
+func waitForClusterLockWait(t *testing.T, pool *pgxpool.Pool, done <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		var blocked bool
+		if err := pool.QueryRow(ctx, `
+            SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE '%FROM clusters%'
+            )
+        `).Scan(&blocked); err != nil {
+			t.Fatalf("waiting for the delete to block: %v", err)
+		}
+		if blocked {
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("DeleteConnection finished (err = %v) before it was seen blocking", err)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
@@ -552,29 +608,7 @@ func TestDeleteConnection_ConcurrentAssignmentKeepsCluster(t *testing.T) {
 	}()
 
 	// Wait until the delete is blocked on the cluster row lock.
-	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelWait()
-	for {
-		var blocked bool
-		if err := pool.QueryRow(waitCtx, `
-            SELECT EXISTS (
-                SELECT 1 FROM pg_stat_activity
-                WHERE datname = current_database()
-                  AND wait_event_type = 'Lock'
-                  AND query LIKE '%FROM clusters%'
-            )
-        `).Scan(&blocked); err != nil {
-			t.Fatalf("waiting for the delete to block: %v", err)
-		}
-		if blocked {
-			break
-		}
-		select {
-		case err := <-deleteDone:
-			t.Fatalf("DeleteConnection finished (err = %v) before it was seen blocking", err)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+	waitForClusterLockWait(t, pool, deleteDone)
 
 	if err := assignTx.Commit(ctx); err != nil {
 		t.Fatalf("commit assignment transaction: %v", err)
@@ -597,51 +631,90 @@ func TestDeleteConnection_ConcurrentAssignmentKeepsCluster(t *testing.T) {
 	}
 }
 
-// TestDeleteConnection_ClusterLockFails exercises the error branch
-// where locking the cluster row fails: another transaction holds the
-// row and the datastore's sessions run under a short lock_timeout.
-func TestDeleteConnection_ClusterLockFails(t *testing.T) {
-	_, pool, cleanup := newClusterDismissTestDatastore(t)
-	defer cleanup()
+// TestDeleteConnection_ConnectionChangedBeforeLock covers another
+// transaction changing the connection after DeleteConnection read its
+// cluster but before it locked it. A connection moved to another
+// cluster has that cluster locked late and deleted once empty, leaving
+// the cluster it left alone; a connection deleted meanwhile answers as
+// missing.
+func TestDeleteConnection_ConnectionChangedBeforeLock(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  string
+		wantErr error
+		// wantOld and wantNew say whether each cluster row survives.
+		wantOld, wantNew bool
+	}{
+		{
+			name:    "moved to another cluster",
+			change:  `UPDATE connections SET cluster_id = $2 WHERE id = $1`,
+			wantOld: true,
+			wantNew: false,
+		},
+		{
+			name: "deleted concurrently",
+			change: `UPDATE connections SET deleted_at = CURRENT_TIMESTAMP
+                     WHERE id = $1 AND $2::int IS NOT NULL`,
+			wantErr: ErrConnectionNotFound,
+			wantOld: true,
+			wantNew: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, pool, cleanup := newClusterDismissTestDatastore(t)
+			defer cleanup()
 
-	ctx := context.Background()
-	groupID := insertClusterDismissTestGroup(t, pool)
-	autoKey := "binary:lock-fail"
-	clusterID := insertConnectionDeleteTestCluster(
-		t, pool, "locked-cluster", &autoKey, groupID,
-	)
-	connID := insertConnectionDeleteTestConnection(
-		t, pool, "locked-conn", &clusterID,
-	)
+			ctx := context.Background()
+			groupID := insertClusterDismissTestGroup(t, pool)
+			oldKey := "binary:changed-from"
+			newKey := "binary:changed-to"
+			oldClusterID := insertConnectionDeleteTestCluster(
+				t, pool, "changed-from", &oldKey, groupID,
+			)
+			newClusterID := insertConnectionDeleteTestCluster(
+				t, pool, "changed-to", &newKey, groupID,
+			)
+			connID := insertConnectionDeleteTestConnection(
+				t, pool, "changer", &oldClusterID,
+			)
 
-	holdTx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin lock-holding transaction: %v", err)
-	}
-	defer holdTx.Rollback(ctx) //nolint:errcheck // test cleanup
-	if _, err := holdTx.Exec(ctx,
-		`SELECT 1 FROM clusters WHERE id = $1 FOR UPDATE`, clusterID,
-	); err != nil {
-		t.Fatalf("lock cluster row: %v", err)
-	}
+			// Hold the old cluster's row so the delete stops after
+			// reading the connection's cluster and before marking it.
+			holdTx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin lock-holding transaction: %v", err)
+			}
+			defer holdTx.Rollback(ctx) //nolint:errcheck // no-op after commit
+			if _, err := holdTx.Exec(ctx,
+				`SELECT 1 FROM clusters WHERE id = $1 FOR UPDATE`, oldClusterID,
+			); err != nil {
+				t.Fatalf("lock old cluster: %v", err)
+			}
 
-	cfg, err := pgxpool.ParseConfig(pool.Config().ConnString())
-	if err != nil {
-		t.Fatalf("parse pool config: %v", err)
-	}
-	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100ms"
-	shortPool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatalf("create lock_timeout pool: %v", err)
-	}
-	defer shortPool.Close()
+			deleteDone := make(chan error, 1)
+			go func() {
+				deleteDone <- ds.DeleteConnection(context.Background(), connID)
+			}()
+			waitForClusterLockWait(t, pool, deleteDone)
 
-	err = NewTestDatastore(shortPool).DeleteConnection(ctx, connID)
-	if err == nil || !strings.Contains(err.Error(), "failed to lock auto-detected cluster") {
-		t.Fatalf("DeleteConnection error = %v, want the cluster-lock wrap", err)
-	}
-	if connectionMarkedDeleted(t, pool, connID) {
-		t.Fatal("expected connection to stay unmarked after a rolled-back delete")
+			if _, err := pool.Exec(ctx, tc.change, connID, newClusterID); err != nil {
+				t.Fatalf("change connection: %v", err)
+			}
+			if err := holdTx.Commit(ctx); err != nil {
+				t.Fatalf("release old cluster: %v", err)
+			}
+			if err := <-deleteDone; !errors.Is(err, tc.wantErr) {
+				t.Fatalf("DeleteConnection error = %v, want %v", err, tc.wantErr)
+			}
+
+			if got := clusterRowExists(t, pool, oldClusterID); got != tc.wantOld {
+				t.Fatalf("old cluster exists = %v, want %v", got, tc.wantOld)
+			}
+			if got := clusterRowExists(t, pool, newClusterID); got != tc.wantNew {
+				t.Fatalf("new cluster exists = %v, want %v", got, tc.wantNew)
+			}
+		})
 	}
 }
 

@@ -177,6 +177,7 @@ server {
 
     ssl_certificate /etc/ssl/certs/workbench.example.com.crt;
     ssl_certificate_key /etc/ssl/private/workbench.example.com.key;
+    ssl_protocols TLSv1.3;
     add_header Strict-Transport-Security "max-age=31536000" always;
 
     root /opt/ai-workbench/client;
@@ -224,9 +225,13 @@ server {
 
 The first `server` block redirects every plain HTTP request to HTTPS. The
 second block terminates TLS with the certificate and key that you replace with
-your own, and sets the `Strict-Transport-Security` header that the
+your own, accepts TLS 1.3 only, and sets the `Strict-Transport-Security`
+header that the
 [operator checklist](../admin-guide/tls-and-reverse-proxy.md#operator-responsibilities)
-requires.
+requires. To offer hybrid post-quantum key exchange, add the optional
+`ssl_ecdh_curve` line described in the
+[operator responsibilities](../admin-guide/tls-and-reverse-proxy.md#operator-responsibilities)
+section when nginx loads OpenSSL 3.5 or later.
 
 The `/mcp/` location disables proxy buffering and caching because MCP requests
 may use server-sent events or streaming responses. The `/health` location

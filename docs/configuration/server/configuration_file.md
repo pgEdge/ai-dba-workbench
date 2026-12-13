@@ -75,7 +75,7 @@ and authentication rate limiting.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `address` | string | `:8080` | Listen address |
-| `tls.enabled` | bool | `false` | Enable TLS |
+| `tls.enabled` | bool | `false` | Enable TLS (TLS 1.3 only); see [Direct TLS on the Server](../../admin-guide/tls-and-reverse-proxy.md#direct-tls-on-the-server) |
 | `tls.cert_file` | string | | Certificate file |
 | `tls.key_file` | string | | Private key file |
 | `tls.chain_file` | string | | Certificate chain |

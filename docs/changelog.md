@@ -25,6 +25,17 @@ project adheres to
   disabled by default, since only a major-version upgrade clears it.
   All three stay quiet on servers with `ssl` off. (#950)
 
+- Add two built-in `connections` alert rules at info severity, enabled
+  by default, that report what sessions have actually negotiated:
+  `tls_sessions_below_1_3` counts sessions, replication included, using
+  TLS 1.2 or older, which cannot use hybrid post-quantum key exchange;
+  and `unencrypted_network_sessions` counts client and replication
+  sessions from a non-loopback address that use neither SSL nor GSSAPI
+  encryption. Each raises one alert per server whose object name lists
+  up to five offending sessions, and clears when the count returns to
+  0. PostgreSQL does not report the negotiated key-exchange group, so a
+  TLS 1.3 session cannot be confirmed as hybrid post-quantum. (#985)
+
 - Add a top-level `make test-changed` target that runs `test-all` only
   in the sub-projects a branch changes, including those that depend on
   a changed shared package, collector schema, or example
@@ -57,6 +68,20 @@ project adheres to
   `llm.reasoning_provider` is `anthropic`.
 
 ### Changed
+
+- Breaking: require TLS 1.3 on the server's built-in TLS listener
+  (`http.tls`); the listener now refuses TLS 1.2 connections, and
+  continues to offer Go's hybrid post-quantum key exchanges
+  (X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024) to clients
+  that support them. Clients limited to TLS 1.2 must upgrade or connect
+  through a reverse proxy configured to accept TLS 1.2. The commented
+  HTTPS example in the packaged nginx configuration now uses TLS 1.3
+  only, with an optional `ssl_ecdh_curve` line for post-quantum key
+  exchange when nginx loads OpenSSL 3.5 or later at runtime. SMTP
+  connections still accept TLS 1.2 or later for mail server
+  compatibility. See
+  [Upgrading to 2.0.0](admin-guide/upgrading-to-2.0.md#server-tls-version).
+  (#949)
 
 - Send a sampling temperature only when `llm.temperature` is set. The
   server previously sent 0.7 to the chat proxy and 0.3 to the AI
@@ -124,6 +149,58 @@ project adheres to
   the call.
 
 ### Fixed
+
+- Reject a negative `recent_window` or `max_tokens` in a
+  `POST /api/v1/chat/compact` request with `400 Bad Request`. A
+  negative `recent_window` previously made the handler panic and drop
+  the connection. The OpenAPI schema now states a minimum of 0 for
+  both fields, and a `recent_window` near the largest integer no
+  longer overflows and forces compaction. (#981)
+
+- Show each chunk's own relevance score in `similarity_search` results.
+  When the diversity filter picked chunks out of their ranked order,
+  each returned chunk carried the score of whichever chunk had held its
+  position in the ranking, so a lower-ranked chunk could be reported
+  with a higher score than it earned, and the other way round. (#982)
+
+- Keep an active anomaly alert's description current. The alerter
+  already updated the alert's value and z-score while the anomaly
+  continued, but the description, which is what the alert panel shows
+  for an anomaly alert, kept quoting the value the alert was raised
+  with. (#958)
+
+- Count a server that is not offline as a warning in the status
+  cards, the Health Overview chart and the estate cluster cards when
+  its alerts fire after the page has loaded, and stop counting it as
+  one once they clear. The client ignored a topology refresh in which
+  only the alert counts had changed, so these kept showing the server
+  as OK whilst the Active Alerts list showed its alerts, or as a
+  warning after its alerts had cleared. A refresh also no longer
+  switches the view back to the last server selected after you have
+  chosen a cluster or the estate. (#957)
+
+- Stop the query AI Overview from suggesting an index that already
+  exists. The overview now sends the model the statement's estimated
+  `EXPLAIN` plan, so it can see which indexes the query already uses,
+  and tells it not to recommend new indexes when no plan is available.
+  (#964)
+
+- Show the real client address as a query's last observed client when
+  the query ran with parallel workers. Parallel workers report the
+  leader's query ID without a client address, so a worker sampled
+  after its leader made a TCP client show as `local`; only client
+  backends and walsenders are now used to attribute a client. (#956)
+
+- Label the replication lag chart's y-axis ticks distinctly when lag
+  is below a millisecond. The ticks were rounded to whole
+  milliseconds, so they could all read `1 ms`; they now switch to
+  microseconds below a millisecond and keep the digits each tick
+  needs (`300 µs`, `600 µs`, `900 µs`, `1.2 ms`). (#962)
+
+- Show dates and times in the custom time range picker in the
+  browser's locale, so that, for example, a British browser shows
+  `DD/MM/YYYY` with a 24-hour clock; the picker previously used the US
+  format for every user. (#961)
 
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps

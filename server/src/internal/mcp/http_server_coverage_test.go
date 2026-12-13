@@ -12,9 +12,12 @@ package mcp
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,6 +143,13 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 	if n := len(tlsConfig.Certificates[0].Certificate); n != 2 {
 		t.Errorf("certificate has %d blocks, want 2 with the chain appended", n)
 	}
+	if tlsConfig.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %#x, want TLS 1.3", tlsConfig.MinVersion)
+	}
+	if tlsConfig.CurvePreferences != nil {
+		t.Errorf("CurvePreferences = %v, want nil so Go's post-quantum default applies",
+			tlsConfig.CurvePreferences)
+	}
 
 	_, err = server.loadTLSConfig(&HTTPConfig{
 		CertFile: certFile, KeyFile: keyFile,
@@ -147,6 +157,81 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "failed to read certificate chain") {
 		t.Errorf("loadTLSConfig returned %v, want a chain read error", err)
+	}
+}
+
+// TestLoadTLSConfigHandshake checks over an in-memory connection that
+// the served configuration refuses a TLS 1.2 client, and that a default
+// client negotiates TLS 1.3 with the hybrid X25519MLKEM768 key exchange.
+func TestLoadTLSConfigHandshake(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	certFile, keyFile := writeSelfSignedCert(t, dir)
+	serverConfig, err := NewServer(&mockToolProvider{}).loadTLSConfig(&HTTPConfig{
+		CertFile: certFile, KeyFile: keyFile,
+	})
+	if err != nil {
+		t.Fatalf("loadTLSConfig returned %v", err)
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatalf("failed to read the certificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to add the test certificate to the root pool")
+	}
+
+	tests := []struct {
+		name       string
+		maxVersion uint16
+		wantErr    bool
+	}{
+		{name: "TLS 1.2 client is refused", maxVersion: tls.VersionTLS12, wantErr: true},
+		{name: "default client uses TLS 1.3 and ML-KEM", wantErr: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			serverConn, clientConn := net.Pipe()
+			defer clientConn.Close()
+			serverDone := make(chan error, 1)
+			go func() {
+				tlsServer := tls.Server(serverConn, serverConfig)
+				err := tlsServer.Handshake()
+				// Closing unblocks a client still waiting on the pipe.
+				serverConn.Close()
+				serverDone <- err
+			}()
+
+			client := tls.Client(clientConn, &tls.Config{
+				ServerName: "localhost",
+				RootCAs:    roots,
+				MinVersion: tls.VersionTLS12,
+				MaxVersion: tt.maxVersion,
+			})
+			clientErr := client.Handshake()
+			serverErr := <-serverDone
+
+			if tt.wantErr {
+				if clientErr == nil || serverErr == nil {
+					t.Fatalf("handshake errors: client %v, server %v; want both to fail",
+						clientErr, serverErr)
+				}
+				return
+			}
+			if clientErr != nil || serverErr != nil {
+				t.Fatalf("handshake errors: client %v, server %v; want none",
+					clientErr, serverErr)
+			}
+			state := client.ConnectionState()
+			if state.Version != tls.VersionTLS13 {
+				t.Errorf("negotiated version %#x, want TLS 1.3", state.Version)
+			}
+			if state.CurveID != tls.X25519MLKEM768 {
+				t.Errorf("negotiated key exchange %v, want X25519MLKEM768", state.CurveID)
+			}
+		})
 	}
 }
 

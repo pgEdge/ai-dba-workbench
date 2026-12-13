@@ -234,6 +234,17 @@ func (d *Datastore) UpdateAlertValues(ctx context.Context, alertID int64, metric
 	return err
 }
 
+// UpdateAlertObjectName replaces an alert's object_name. The threshold
+// engine calls it only for metrics whose object_name lists the
+// offending sessions rather than naming the alert's subject; see
+// MetricRefreshesObjectName.
+func (d *Datastore) UpdateAlertObjectName(ctx context.Context, alertID int64, objectName *string) error {
+	_, err := d.pool.Exec(ctx, `
+		UPDATE alerts SET object_name = $2 WHERE id = $1
+	`, alertID, objectName)
+	return err
+}
+
 // CreateAlert creates a new alert
 func (d *Datastore) CreateAlert(ctx context.Context, alert *Alert) error {
 	return d.pool.QueryRow(ctx, `

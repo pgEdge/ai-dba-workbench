@@ -42,10 +42,11 @@ func MetricIsPerDatabase(metricName string) bool {
 // MetricIsPerDatabase. The alerter uses it to retire an alert that names
 // a database on such a metric, which no latest value can ever match:
 // pg_stat_statements.slow_query_count was reported per database until
-// GitHub issue #640 made it server-wide.
+// GitHub issue #640 made it server-wide. A scanWithObject metric is
+// server-wide too: its values name an object but no database.
 func MetricIsServerWide(metricName string) bool {
 	cfg, ok := metricRegistry[metricName]
-	return ok && cfg.scan == scanBasic
+	return ok && (cfg.scan == scanBasic || cfg.scan == scanWithObject)
 }
 
 // BaselineSupportedMetrics returns the sorted names of every registry

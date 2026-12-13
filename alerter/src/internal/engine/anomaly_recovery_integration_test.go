@@ -34,7 +34,7 @@ const (
 
 	selectRecoveryEngineAlertSQL = `
         SELECT status, cleared_at IS NOT NULL, severity,
-               metric_value, anomaly_score, last_updated IS NOT NULL
+               metric_value, anomaly_score, last_updated IS NOT NULL, description
         FROM alerts WHERE id = $1
     `
 
@@ -96,6 +96,7 @@ type recoveryAlertState struct {
 	metricValue    *float64
 	anomalyScore   *float64
 	hasLastUpdated bool
+	description    string
 }
 
 // recoveryEnv is the integration environment for the recovery tests.
@@ -197,7 +198,7 @@ func (env *recoveryEnv) alert(t *testing.T, id int64) recoveryAlertState {
 	t.Helper()
 	var s recoveryAlertState
 	if err := env.pool.QueryRow(context.Background(), selectRecoveryEngineAlertSQL, id).Scan(
-		&s.status, &s.cleared, &s.severity, &s.metricValue, &s.anomalyScore, &s.hasLastUpdated); err != nil {
+		&s.status, &s.cleared, &s.severity, &s.metricValue, &s.anomalyScore, &s.hasLastUpdated, &s.description); err != nil {
 		t.Fatalf("failed to read alert %d: %v", id, err)
 	}
 	return s
@@ -345,6 +346,9 @@ func TestAnomalyRecoveryOutOfBandResetsAndRefreshes(t *testing.T) {
 	if !got.hasLastUpdated {
 		t.Error("expected last_updated to be set")
 	}
+	if want := anomalyAlertDescription(tierSkipMetric, criticalValue, 13); got.description != want {
+		t.Errorf("description = %q, want %q", got.description, want)
+	}
 	if streak := env.engine.anomalyStreak(id); streak != 0 {
 		t.Errorf("streak after out-of-band sample = %d, want 0", streak)
 	}
@@ -357,6 +361,9 @@ func TestAnomalyRecoveryOutOfBandResetsAndRefreshes(t *testing.T) {
 	}
 	if got.metricValue == nil || *got.metricValue != infoValue {
 		t.Errorf("metric_value = %v, want %v", got.metricValue, infoValue)
+	}
+	if want := anomalyAlertDescription(tierSkipMetric, infoValue, 4); got.description != want {
+		t.Errorf("description = %q, want %q", got.description, want)
 	}
 
 	// Two in-band samples are not enough after the reset; a third is.
@@ -725,8 +732,9 @@ func TestRecoverAnomalyAlertsDirect(t *testing.T) {
 		if got.metricValue != nil || got.severity != "warning" {
 			t.Errorf("acknowledged alert refreshed: %+v", got)
 		}
-		if a := pass2.alerts[newAnomalyAlertKey(metric, env.connID, &db)][0]; a.Severity != "warning" {
-			t.Errorf("in-memory severity = %s, want warning", a.Severity)
+		if a := pass2.alerts[newAnomalyAlertKey(metric, env.connID, &db)][0]; a.Severity != "warning" ||
+			a.Description != "seeded" {
+			t.Errorf("in-memory alert changed: severity %s, description %q", a.Severity, a.Description)
 		}
 	})
 

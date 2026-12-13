@@ -186,7 +186,11 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
+		// CurvePreferences is left nil on purpose: Go 1.24 and later then
+		// offer the hybrid post-quantum X25519MLKEM768 key exchange first.
+		// Do not pin a curve list here: it would replace Go's default and
+		// any post-quantum key exchanges later releases add to it.
 	}
 
 	// Load certificate chain if provided

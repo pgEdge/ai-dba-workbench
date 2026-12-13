@@ -127,6 +127,9 @@ func TestAlertQueriesReturnErrorOnClosedPool(t *testing.T) {
 	if err := ds.UpdateAlertValues(ctx, 1, 1, 1, ">", "warning"); err == nil {
 		t.Errorf("UpdateAlertValues should error on closed pool")
 	}
+	if err := ds.UpdateAlertObjectName(ctx, 1, nil); err == nil {
+		t.Errorf("UpdateAlertObjectName should error on closed pool")
+	}
 	a := &Alert{AlertType: "threshold", ConnectionID: 1, Severity: "warning", Title: "t", Description: "d", Status: "active", TriggeredAt: time.Now()}
 	if err := ds.CreateAlert(ctx, a); err == nil {
 		t.Errorf("CreateAlert should error on closed pool")

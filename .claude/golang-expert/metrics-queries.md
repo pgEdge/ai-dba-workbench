@@ -1906,7 +1906,7 @@ conventions from that change hold across both:
   runs once per `calculateBaselines` cycle, binding
   `BaselineSupportedMetrics()` as a `text[]` and deleting
   `metric_name <> ALL($1)`, so rows the old fallback wrote disappear.
-  `TestAuditC7HistoricalSQLCoverage` pins by name the fourteen registry
+  `TestAuditC7HistoricalSQLCoverage` pins by name the sixteen registry
   entries that have no historical query, and any entry gaining one must
   be removed from that list. All are excluded on purpose, with the
   reason for most in the Supported Metrics section of
@@ -1915,7 +1915,8 @@ conventions from that change hold across both:
   decision, not a gap to fill.
   `pg_settings.max_connections` (a configuration value that exists for
   the `high_max_connections` threshold rule), the three
-  `pg_settings.tls_*` flags and `pg_replication_slots.inactive_count` (a
+  `pg_settings.tls_*` flags, the two `pg_stat_connection_security.*_count`
+  session counts (#985) and `pg_replication_slots.inactive_count` (a
   presence count that is almost always zero) are also pinned by
   `baseline_exclusions_integration_test.go` (#576).
 
@@ -2181,7 +2182,10 @@ database, and every scored value on a covered series goes through
 `recoverAnomalyAlerts` before `recordAnomalyCandidate`:
 
 - out of band: `RefreshAnomalyAlert` writes `metric_value`,
-  `anomaly_score`, `last_updated` and an escalate-only severity
+  `anomaly_score`, `last_updated`, the description (rebuilt by
+  `anomalyAlertDescription`, which `createAnomalyAlert` shares, since
+  the client shows only the description for an anomaly alert; #958)
+  and an escalate-only severity
   (`escalatedSeverity` over `anomalySeverity`, the helper
   `createAnomalyAlert` also uses), with no notification;
 - in band: the streak (`anomalyStreak{count, lastSample}`) advances
@@ -2235,7 +2239,8 @@ notification, and the description prefixed with
 `unreachableAnomalyDescriptionPrefix` (not re-prefixed on a retry).
 `anomaly_recovery_absent_integration_test.go` covers both. Since #640
 the reason also covers the opposite mismatch,
-`database.MetricIsServerWide` (registered and `scanBasic`; not simply
+`database.MetricIsServerWide` (registered and `scanBasic` or
+`scanWithObject`; not simply
 `!MetricIsPerDatabase`, which is true for unregistered names) with an
 alert that names a database. The threshold cleaner has the same case:
 `checkAlertResolved` sends such an alert to `retireDatabaseScopedAlert`
@@ -2806,6 +2811,12 @@ ordered by `collected_at DESC`, and is `LEFT JOIN`ed on all three of
 statement's most recent sample in the window) to fill the `client_addr`
 (via `clientAddrLabelExpr`, the repo's convention for rendering `inet`),
 `client_hostname` and `client_observed_at` columns of `TopQueryRow`.
+It reads only rows with `backend_type IN ('client backend', 'walsender')`
+(issue #956): a parallel worker carries its leader's `query_id`, `datid`
+and `usesysid` but a NULL `client_addr`, so reading it would label a TCP
+client `local`, whereas a logical walsender runs SQL with the
+subscriber's real address. `connectionGroupsQueryHead` counts client
+backends only, deliberately narrower.
 
 The three-way key is not optional. `pg_stat_statements` is keyed on
 `(userid, dbid, queryid, toplevel)`, so one `queryid` can appear once per
@@ -3090,6 +3101,44 @@ picks one copy per collection. A `database_name` filter that a caller
 asks for explicitly is a filter on the stored name, not attribution, so
 keep it, applied to the copy kept (see `sampleSource` and
 `latestStatementSource`).
+
+## Observed Session Encryption Counts (alerter, #985)
+
+- `pg_stat_connection_security.tls_below_13_count` and
+  `.unencrypted_network_count` share `connectionSecuritySQL` in
+  `metric_registry.go` and use the `scanWithObject` scan type
+  (`connection_id, object_name, value, collected_at`, no database;
+  `object_name` NULL when the value is 0). Per connection they evaluate
+  one security snapshot (15 minute cutoff, the probe runs every 300
+  seconds): the newest one no later than the connection's newest
+  `pg_stat_activity` sample in the same window (`act_latest`, `latest`).
+  A row, 0 when clean, comes for every such connection, so
+  `clearWhenAbsent` stays false. A connection whose snapshots all postdate
+  its newest activity sample emits no row (activity probe stopped: alert
+  held open, `metric_staleness` explains); do not fall back to evaluating
+  the newest snapshot unmatched, which reports 0 unencrypted sessions and
+  clears true alerts.
+- The security probe stores pid only, so identity comes from
+  `metrics.pg_stat_activity` on `(connection_id, pid)`, accepting only a
+  row with `collected_at >=` the snapshot and `backend_start <=` it (a
+  later sight of a backend already started at the snapshot proves it held
+  the pid; an earlier sample does not, since the pid may have been reused
+  in between). The earliest such row wins. The address is
+  `split_part(client_addr::text, '/', 1)`, for ColdFront.
+- TLS versions are an explicit list (`SSLv2` to `TLSv1.2`), never
+  `<> 'TLSv1.3'`. The unencrypted count needs a matched activity row,
+  `backend_type IN ('client backend', 'walsender')`, a non-NULL,
+  non-loopback address and `gss_encrypted` not true. The TLS count needs
+  no match (unmatched sessions are named `pid N`).
+- `object_name` lists up to five distinct identities in sorted order,
+  then `, +N more`, built with `MAX(CASE WHEN rn = k ...)` rather than an
+  ordered `string_agg`. Because it summarises sessions, the registry's
+  `refreshObjectName` makes `triggerThresholdAlert` rewrite an open
+  alert's `object_name` through `UpdateAlertObjectName`
+  (`MetricRefreshesObjectName`); every other metric keeps the object the
+  alert was raised with. Behaviour is pinned in
+  `connection_security_metrics_integration_test.go` and
+  `engine/thresholds_object_name_test.go`.
 
 ## Related Issues
 

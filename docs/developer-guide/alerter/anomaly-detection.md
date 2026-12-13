@@ -116,8 +116,8 @@ one onto the matching registry entry when the package initialises.
 The `SupportsBaselines` helper in the `database` package makes
 that check, and both the
 baseline calculator and the detector skip any rule whose metric
-fails the check. Of the 34 registry metrics, 20 carry a historical
-query and 14 do not. Each historical query computes the same
+fails the check. Of the 36 registry metrics, 20 carry a historical
+query and 16 do not. Each historical query computes the same
 statistic as the metric's latest query, so a live value is always
 scored against a baseline of like values. GitHub issue #490 added
 historical queries for `pg_stat_replication.lag_bytes`,
@@ -159,6 +159,11 @@ are therefore never baselined or scored:
   `pg_settings.tls_hybrid_kex_needs_upgrade`: each is a 0 or 1 flag
   derived from configuration values, and exists for the matching
   TLS post-quantum threshold rule (GitHub issue #950).
+- `pg_stat_connection_security.tls_below_13_count` and
+  `pg_stat_connection_security.unencrypted_network_count`: each is a
+  presence count of offending sessions, almost always zero, and
+  exists for the matching session encryption threshold rule (GitHub
+  issue #985).
 - `pg_stat_all_tables.dead_tuple_percent`: it is reported per
   table, which `metric_baselines` cannot store, it only emits rows
   above the dead tuple floors, and it is a sawtooth that vacuum
@@ -941,8 +946,10 @@ recovery only and never produces a new candidate. Each scored value
 has one of the following effects on the alerts for its series:
 
 - a value outside the sensitivity band refreshes the alert's
-  `metric_value`, `anomaly_score` and `last_updated` columns, and
-  raises the severity when the new z-score warrants a higher one.
+  `metric_value`, `anomaly_score` and `last_updated` columns,
+  rewrites the description so that it quotes the new value and
+  z-score, and raises the severity when the new z-score warrants a
+  higher one.
 - a value inside the band adds one to the alert's consecutive
   in-band count, provided the sample is newer than the last one the
   count included.
@@ -969,9 +976,8 @@ counts even when the baseline is cold.
 The refresh never lowers the severity, so a smaller deviation does
 not quietly downgrade an alert raised as critical. The refresh
 discards a cached AI analysis when the metric value changes, as the
-threshold path does, but leaves the title and description alone, so
-the description still reports the values at which the alert fired.
-A refresh sends no notification.
+threshold path does, and leaves the title alone. A refresh sends no
+notification.
 
 The alerter holds an alert open on a pass in which the metric or
 the connection did not report a value, and keeps its count, since

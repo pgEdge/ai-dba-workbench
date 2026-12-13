@@ -66,16 +66,32 @@ server {
 
 # HTTPS configuration (uncomment and configure for production)
 # server {
-#     listen 443 ssl http2;
+#     listen 443 ssl;
+#     # The http2 directive needs nginx 1.25.1 or later; on older nginx,
+#     # drop it and use "listen 443 ssl http2;" instead.
+#     http2 on;
 #     server_name ai-dba.example.com;
 #
 #     ssl_certificate /etc/ssl/certs/ai-dba.example.com.crt;
 #     ssl_certificate_key /etc/ssl/private/ai-dba.example.com.key;
 #
-#     # Modern SSL configuration
-#     ssl_protocols TLSv1.2 TLSv1.3;
-#     ssl_ciphers HIGH:!aNULL:!MD5;
-#     ssl_prefer_server_ciphers on;
+#     # Modern TLS configuration: TLS 1.3 only. TLS 1.3 cipher suites are
+#     # all strong, so no ssl_ciphers list is needed and the client may
+#     # choose among them.
+#     ssl_protocols TLSv1.3;
+#     ssl_prefer_server_ciphers off;
+#
+#     # Hybrid post-quantum key exchange, falling back to classical
+#     # curves (including P-384) for older clients. Requires the OpenSSL
+#     # that nginx loads at runtime to be 3.5 or later, which can differ
+#     # from the version nginx was built against; omit this line on older
+#     # OpenSSL, because nginx refuses to start with an unknown group.
+#     # ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1:prime256v1;
+#
+#     add_header Strict-Transport-Security "max-age=31536000" always;
 #
 #     # ... rest of config same as HTTP block above ...
+#     # If the server's own TLS listener is enabled, change each
+#     # "proxy_pass http://localhost:8443" to https://localhost:8443; see
+#     # docs/admin-guide/upgrading-to-2.0.md.
 # }

@@ -238,7 +238,12 @@ describe('ClusterDataContext', () => {
             expect(result.current.clusterData).toBe(initial);
         });
 
-        it('updates reference when fingerprint changes', async () => {
+        it.each([
+            ['status', 'offline'],
+            // A refresh in which only alerts changed must still reach
+            // the estate status counts (issue #957).
+            ['active_alert_count', 2],
+        ])('updates reference when a server\'s %s changes', async (field, value) => {
             const { result } = renderHook(() => useClusterData(), { wrapper });
 
             await waitFor(() => {
@@ -248,7 +253,7 @@ describe('ClusterDataContext', () => {
             const initial = result.current.clusterData;
 
             const changed = JSON.parse(JSON.stringify(defaultData));
-            changed[0].clusters[0].servers[0].status = 'offline';
+            changed[0].clusters[0].servers[0][field] = value;
             mockApiGet.mockResolvedValue(changed);
 
             await act(async () => {

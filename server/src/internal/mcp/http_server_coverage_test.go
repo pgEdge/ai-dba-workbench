@@ -197,6 +197,12 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 			wantErr: "failed to parse certificate",
 		},
 		{
+			name: "undecodable certificate after the leaf is refused",
+			chainFile: writeChain("undecodable.pem", leafPEM, []byte(
+				"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n")),
+			wantErr: "failed to decode a PEM CERTIFICATE block",
+		},
+		{
 			name:      "missing file is refused",
 			chainFile: filepath.Join(dir, "absent-chain.pem"),
 			wantErr:   "failed to read certificate chain",

@@ -220,10 +220,13 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 // certificate. Every block is sent to unauthenticated clients, so other
 // block types, such as a private key in a combined PEM file, are
 // skipped, as is a copy of the leaf. A CERTIFICATE block that does not
-// parse, or a file with no CERTIFICATE blocks, is an error.
+// decode or parse, or a file with no CERTIFICATE blocks, is an error.
 func parseCertificateChain(data, leaf []byte) ([][]byte, error) {
+	// pem.Decode silently skips an envelope it cannot decode, so count
+	// the envelopes to catch one that would otherwise go missing.
+	envelopes := bytes.Count(data, []byte("-----BEGIN CERTIFICATE-----"))
 	var chain [][]byte
-	found := false
+	found := 0
 	for {
 		block, rest := pem.Decode(data)
 		if block == nil {
@@ -233,7 +236,7 @@ func parseCertificateChain(data, leaf []byte) ([][]byte, error) {
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		found = true
+		found++
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return nil, fmt.Errorf("failed to parse certificate: %w", err)
 		}
@@ -242,7 +245,10 @@ func parseCertificateChain(data, leaf []byte) ([][]byte, error) {
 		}
 		chain = append(chain, block.Bytes)
 	}
-	if !found {
+	if found != envelopes {
+		return nil, errors.New("failed to decode a PEM CERTIFICATE block")
+	}
+	if found == 0 {
 		return nil, errors.New("no PEM CERTIFICATE blocks found")
 	}
 	return chain, nil

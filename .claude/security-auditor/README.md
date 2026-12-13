@@ -241,6 +241,12 @@ moved.
   pgx applies `connect_timeout` per resolved address, so the collector
   wraps its lookup in `firstAddressOnly` and dials one address;
   removing that reopens the timing gap for multi-address hosts.
+  pgx also looks the name up once per attempt, and `sslmode=prefer`
+  (an unset `sslmode`) makes two, so a rotating DNS answer could put
+  them on different addresses, each with its own `connect_timeout`;
+  the pool's `BeforeConnect` installs `resolveOnce` so every attempt
+  of one connect reuses the first answer. Removing it reopens the gap
+  for round-robin names.
   `SetConnectionError` must not stamp `updated_at`: `query_datastore`
   returns that column, and the time of each failure tells a refusal
   from a timeout. On the server, the issue #850 rule above covers the

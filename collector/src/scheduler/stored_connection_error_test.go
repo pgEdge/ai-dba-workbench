@@ -633,6 +633,92 @@ func TestScheduleFailedConnect(t *testing.T) {
 	})
 }
 
+// TestExecuteProbeForConnection_CancelsHeldFailure checks how a probe
+// run treats a failed-connect write still waiting on its timer: a probe
+// that connects and executes on the server cancels it, since the server
+// can be reached after all, whilst a probe skipped before it could
+// connect (here because its context ended whilst it waited for a
+// per-server slot) leaves it waiting, since the skip says nothing about
+// whether the server can be reached.
+func TestExecuteProbeForConnection_CancelsHeldFailure(t *testing.T) {
+	f := setupIntegration(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newHeld := func(t *testing.T, maxConns int) (*ProbeScheduler, *fakeTimers) {
+		t.Helper()
+		pm := database.NewMonitoredConnectionPoolManager(maxConns, 5)
+		t.Cleanup(func() { _ = pm.Close() })
+		ps := NewProbeScheduler(f.ds, pm, schedulerConfig{
+			datastoreMaxWait:    5,
+			monitoredMaxWait:    5,
+			maxConcurrentProbes: 1,
+			maxProbesPerConn:    1,
+		}, testServerSecret)
+		t.Cleanup(ps.Stop)
+		ps.failedConnectFloor = 10 * time.Second
+		ps.now = func() time.Time { return start }
+		timers := &fakeTimers{}
+		ps.afterFunc = timers.afterFunc
+		return ps, timers
+	}
+	reachable := func(t *testing.T, name string) database.MonitoredConnection {
+		t.Helper()
+		return database.MonitoredConnection{
+			ID:           seedTestConnection(t, f, fmt.Sprintf("%s-%d", name, time.Now().UnixNano())),
+			Name:         name,
+			Host:         "127.0.0.1",
+			Port:         5432,
+			DatabaseName: "postgres",
+			Username:     "postgres",
+			SSLMode:      sql.NullString{String: "disable", Valid: true},
+			UpdatedAt:    time.Now(),
+		}
+	}
+
+	t.Run("a probe that executes cancels the write", func(t *testing.T) {
+		ps, timers := newHeld(t, 1)
+		conn := reachable(t, "cancel-held")
+		ps.scheduleFailedConnect(conn.ID, start, database.StoredConnectionError)
+
+		probe := &outcomeProbe{
+			probeName:   fmt.Sprintf("cancel-held-%d", time.Now().UnixNano()),
+			emptyResult: true,
+		}
+		ps.executeProbeForConnection(context.Background(), probe, conn)
+
+		if got := timers.all(); len(got) != 1 || !got[0].stopped {
+			t.Errorf("deferred writes = %+v, want one, stopped", got)
+		}
+		ps.pendingFailuresMutex.Lock()
+		_, waiting := ps.pendingFailures[conn.ID]
+		ps.pendingFailuresMutex.Unlock()
+		if waiting {
+			t.Error("the write is still pending after a probe executed")
+		}
+	})
+
+	t.Run("a probe that did not run leaves the write", func(t *testing.T) {
+		// No per-server slot is ever free, and the context has ended,
+		// so the probe gives up waiting for one without connecting.
+		ps, timers := newHeld(t, 0)
+		conn := reachable(t, "keep-held")
+		ps.scheduleFailedConnect(conn.ID, start, database.StoredConnectionError)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ps.executeProbeForConnection(ctx, &failingProbe{}, conn)
+
+		if got := timers.all(); len(got) != 1 || got[0].stopped {
+			t.Errorf("deferred writes = %+v, want one, still running", got)
+		}
+		ps.pendingFailuresMutex.Lock()
+		_, waiting := ps.pendingFailures[conn.ID]
+		ps.pendingFailuresMutex.Unlock()
+		if !waiting {
+			t.Error("a skipped probe dropped the pending write")
+		}
+	})
+}
+
 // TestStoreConnectionError_WriteFailure checks that a failed write of
 // the error, or of its clearing, is logged rather than fatal: an ID
 // beyond the int4 range of connections.id cannot be sent, so both

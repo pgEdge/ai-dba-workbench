@@ -94,10 +94,15 @@ stored at the same time. pgx resolves the host before its
 `scheduleFailedConnect` defers the write to a per-connection timer
 (`ps.afterFunc`, tracked in `ps.wg`, one per connection in
 `ps.pendingFailures`), so the probe releases its slots at once; only a
-probe that executed (`executed`) cancels it, and `Stop` drops them. The
+probe that executed (`executed`) cancels it
+(`TestExecuteProbeForConnection_CancelsHeldFailure` pins the call and
+its gate), and `Stop` drops them. The
 floor holds only because `firstAddressOnly` in `monitored_pool.go`
 truncates the lookup to one address (pgx gives each address its own
-`connect_timeout`). The integration TestMain records the production
+`connect_timeout`) and the pool's `BeforeConnect` wraps each connect's
+lookup in `resolveOnce`, so the TLS and plain-text attempts of
+`sslmode=prefer` dial the same address even when the name's records
+rotate. The integration TestMain records the production
 floor in `productionFailedConnectFloor`, then sets
 `defaultFailedConnectFloor = 0`; tests inject `ps.now` and a
 `fakeTimers.afterFunc` rather than waiting.

@@ -578,7 +578,14 @@ driver applies `connect_timeout` to each address a
 host name resolves to, so the collector keeps only
 the first permitted address; a host whose first
 address does not answer needs its `hostaddr` set to
-the address to use.
+the address to use. The driver also looks the name
+up again for each attempt a connect makes, and the
+default `sslmode` of `prefer` makes two (one with
+TLS, one without), so the collector resolves the
+name once per connect and gives every attempt that
+address; otherwise a name whose records rotate could
+send the two attempts to different addresses, each
+with its own timeout.
 
 ### Execution Errors
 

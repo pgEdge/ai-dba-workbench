@@ -17,6 +17,7 @@ import (
 	"hash/fnv"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -770,6 +771,19 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 	config.ConnConfig.LookupFunc = firstAddressOnly(hostvalidation.GuardedLookup(
 		hostvalidation.CheckAlwaysBlocked, config.ConnConfig.LookupFunc))
 
+	// pgx looks the host up once for each of its attempts, and
+	// sslmode=prefer (what an unset sslmode becomes) makes two: TLS,
+	// then plain text. A name whose records rotate could give the two
+	// attempts different addresses, and pgx starts connect_timeout
+	// afresh when the address changes, so give every connect its own
+	// lookup that resolves each host name once (see resolveOnce).
+	// pgxpool hands BeforeConnect a copy of the config for that connect
+	// alone, so wrapping its LookupFunc leaves the pool's own untouched.
+	config.BeforeConnect = func(_ context.Context, connConfig *pgx.ConnConfig) error {
+		connConfig.LookupFunc = resolveOnce(connConfig.LookupFunc)
+		return nil
+	}
+
 	// Set max connection lifetime (use maxIdleSeconds as max conn lifetime)
 	// pgxpool will close connections that have been idle for this duration
 	if maxIdleSeconds > 0 {
@@ -798,6 +812,38 @@ func firstAddressOnly(lookup pgconn.LookupFunc) pgconn.LookupFunc {
 			addrs = addrs[:1]
 		}
 		return addrs, nil
+	}
+}
+
+// resolveOnce returns a lookup that calls lookup once for each host
+// name and repeats that answer, or error, for every later call with the
+// same name. pgx (v5.12.0) calls LookupFunc once for the primary config
+// and once for each fallback, and starts a new connect_timeout whenever
+// the next attempt's address differs from the last one, so if the name's
+// records rotate between those calls, a sslmode=prefer connect to a
+// filtered address would take twice MonitoredConnectTimeout to fail
+// whilst a refused one fails at once, telling the two apart however the
+// scheduler holds the stored error. Repeating the first answer keeps
+// every attempt of one connect on the same address under one timeout.
+// The result is meant to serve a single connect: monitoredPoolConfig
+// installs a fresh one from BeforeConnect, so each new connection
+// resolves the name again.
+func resolveOnce(lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	type answer struct {
+		addrs []string
+		err   error
+	}
+	var mu sync.Mutex
+	answers := make(map[string]answer)
+	return func(ctx context.Context, host string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if a, ok := answers[host]; ok {
+			return slices.Clone(a.addrs), a.err
+		}
+		addrs, err := lookup(ctx, host)
+		answers[host] = answer{addrs: slices.Clone(addrs), err: err}
+		return addrs, err
 	}
 }
 

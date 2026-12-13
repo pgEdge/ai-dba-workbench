@@ -13,12 +13,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/hostvalidation"
 )
 
@@ -299,5 +301,118 @@ func TestMonitoredPoolConfig_DialsFirstAddressOnly(t *testing.T) {
 	}
 	if len(addrs) != 1 {
 		t.Errorf("addrs = %v, want exactly one", addrs)
+	}
+}
+
+// TestResolveOnce checks that the lookup calls through once per host
+// name and repeats that answer, or that error, on every later call for
+// the same name, whilst another name gets its own lookup.
+func TestResolveOnce(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("lookup failed")
+	calls := map[string]int{}
+	lookup := resolveOnce(func(_ context.Context, host string) ([]string, error) {
+		calls[host]++
+		if host == "bad.example.com" {
+			return nil, lookupErr
+		}
+		// A rotating zone: each call answers with a different address.
+		return []string{fmt.Sprintf("192.0.2.%d", calls[host])}, nil
+	})
+	ctx := context.Background()
+	for range 3 {
+		addrs, err := lookup(ctx, "db.example.com")
+		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.1" {
+			t.Fatalf("db.example.com: got %v, %v, want [192.0.2.1]", addrs, err)
+		}
+		// A caller changing the slice must not change the next answer.
+		addrs[0] = "198.51.100.1"
+		if _, err := lookup(ctx, "bad.example.com"); !errors.Is(err, lookupErr) {
+			t.Fatalf("bad.example.com: err = %v, want %v", err, lookupErr)
+		}
+	}
+	if addrs, err := lookup(ctx, "other.example.com"); err != nil || addrs[0] != "192.0.2.1" {
+		t.Errorf("other.example.com: got %v, %v, want its own lookup", addrs, err)
+	}
+	for host, n := range calls {
+		if n != 1 {
+			t.Errorf("%s looked up %d times, want 1", host, n)
+		}
+	}
+}
+
+// TestMonitoredPool_PreferDialsOneAddressPerConnect checks that, under
+// sslmode=prefer, the TLS attempt and the plain-text retry of one
+// connect dial the same address even when the host name's records
+// rotate between lookups, so that the connect fails within a single
+// connect_timeout; and that the next connect resolves the name again.
+// The rotating lookup stands in for a DNS zone whose answers change on
+// every query.
+func TestMonitoredPool_PreferDialsOneAddressPerConnect(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	lookups := 0
+	rotating := func(context.Context, string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		lookups++
+		return []string{fmt.Sprintf("192.0.2.%d", lookups)}, nil
+	}
+	var dials []string
+	refused := errors.New("connection refused")
+	dial := func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials = append(dials, addr)
+		return nil, refused
+	}
+
+	// Without resolveOnce pgx looks the name up for each attempt, so the
+	// rotating lookup does give the two attempts different addresses;
+	// if it stops doing so this test no longer exercises anything.
+	raw, err := pgconn.ParseConfig("host=db.example.com port=5432 user=u dbname=d sslmode=prefer")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	raw.LookupFunc = rotating
+	raw.DialFunc = dial
+	if _, err := pgconn.ConnectConfig(context.Background(), raw); !errors.Is(err, refused) {
+		t.Fatalf("unwrapped connect: err = %v, want the refused dial", err)
+	}
+	mu.Lock()
+	if len(dials) != 2 || dials[0] == dials[1] {
+		t.Fatalf("unwrapped connect dialed %v, want two different addresses", dials)
+	}
+	dials, lookups = nil, 0
+	mu.Unlock()
+
+	cfg, err := monitoredPoolConfig("host=db.example.com port=5432 user=u dbname=d sslmode=prefer", 1, 0)
+	if err != nil {
+		t.Fatalf("monitoredPoolConfig: %v", err)
+	}
+	cfg.ConnConfig.LookupFunc = rotating
+	cfg.ConnConfig.DialFunc = dial
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer pool.Close()
+
+	for connect, want := range []string{"192.0.2.1:5432", "192.0.2.2:5432"} {
+		if err := pool.Ping(context.Background()); !errors.Is(err, refused) {
+			t.Fatalf("connect %d: err = %v, want the refused dial", connect+1, err)
+		}
+		mu.Lock()
+		got := dials
+		dials = nil
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("connect %d tried %v, want the TLS attempt and the plain-text retry", connect+1, got)
+		}
+		for _, addr := range got {
+			if addr != want {
+				t.Errorf("connect %d tried %v, want only %s", connect+1, got, want)
+			}
+		}
 	}
 }

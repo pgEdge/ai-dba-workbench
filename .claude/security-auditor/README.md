@@ -1207,6 +1207,21 @@ Do not report either best-effort event as a missing fail-closed path;
 report any *new* audited mutation that copies the pattern, or a
 federated grant that moves out of its transaction.
 
+## Alert Object Names Hold Client-Controlled Text
+
+Since #985, `alerts.object_name` for the `tls_sessions_below_1_3` and
+`unencrypted_network_sessions` rules carries `usename` and
+`application_name` from the monitored server, which any client can set.
+It is written with bound parameters, rendered only as escaped React
+text, and deliberately left out of notification payloads
+(`buildPayload`) and of the alert context built into LLM prompts.
+The LLM can still read it as a plain column through the `alerts`
+source of `query_datastore`; that is not a new exposure, since
+`application_name` already reaches the LLM through
+`metrics.pg_stat_activity`. Report any change that adds it to
+notification payloads or prompt templates without per-channel
+escaping, control-character removal and a length cap.
+
 ## Reporting
 
 Findings go in the audit report returned to the primary agent, with

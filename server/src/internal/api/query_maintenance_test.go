@@ -12,7 +12,6 @@ package api
 import (
 	"context"
 	"errors"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -138,12 +137,29 @@ func TestDescribeBudget(t *testing.T) {
 	}
 }
 
-// fakeLister returns the given snapshots one call at a time. The read
-// before the statement must take every INVALID index and the read after
-// only the settled ones, so a call with the wrong settledOnly fails.
+// fakeLister returns the given snapshots, of index names by OID, one
+// call at a time; see fakeIndexLister.
 func fakeLister(snapshots ...map[string]string) (invalidIndexLister, *int) {
+	indexes := make([]map[string]invalidIndex, len(snapshots))
+	for i, snap := range snapshots {
+		if snap == nil {
+			continue
+		}
+		indexes[i] = make(map[string]invalidIndex, len(snap))
+		for oid, name := range snap {
+			indexes[i][oid] = invalidIndex{name: name}
+		}
+	}
+	return fakeIndexLister(indexes...)
+}
+
+// fakeIndexLister returns the given snapshots one call at a time, failing
+// the call for a nil one. The read before the statement must take every
+// INVALID index and the read after only the settled ones, so a call with
+// the wrong settledOnly fails.
+func fakeIndexLister(snapshots ...map[string]invalidIndex) (invalidIndexLister, *int) {
 	calls := 0
-	return func(_ context.Context, settledOnly bool) (map[string]string, error) {
+	return func(_ context.Context, settledOnly bool) (map[string]invalidIndex, error) {
 		if settledOnly != (calls > 0) {
 			return nil, errors.New("unexpected settledOnly")
 		}
@@ -218,6 +234,33 @@ func TestReportInvalidIndexes(t *testing.T) {
 		if !strings.Contains(got.Error, "The index public.i was left INVALID while this statement ran") ||
 			!strings.Contains(got.Error, "Another session could have created one concurrently") ||
 			!strings.Contains(got.Error, "confirm that each belongs to this operation") {
+			t.Errorf("error = %q", got.Error)
+		}
+	})
+
+	t.Run("index another build could have left is not named", func(t *testing.T) {
+		t.Parallel()
+		list, _ := fakeIndexLister(map[string]invalidIndex{},
+			map[string]invalidIndex{
+				"8": {name: "public.t_ccnew", unattributable: true},
+			})
+		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
+		if got.Error != "Execution error: boom "+unattributedInvalidIndexNote {
+			t.Errorf("error = %q", got.Error)
+		}
+	})
+
+	t.Run("named and unattributable indexes together", func(t *testing.T) {
+		t.Parallel()
+		list, _ := fakeIndexLister(map[string]invalidIndex{},
+			map[string]invalidIndex{
+				"8": {name: "public.t_ccnew", unattributable: true},
+				"9": {name: "public.i"},
+			})
+		got := reportInvalidIndexes(context.Background(), cic, list, failed, 1)
+		if !strings.Contains(got.Error, "The index public.i was left INVALID") ||
+			!strings.HasSuffix(got.Error, unattributedInvalidIndexNote) ||
+			strings.Contains(got.Error, "DROP INDEX CONCURRENTLY public.t_ccnew") {
 			t.Errorf("error = %q", got.Error)
 		}
 	})
@@ -350,14 +393,28 @@ func TestExecuteQuery_MaintenanceTimeoutCancelsAndReports(t *testing.T) {
 	}
 }
 
+// invalidIndexNames returns the names of indexes, sorted.
+func invalidIndexNames(indexes map[string]invalidIndex) []string {
+	names := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		names = append(names, index.name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress reads the
 // catalog with the search_path set to the schema of a failed concurrent
 // index build, where an unqualified name could match a different index
-// once the path changes, and whilst another session's concurrent build
-// is still waiting: the failed index must come back qualified by its
-// schema, and the index still being built, INVALID until its build
-// finishes, must come back for the read taken before a statement but not
-// for the settled read taken after it.
+// once the path changes, and whilst another session's CREATE INDEX
+// CONCURRENTLY and REINDEX TABLE CONCURRENTLY are still waiting. The
+// failed index must come back qualified by its schema and, in the
+// settled read, attributable. The index still being created must come
+// back for the read taken before a statement but not for the settled
+// read taken after it, and the REINDEX's new index, whose progress row
+// names the index it replaces, must not be attributable in the settled
+// read. A role that cannot read the progress of other roles' builds
+// must get every index in its settled read marked as not attributable.
 func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 	if os.Getenv("SKIP_DB_TESTS") != "" {
 		t.Skip("Skipping database test (SKIP_DB_TESTS is set)")
@@ -373,49 +430,59 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 	}
 	defer setup.Close()
 
+	const reader = "issue955_reader"
 	if _, err := setup.Exec(ctx, `DROP SCHEMA IF EXISTS issue955_s CASCADE;
+		DROP ROLE IF EXISTS `+reader+`;
+		CREATE ROLE `+reader+` LOGIN;
 		CREATE SCHEMA issue955_s;
 		CREATE TABLE issue955_s.issue955_sdup (c int);
 		INSERT INTO issue955_s.issue955_sdup VALUES (1), (1);
-		CREATE TABLE issue955_s.issue955_busy (c int)`); err != nil {
+		CREATE TABLE issue955_s.issue955_busy (c int);
+		CREATE TABLE issue955_s.issue955_re (c int);
+		CREATE INDEX issue955_re_idx ON issue955_s.issue955_re (c)`); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
 	defer func() {
 		_, _ = setup.Exec(ctx, "DROP SCHEMA IF EXISTS issue955_s CASCADE")
+		_, _ = setup.Exec(ctx, "DROP ROLE IF EXISTS "+reader)
 	}()
 	if _, err := setup.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY `+
 		`issue955_sdup_idx ON issue955_s.issue955_sdup (c)`); err == nil {
 		t.Fatal("unique index build over duplicates succeeded")
 	}
 
-	// Hold the second build at its wait for older transactions.
+	// Hold both builds at their wait for the table's writers.
 	holder, err := setup.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = holder.Rollback(ctx) }()
-	if _, err := holder.Exec(ctx,
-		"INSERT INTO issue955_s.issue955_busy VALUES (1)"); err != nil {
+	if _, err := holder.Exec(ctx, `INSERT INTO issue955_s.issue955_busy
+		VALUES (1); INSERT INTO issue955_s.issue955_re VALUES (1)`); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	built := make(chan error, 1)
-	go func() {
-		_, err := setup.Exec(ctx, `CREATE INDEX CONCURRENTLY `+
-			`issue955_busy_idx ON issue955_s.issue955_busy (c)`)
-		built <- err
-	}()
+	built := make(chan error, 2)
+	for _, sql := range []string{
+		`CREATE INDEX CONCURRENTLY issue955_busy_idx ON issue955_s.issue955_busy (c)`,
+		`REINDEX TABLE CONCURRENTLY issue955_s.issue955_re`,
+	} {
+		go func() {
+			_, err := setup.Exec(ctx, sql)
+			built <- err
+		}()
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		var waiting bool
-		if err := setup.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+
-			`FROM pg_catalog.pg_stat_progress_create_index p `+
-			`JOIN pg_catalog.pg_index i ON i.indexrelid = p.index_relid `+
-			`WHERE p.index_relid = 'issue955_s.issue955_busy_idx'::regclass `+
-			`AND NOT i.indisvalid)`).Scan(&waiting); err == nil && waiting {
+		var waiting int
+		if err := setup.QueryRow(ctx, `SELECT count(*) `+
+			`FROM pg_catalog.pg_index i `+
+			`JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid `+
+			`WHERE c.relname IN ('issue955_busy_idx', 'issue955_re_idx_ccnew') `+
+			`AND NOT i.indisvalid`).Scan(&waiting); err == nil && waiting == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the second index build never started waiting")
+			t.Fatal("the index builds never started waiting")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -434,32 +501,86 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		t.Fatalf("set search_path: %v", err)
 	}
 
+	const (
+		failed = "issue955_s.issue955_sdup_idx"
+		busy   = "issue955_s.issue955_busy_idx"
+		ccnew  = "issue955_s.issue955_re_idx_ccnew"
+	)
 	list := listInvalidIndexes(conn.Conn().PgConn())
 	for _, settledOnly := range []bool{false, true} {
 		indexes, err := list(ctx, settledOnly)
 		if err != nil {
 			t.Fatalf("listInvalidIndexes(settledOnly=%v): %v", settledOnly, err)
 		}
-		names := slices.Collect(maps.Values(indexes))
-		if !slices.Contains(names, "issue955_s.issue955_sdup_idx") {
-			t.Errorf("settledOnly=%v: issue955_s.issue955_sdup_idx not listed: %v",
-				settledOnly, names)
+		byName := make(map[string]invalidIndex, len(indexes))
+		for _, index := range indexes {
+			byName[index.name] = index
 		}
-		if busy := slices.Contains(names, "issue955_s.issue955_busy_idx"); busy == settledOnly {
+		names := invalidIndexNames(indexes)
+		if index, ok := byName[failed]; !ok || index.unattributable {
+			t.Errorf("settledOnly=%v: %s listed=%v unattributable=%v: %v",
+				settledOnly, failed, ok, index.unattributable, names)
+		}
+		if _, listed := byName[busy]; listed == settledOnly {
 			t.Errorf("settledOnly=%v: index still being built listed=%v: %v",
-				settledOnly, busy, names)
+				settledOnly, listed, names)
+		}
+		if index, ok := byName[ccnew]; !ok || index.unattributable != settledOnly {
+			t.Errorf("settledOnly=%v: %s listed=%v unattributable=%v: %v",
+				settledOnly, ccnew, ok, index.unattributable, names)
+		}
+	}
+
+	// As a role without pg_read_all_stats, the other builds' progress
+	// rows hide their tables, so nothing in the settled read can be
+	// attributed.
+	readerCfg, err := pgxpool.ParseConfig(connStr)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	readerCfg.ConnConfig.User = reader
+	readerCfg.ConnConfig.Password = ""
+	readerPool, err := pgxpool.NewWithConfig(ctx, readerCfg)
+	if err != nil {
+		t.Fatalf("connect as %s: %v", reader, err)
+	}
+	defer readerPool.Close()
+	readerConn, err := readerPool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire as %s: %v", reader, err)
+	}
+	defer readerConn.Release()
+	indexes, err := listInvalidIndexes(readerConn.Conn().PgConn())(ctx, true)
+	if err != nil {
+		t.Fatalf("listInvalidIndexes as %s: %v", reader, err)
+	}
+	for _, name := range []string{failed, busy, ccnew} {
+		found := false
+		for _, index := range indexes {
+			if index.name == name {
+				found = true
+				if !index.unattributable {
+					t.Errorf("as %s: %s attributable", reader, name)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("as %s: %s not listed: %v", reader, name,
+				invalidIndexNames(indexes))
 		}
 	}
 
 	if err := holder.Rollback(ctx); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
-	select {
-	case err := <-built:
-		if err != nil {
-			t.Errorf("second index build: %v", err)
+	for range 2 {
+		select {
+		case err := <-built:
+			if err != nil {
+				t.Errorf("index build: %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Error("an index build did not finish")
 		}
-	case <-time.After(30 * time.Second):
-		t.Error("the second index build did not finish")
 	}
 }

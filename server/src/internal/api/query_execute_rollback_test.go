@@ -16,7 +16,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/crypto"
@@ -739,5 +741,45 @@ func TestSimpleRowValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecuteQuery_WriteAcquireFailure covers the write path when the
+// connection the pool opened cannot be acquired: the request context
+// ends just after openQueryPool connects, through the connect timing's
+// clock, which boundedConnect reads before and after the connect. The
+// timing is package state, so the test does not run in parallel.
+func TestExecuteQuery_WriteAcquireFailure(t *testing.T) {
+	h, pool, target, cleanup := newQueryExecTestHandler(t)
+	defer cleanup()
+	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads atomic.Int32
+	restore := database.SetConnectTiming(database.ConnectTiming{
+		Now: func() time.Time {
+			if reads.Add(1) == 2 {
+				cancel()
+			}
+			return time.Now()
+		},
+	})
+	defer restore()
+
+	req := withSuperuser(httptest.NewRequestWithContext(reqCtx,
+		http.MethodPost, "/api/v1/connections/1/query",
+		strings.NewReader(`{"query":"CREATE TABLE issue955_never (c int)",`+
+			`"confirmed":true}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.executeQuery(rec, req, connID)
+
+	if rec.Code != http.StatusInternalServerError ||
+		!strings.Contains(rec.Body.String(), "Failed to connect to database") {
+		t.Errorf("status %d, body %q", rec.Code, rec.Body.String())
+	}
+	if reads.Load() != 2 {
+		t.Errorf("connect timing read %d times, want 2", reads.Load())
 	}
 }

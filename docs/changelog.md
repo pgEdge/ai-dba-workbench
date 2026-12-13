@@ -276,7 +276,9 @@ project adheres to
   index left `INVALID` while it ran, with the `DROP INDEX CONCURRENTLY`
   statement that removes it, and asks you to confirm that the index
   belongs to this operation before dropping it, since another session
-  could have created one concurrently. (#955)
+  could have created one concurrently. While another index build on the
+  same table, or one your role cannot see, is still running, the error
+  gives a general warning rather than naming indexes. (#955)
 
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps

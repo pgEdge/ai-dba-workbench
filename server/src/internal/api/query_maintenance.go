@@ -138,35 +138,63 @@ func isConcurrentIndexBuild(stmt string) bool {
 		slices.Contains(words[1:], "CONCURRENTLY")
 }
 
-// invalidIndexesSQL lists the INVALID indexes in the database, keyed by
-// OID, with each name quoted and qualified by its schema, so that the
-// name can be pasted into DROP INDEX as it stands whatever search_path
-// the batch has set.
-const invalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
-	`format('%I.%I', n.nspname, c.relname) ` +
-	`FROM pg_catalog.pg_index i ` +
+// invalidIndexesFrom selects the INVALID indexes in the database, for
+// the two queries below, which key each by OID and give its name quoted
+// and qualified by its schema, so that the name can be pasted into DROP
+// INDEX as it stands whatever search_path the batch has set.
+const invalidIndexesFrom = ` FROM pg_catalog.pg_index i ` +
 	`JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid ` +
 	`JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ` +
 	`WHERE NOT i.indisvalid`
 
-// settledInvalidIndexesSQL is invalidIndexesSQL without the indexes that
-// a concurrent index build in another session is still creating, which
-// are INVALID only until that build finishes. NOT EXISTS rather than
-// NOT IN, since a role without pg_read_all_stats sees NULL in
-// index_relid for the builds of other roles.
-const settledInvalidIndexesSQL = invalidIndexesSQL + ` AND NOT EXISTS (` +
-	`SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p ` +
-	`WHERE p.index_relid = i.indexrelid)`
+// currentDatabaseBuilds selects the rows of pg_stat_progress_create_index
+// for this database, whose OIDs are the only ones comparable with the
+// catalog. A role without pg_read_all_stats still sees the database of
+// another role's build, but NULL in its relid and index_relid.
+const currentDatabaseBuilds = `SELECT 1 ` +
+	`FROM pg_catalog.pg_stat_progress_create_index p ` +
+	`WHERE p.datid = (SELECT d.oid FROM pg_catalog.pg_database d ` +
+	`WHERE d.datname = pg_catalog.current_database())`
 
-// invalidIndexLister returns the INVALID indexes in the database, as a
-// map from OID to name; with settledOnly it leaves out the indexes whose
-// builds are still in progress (see settledInvalidIndexesSQL).
-type invalidIndexLister func(ctx context.Context, settledOnly bool) (map[string]string, error)
+// invalidIndexesSQL lists every INVALID index in the database.
+const invalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
+	`format('%I.%I', n.nspname, c.relname), false` + invalidIndexesFrom
+
+// settledInvalidIndexesSQL is invalidIndexesSQL without the indexes that
+// a CREATE INDEX CONCURRENTLY in another session is still creating, which
+// are INVALID only until that build finishes. Its third column marks an
+// index that cannot be told apart from another build still running: one
+// on the same table, which covers REINDEX CONCURRENTLY, whose progress
+// row holds the OID of the index being replaced rather than of the new
+// one it is building, and any build whose progress this role cannot
+// read, since that could be on any table.
+const settledInvalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
+	`format('%I.%I', n.nspname, c.relname), ` +
+	`EXISTS (` + currentDatabaseBuilds + ` AND ` +
+	`(p.relid = i.indrelid OR p.relid IS NULL))` +
+	invalidIndexesFrom + ` AND NOT EXISTS (` + currentDatabaseBuilds +
+	` AND p.index_relid = i.indexrelid)`
+
+// invalidIndex is an INVALID index as an invalidIndexLister reports it.
+type invalidIndex struct {
+	// name is the index's name, quoted and qualified by its schema.
+	name string
+	// unattributable is set, in a settled read, when another concurrent
+	// index build that could have left the index is still running (see
+	// settledInvalidIndexesSQL).
+	unattributable bool
+}
+
+// invalidIndexLister returns the INVALID indexes in the database, keyed
+// by OID; with settledOnly it leaves out the indexes whose builds are
+// still in progress and marks those it cannot tell apart from another
+// build (see settledInvalidIndexesSQL).
+type invalidIndexLister func(ctx context.Context, settledOnly bool) (map[string]invalidIndex, error)
 
 // listInvalidIndexes returns an invalidIndexLister that reads the
 // catalog over pgConn.
 func listInvalidIndexes(pgConn *pgconn.PgConn) invalidIndexLister {
-	return func(ctx context.Context, settledOnly bool) (map[string]string, error) {
+	return func(ctx context.Context, settledOnly bool) (map[string]invalidIndex, error) {
 		sql := invalidIndexesSQL
 		if settledOnly {
 			sql = settledInvalidIndexesSQL
@@ -175,17 +203,31 @@ func listInvalidIndexes(pgConn *pgconn.PgConn) invalidIndexLister {
 		if err != nil {
 			return nil, err
 		}
-		indexes := make(map[string]string)
+		indexes := make(map[string]invalidIndex)
 		for _, result := range results {
 			for _, row := range result.Rows {
-				if len(row) == 2 {
-					indexes[string(row[0])] = string(row[1])
+				if len(row) == 3 {
+					indexes[string(row[0])] = invalidIndex{
+						name:           string(row[1]),
+						unattributable: string(row[2]) == "t",
+					}
 				}
 			}
 		}
 		return indexes, nil
 	}
 }
+
+// unattributedInvalidIndexNote is appended to the error of a failed
+// concurrent index build when an index left INVALID while it ran cannot
+// be told apart from another concurrent build that is still running, so
+// is not named.
+const unattributedInvalidIndexNote = "Another concurrent index build " +
+	"is still running, on the same table or by a role whose builds this " +
+	"check cannot see, so an INVALID index left while this statement " +
+	"ran cannot be told apart from that build's and is not named here; " +
+	"once that build has finished, look for one with \\d on the table " +
+	"and remove it with DROP INDEX CONCURRENTLY."
 
 // possibleInvalidIndexNote is appended to the error of a failed
 // concurrent index build when the catalog could not be read to see
@@ -230,8 +272,10 @@ func invalidIndexNote(names []string) string {
 // another session is still building, so that such a build failing while
 // this statement runs is not taken for one of its own; the read after
 // leaves builds still in progress out, since those are not leftovers,
-// and gets a context of its own, since the request context has expired
-// when the statement was canceled at its deadline.
+// gives a general warning rather than a name for an index it cannot
+// tell apart from another build still running, and gets a context of
+// its own, since the request context has expired when the statement was
+// canceled at its deadline.
 func reportInvalidIndexes(
 	ctx context.Context,
 	stmt string,
@@ -252,7 +296,7 @@ func reportInvalidIndexes(
 		return result
 	}
 
-	var after map[string]string
+	var after map[string]invalidIndex
 	if err == nil {
 		afterCtx, cancelAfter := context.WithTimeout(
 			context.WithoutCancel(ctx), invalidIndexCheckTimeout)
@@ -268,16 +312,24 @@ func reportInvalidIndexes(
 	}
 
 	var left []string
-	for oid, name := range after {
-		if _, existed := before[oid]; !existed {
-			left = append(left, name)
+	unattributed := false
+	for oid, index := range after {
+		if _, existed := before[oid]; existed {
+			continue
 		}
+		if index.unattributable {
+			unattributed = true
+			continue
+		}
+		left = append(left, index.name)
 	}
-	if len(left) == 0 {
-		return result
+	if len(left) > 0 {
+		slices.Sort(left)
+		result.Error += " " + invalidIndexNote(left)
 	}
-	slices.Sort(left)
-	result.Error += " " + invalidIndexNote(left)
+	if unattributed {
+		result.Error += " " + unattributedInvalidIndexNote
+	}
 	return result
 }
 

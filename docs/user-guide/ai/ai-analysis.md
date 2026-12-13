@@ -187,10 +187,14 @@ drop it.
 
 The error names only indexes that were not already `INVALID` before the
 statement started and that no other session is still building, so it does not
-list an older leftover index. If the system cannot read the catalog before or
-after the statement, the error gives a general warning in place of index names
-and `DROP INDEX` statements; inspect the table with `\d` to find any `INVALID`
-index yourself.
+list an older leftover index. The error gives a general warning in place of
+index names and `DROP INDEX` statements when the system cannot read the
+catalog before or after the statement, and when another concurrent index build
+that the system cannot tell apart from this one is still running: one on the
+same table, such as another session's `REINDEX CONCURRENTLY`, or one by a role
+whose builds your role cannot see without `pg_read_all_stats`. In either case,
+inspect the table with `\d` to find any `INVALID` index yourself, and wait for
+the other build to finish before you drop one.
 
 ### SQL Extraction
 

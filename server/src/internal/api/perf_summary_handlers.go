@@ -1781,10 +1781,14 @@ func buildTopQueriesSQL(
 	// last_client observed, and a query never caught in flight is
 	// distinguished solely by a null client_observed_at.
 	//
-	// Only client backends are read (issue #956). A parallel worker reports
-	// its leader's query_id, datid and usesysid but a NULL client_addr, so
-	// without the filter a worker sampled after its leader would label a
-	// TCP client "local". connectionGroupsQueryHead filters the same way.
+	// Only client backends and walsenders are read (issue #956). A parallel
+	// worker reports its leader's query_id, datid and usesysid but a NULL
+	// client_addr, so without the filter a worker sampled after its leader
+	// would label a TCP client "local". A logical walsender is kept: it runs
+	// SQL (a table-sync COPY, say) with the subscriber's real client_addr
+	// and a query_id that pg_stat_statements records, and no other backend
+	// type carries a client address. This is deliberately wider than
+	// connectionGroupsQueryHead, which counts client connections only.
 	//
 	// The window bound matters: pg_stat_activity has no index on datid,
 	// usesysid or query_id, so DISTINCT ON has to sort every row it reads,
@@ -1941,7 +1945,7 @@ func buildTopQueriesSQL(
               AND collected_at >= (SELECT collected_at FROM latest)
                   - INTERVAL '%s'
               AND query_id IS NOT NULL
-              AND backend_type = 'client backend'
+              AND backend_type IN ('client backend', 'walsender')
               %s
             ORDER BY query_id, datid, usesysid, collected_at DESC
         ),

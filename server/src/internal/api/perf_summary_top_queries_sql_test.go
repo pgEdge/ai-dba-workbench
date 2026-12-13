@@ -81,7 +81,7 @@ const topQueriesCTEHead = "WITH latest AS ( " +
 	"AND collected_at >= (SELECT collected_at FROM latest) " +
 	"- INTERVAL '1 hour' " +
 	"AND query_id IS NOT NULL " +
-	"AND backend_type = 'client backend'"
+	"AND backend_type IN ('client backend', 'walsender')"
 
 // topQueriesCTEBody is the part of the CTE between last_client's optional
 // queryid predicate and the sample scan's own optional filters.

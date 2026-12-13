@@ -369,6 +369,22 @@ monitored server over TLS 1.2, the `tls_sessions_below_1_3` rule therefore
 counts the collector's sessions, and may name a session by process ID alone,
 as in `pid 4242 via TLSv1.2`.
 
+If the collector connects to a monitored server without encryption, the
+`unencrypted_network_sessions` rule counts only some of the collector's
+sessions. The collector's pooled session that ran the `pg_stat_activity`
+probe has no matching row, so the rule cannot confirm it as a network client;
+the other pooled sessions are matched and counted. When the collector is the
+only unencrypted client, the alert can therefore raise and clear depending on
+which pooled session ran which probe. Set `sslmode=require` or stronger on
+each monitored connection so that the collector's own sessions are encrypted.
+
+Both rules depend on the monitoring role holding `pg_read_all_stats`, which
+the `pg_monitor` role includes. Without it, `pg_stat_ssl` omits other users'
+sessions entirely rather than masking them, so both rules read 0 however the
+server's other sessions are encrypted. A value of 0 is evidence of a clean
+server only when the monitoring role holds the privilege; see
+[Preparing Monitored Servers](../monitored-database-privileges.md).
+
 ## Replication Rules
 
 The replication category includes built-in rules that monitor Spock exception

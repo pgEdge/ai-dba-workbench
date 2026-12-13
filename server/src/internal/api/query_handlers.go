@@ -247,85 +247,13 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 	results := make([]statementResult, 0, len(statements))
 
 	if allReadOnly {
-		// Read-only path: execute inside a read-only transaction. Its
-		// control statements carry sqlmarker.Comment, so that the Top
-		// Queries panel can hide them (issue #960).
-		tx, err := database.BeginTaggedTx(ctx, pool)
+		results, err = runReadOnlyStatements(ctx, pool, statements, limit, connectionID)
 		if err != nil {
-			log.Printf("[ERROR] Failed to begin transaction for query: %v", err)
+			log.Printf("[ERROR] Failed to run read-only query (connection=%d): %v",
+				connectionID, err)
 			RespondError(w, http.StatusInternalServerError,
 				"Failed to execute query")
 			return
-		}
-
-		// Reached without a commit only when SET TRANSACTION READ ONLY
-		// failed, which aborts the transaction, or on a panic after it.
-		// End it with the tagged COMMIT rather than pgx's bare rollback
-		// (issue #960): PostgreSQL rolls an aborted transaction back
-		// and pgx reports pgx.ErrTxCommitRollback, and a read-only one
-		// has nothing to keep. It runs on the bounded, non-cancelable
-		// pkg/rollback context, since the request may be canceled.
-		committed := false
-		defer func() {
-			if !committed {
-				cleanupCtx, cancel := rollback.Context(ctx)
-				_ = tx.Commit(cleanupCtx) //nolint:errcheck // best effort, as rollback.Tx
-				cancel()
-			}
-		}()
-
-		// Enforce read-only transaction
-		_, err = tx.Exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY"))
-		if err != nil {
-			log.Printf("[ERROR] Failed to set transaction read-only: %v", err)
-			RespondError(w, http.StatusInternalServerError,
-				"Failed to execute query")
-			return
-		}
-
-		for _, stmt := range statements {
-			result := runStatement(ctx, tx, stmt, limit, connectionID)
-			result = requireUTF8(tx.Conn().PgConn(), result, connectionID)
-			results = append(results, result)
-
-			// Stop on first error
-			if result.Error != "" {
-				break
-			}
-		}
-
-		// If any statement errored, the transaction is usually aborted
-		// in PostgreSQL, and a COMMIT then rolls it back, which pgx
-		// reports as pgx.ErrTxCommitRollback. Ending it through the
-		// tagged COMMIT either way, rather than through pgx's bare
-		// rollback, keeps the statement out of Top Queries (issue
-		// #960). The transaction is read-only, so committing one whose
-		// error was not PostgreSQL's keeps only what the user's earlier
-		// statements could commit on their own. On the error path the
-		// request context is often already canceled, so that commit
-		// runs on the bounded, non-cancelable pkg/rollback context.
-		hasError := false
-		for _, r := range results {
-			if r.Error != "" {
-				hasError = true
-				break
-			}
-		}
-
-		commitCtx, cancelCommit := ctx, context.CancelFunc(func() {})
-		if hasError {
-			commitCtx, cancelCommit = rollback.Context(ctx)
-		}
-		err = tx.Commit(commitCtx)
-		cancelCommit()
-		committed = true
-		if err != nil && (!hasError || !errors.Is(err, pgx.ErrTxCommitRollback)) {
-			log.Printf("[ERROR] Failed to commit read-only transaction: %v", err)
-			if !hasError {
-				RespondError(w, http.StatusInternalServerError,
-					"Failed to execute query")
-				return
-			}
 		}
 	} else {
 		// Write path: execute each statement individually outside a
@@ -376,6 +304,80 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 	}
 
 	RespondJSON(w, http.StatusOK, resp)
+}
+
+// runReadOnlyStatements runs the query tool's statements inside one
+// read-only transaction on db, stopping at the first that fails. A
+// statement's failure is reported in its result; an error return means
+// the transaction could not be started, set read-only or, when every
+// statement succeeded, committed.
+//
+// The transaction's control statements carry sqlmarker.Comment, so that
+// the Top Queries panel can hide them (issue #960), and it always ends
+// with the tagged COMMIT rather than pgx's bare rollback. If a
+// statement failed, the transaction is usually aborted in PostgreSQL,
+// so the COMMIT rolls it back and pgx reports pgx.ErrTxCommitRollback.
+// The transaction is read-only, so committing one whose error was not
+// PostgreSQL's (the UTF-8 check, for example) keeps only what the
+// user's earlier statements could commit on their own. Any COMMIT that
+// may follow a failure (a failed statement, a failed SET TRANSACTION
+// READ ONLY, or a panic) runs on the bounded, non-cancelable
+// pkg/rollback context, since the request may already be canceled.
+func runReadOnlyStatements(
+	ctx context.Context,
+	db database.TxBeginner,
+	statements []string,
+	limit int,
+	connectionID int,
+) ([]statementResult, error) {
+	tx, err := database.BeginTaggedTx(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("begin transaction: %w", err)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			cleanupCtx, cancel := rollback.Context(ctx)
+			_ = tx.Commit(cleanupCtx) //nolint:errcheck // best effort, as rollback.Tx
+			cancel()
+		}
+	}()
+
+	if _, err := tx.Exec(ctx, sqlmarker.Tag("SET TRANSACTION READ ONLY")); err != nil {
+		return nil, fmt.Errorf("set transaction read-only: %w", err)
+	}
+
+	results := make([]statementResult, 0, len(statements))
+	hasError := false
+	for _, stmt := range statements {
+		result := runStatement(ctx, tx, stmt, limit, connectionID)
+		result = requireUTF8(tx.Conn().PgConn(), result, connectionID)
+		results = append(results, result)
+
+		// Stop on first error
+		if result.Error != "" {
+			hasError = true
+			break
+		}
+	}
+
+	commitCtx, cancelCommit := ctx, context.CancelFunc(func() {})
+	if hasError {
+		commitCtx, cancelCommit = rollback.Context(ctx)
+	}
+	err = tx.Commit(commitCtx)
+	cancelCommit()
+	committed = true
+	switch {
+	case err == nil:
+	case !hasError:
+		return nil, fmt.Errorf("commit read-only transaction: %w", err)
+	case !errors.Is(err, pgx.ErrTxCommitRollback):
+		log.Printf("[ERROR] Failed to end read-only transaction "+
+			"after a failed statement (connection=%d): %v", connectionID, err)
+	}
+	return results, nil
 }
 
 // stripLeadingComments removes leading whitespace and SQL comments from

@@ -153,6 +153,20 @@ including a failed `SET TRANSACTION READ ONLY`, because pgx's
 whatever its text, and keeps the first text seen; `BEGIN READ ONLY`
 differs from `BEGIN`. Those three rows are hidden only where the
 Workbench's tagged form was recorded first for that role and database.
+That applies from PostgreSQL 16, which jumbles utility statements by
+parse tree and normalises `EXPLAIN` constants. PostgreSQL 15 and older
+hash a utility statement's text, so `begin`, `BEGIN` and the tagged
+`BEGIN` are three rows (measured on 15): the tagged forms always hide,
+and a user's `EXPLAIN` never folds into the Workbench's entry.
+
+The server also tags `DISCARD ALL` (`discardAllSQL` in
+`server/src/internal/database/session_reset.go`, run when a monitored
+pool takes a connection back), `listDatabasesQuery` in
+`connection_queries.go`, and `systemInfoQuery` in
+`server/src/internal/resources/pg_system_info.go`.
+
+The filter matches on text: any statement containing `Marker` anywhere
+is hidden, a user's included. The user guide says so.
 
 ## Still Untagged
 
@@ -160,6 +174,10 @@ These classes of Workbench traffic remain untagged and therefore still
 appear in the Top Queries panel with the toggle on; do not describe the
 tagging as complete:
 
+- The `deallocate all` that pgx's `DeallocateAll` sends in the
+  server's `resetSessionOnRelease`, after the tagged `DISCARD ALL`, each
+  time a monitored pool takes a connection back. pgx hard-codes its
+  text, and it is still needed to clear pgx's statement caches.
 - The collector's transaction control statements: pgx's `Begin` and
   `Commit` send a bare `begin` and `commit`, which recur on every
   datastore write (over 200 calls each in a 150-second run at 10-second

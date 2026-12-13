@@ -62,9 +62,10 @@ A caller that drives a connection over the simple query protocol has
 no `pgx.Tx` and no `Rollback` method, only a raw `*pgconn.PgConn`, so
 it unwinds with `rollback.Simple(ctx, exec)`: `exec` is a
 `func(context.Context, string) error` that issues the statement, and
-`Simple` calls it with `"ROLLBACK"` on `rollback.Context(ctx)`. The
-statement text stays inside `pkg/rollback` so that `Scan` still sees
-every rollback in the tree going through the package. `rollbackSimple`
+`Simple` calls it with `sqlmarker.Tag("ROLLBACK")` on
+`rollback.Context(ctx)`. The statement text stays inside `pkg/rollback`
+so that every other rollback in the tree has to go through the
+package. `rollbackSimple`
 in `server/src/internal/api/query_handlers.go`, added for issue #530,
 is the only user; it wraps `pgConn.Exec(ctx, sql).Close()`.
 
@@ -125,6 +126,16 @@ concatenation whose leftmost operand is a literal) starts with
 therefore not matched, and neither is a call that passes the statement
 through a variable, which is how `rollback.Simple`'s injected executor
 issues it.
+
+`Scan` cannot see rollbacks that do not look like one. The rollback-only
+transactions from `database.BeginRollbackOnlyTx` roll back through
+`tx.Commit`, whose commit query is the tagged `ROLLBACK`, and that
+statement lives in the `database.TaggedRollback` variable; neither
+shape matches. Those paths are covered by
+`TestTaggedTransactionControl` and `TestEndRollbackOnlyTxTwice` in
+`server/src/internal/database/tagged_tx_integration_test.go` instead,
+and by `server/src/internal/api/query_tagged_tx_test.go` for the query
+tool's Run and Validate setup failures.
 
 Each module runs the scanner over its own root in a test named
 `TestNoDirectRollbacksInModule`, so the check runs under whichever

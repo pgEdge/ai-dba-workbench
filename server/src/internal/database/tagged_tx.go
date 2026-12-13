@@ -27,9 +27,10 @@ import (
 // (GitHub issue #960). pgx would otherwise send a bare begin, commit
 // and rollback, indistinguishable from the user's own.
 //
-// Note that pg_stat_statements gives every BEGIN, every COMMIT and every
-// ROLLBACK run by one role in one database the same queryid, whatever
-// its text, and keeps the text it saw first; see sqlmarker.Tag. These
+// Note that, from PostgreSQL 16, pg_stat_statements gives every BEGIN,
+// every COMMIT and every ROLLBACK run by one role in one database the
+// same queryid, whatever its text, and keeps the text it saw first; see
+// sqlmarker.Tag. These
 // rows are therefore hidden only where the Workbench's own statement
 // was the first of its kind for the role, which is the usual case when
 // the Workbench connects with a role of its own.

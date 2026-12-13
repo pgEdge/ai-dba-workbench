@@ -27,7 +27,8 @@
 // capability checks, whose result shape WrapQuery would change. The
 // server tags the transaction control, savepoint and EXPLAIN statements
 // it sends to monitored servers around the query tool's and Ask Ellie's
-// work, but not the statements it runs there on the user's behalf.
+// work, and its fixed session reset, database list and version queries,
+// but not the statements it runs there on the user's behalf.
 package sqlmarker
 
 import "strings"

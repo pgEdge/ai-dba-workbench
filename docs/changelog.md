@@ -232,17 +232,23 @@ project adheres to
   `SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, the
   savepoint statements, and the `EXPLAIN` commands behind the Query
   Plan panel, query validation and Ellie's `execute_explain` and
-  `test_query` tools. These now carry the same marker as the
+  `test_query` tools, along with the `DISCARD ALL` that resets each
+  pooled connection, the database list and the version query behind
+  Ellie's system information. These now carry the same marker as the
   collector's statements. The statements that Run and Ellie execute on
-  the user's behalf stay visible. `pg_stat_statements` counts every
-  `BEGIN`, `COMMIT` and `ROLLBACK` run by one role in one database as
-  a single entry and keeps the text it saw first, so those three are
-  hidden only where the Workbench's tagged statement was the first of
-  its kind for that role and database, which is the usual case when
-  the Workbench connects with a role of its own. The same rule applies
-  to `EXPLAIN`: a user's `EXPLAIN` that matches one the Workbench
-  recorded first for that role and database, apart from its constants,
-  is counted in the Workbench's hidden entry. As with the earlier
+  the user's behalf stay visible, as does the `deallocate all` whose
+  text the database driver fixes. On PostgreSQL 16 and later,
+  `pg_stat_statements` counts every `BEGIN`, `COMMIT` and `ROLLBACK`
+  run by one role in one database as a single entry and keeps the text
+  it saw first, so those three are hidden only where the Workbench's
+  tagged statement was the first of its kind for that role and
+  database, which is the usual case when the Workbench connects with a
+  role of its own. The same rule applies to `EXPLAIN`: a user's
+  `EXPLAIN` that matches one the Workbench recorded first for that
+  role and database, apart from its constants, is counted in the
+  Workbench's hidden entry. PostgreSQL 15 and earlier versions keep
+  each text as an entry of its own, so there the Workbench's
+  statements are always hidden and the user's never are. As with the earlier
   marker, entries already in the view keep their untagged text until
   the statistics for the Workbench's connection role are reset on the
   monitored instance, as the Server dashboard guide describes; avoid

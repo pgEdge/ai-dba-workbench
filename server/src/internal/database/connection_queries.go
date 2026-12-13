@@ -30,6 +30,7 @@ import (
 	"github.com/pgedge/ai-workbench/pkg/crypto"
 	"github.com/pgedge/ai-workbench/pkg/hostvalidation"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/config"
 )
 
@@ -1112,8 +1113,10 @@ func (d *Datastore) ListDatabases(ctx context.Context, connectionID int) ([]Data
 // listDatabasesQuery lists the databases a user can connect to. When a
 // database is dropped part way through, pg_database_size returns NULL for
 // it while the drop is still in progress, or raises invalid_catalog_name
-// once the drop has committed; queryDatabases handles both.
-const listDatabasesQuery = `
+// once the drop has committed; queryDatabases handles both. It carries
+// sqlmarker.Comment so that the Top Queries panel can hide it (issue
+// #960).
+var listDatabasesQuery = sqlmarker.Tag(`
         SELECT
             d.datname AS name,
             pg_catalog.pg_get_userbyid(d.datdba) AS owner,
@@ -1123,7 +1126,7 @@ const listDatabasesQuery = `
         WHERE d.datallowconn = true
           AND d.datname NOT IN ('template0', 'template1')
         ORDER BY d.datname
-    `
+    `)
 
 // listDatabasesAttempts bounds how many times queryDatabases runs the
 // query when a database disappears between the catalog scan and the size

@@ -43,14 +43,16 @@ type Compactor struct {
 
 // NewCompactor creates a new compactor with the given configuration.
 func NewCompactor(req CompactRequest) *Compactor {
-	// Set defaults
+	// Set defaults. A negative value is treated as unset, so a caller
+	// that bypasses HandleCompact's validation cannot give Compact a
+	// recent window that slices past the end of the messages.
 	maxTokens := req.MaxTokens
-	if maxTokens == 0 {
+	if maxTokens <= 0 {
 		maxTokens = DefaultMaxTokens
 	}
 
 	recentWindow := req.RecentWindow
-	if recentWindow == 0 {
+	if recentWindow <= 0 {
 		recentWindow = DefaultRecentWindow
 	}
 
@@ -113,8 +115,10 @@ func (c *Compactor) Compact(ctx context.Context, messages []Message) CompactResp
 
 	// If already within limits or no messages, no compaction needed.
 	// "< 1" rather than "== 0": gosec G602 only treats the former as a
-	// lower bound, and flags messages[0] below otherwise.
-	if len(messages) < 1 || len(messages) <= c.recentWindow+1 || originalTokens <= c.maxTokens {
+	// lower bound, and flags messages[0] below otherwise. The window test
+	// is written as len-1 <= window rather than len <= window+1 so that a
+	// recent window of math.MaxInt cannot overflow and force compaction.
+	if len(messages) < 1 || len(messages)-1 <= c.recentWindow || originalTokens <= c.maxTokens {
 		result := CompactResponse{
 			Messages:      messages,
 			TokenEstimate: originalTokens,
@@ -132,7 +136,7 @@ func (c *Compactor) Compact(ctx context.Context, messages []Message) CompactResp
 	}
 
 	// Always keep first message (original context)
-	// At this point, len(messages) > recentWindow+1 >= 2, so index 0 is safe
+	// At this point, len(messages)-1 > recentWindow >= 1, so index 0 is safe
 	anchors := []Message{messages[0]}
 
 	// Calculate recent window start, ensuring we don't break tool_use/tool_result pairs

@@ -21,6 +21,7 @@ import {
     validateCustomWindow,
     type CustomWindowError,
 } from '../../utils/timelineRange';
+import { getPickerDateTimeFormat } from '../../utils/pickerLocale';
 import {
     CUSTOM_RANGE_ACTIONS_SX,
     CUSTOM_RANGE_POPOVER_SX,
@@ -52,6 +53,12 @@ const toDayjs = (iso?: string): Dayjs | null => {
     const parsed = dayjs(iso);
     return parsed.isValid() ? parsed : null;
 };
+
+/**
+ * Field format and clock style taken from the browser locale, since the
+ * pickers' dayjs adapter would otherwise always use the US format.
+ */
+const PICKER_FORMAT = getPickerDateTimeFormat();
 
 /** Why the entered window cannot be applied; null when it can. */
 type WindowProblem = 'incomplete' | CustomWindowError;
@@ -143,6 +150,8 @@ const CustomTimeRangePopover: React.FC<CustomTimeRangePopoverProps> = ({
             <Box sx={CUSTOM_RANGE_POPOVER_SX}>
                 <DateTimePicker
                     label="From"
+                    format={PICKER_FORMAT.format}
+                    ampm={PICKER_FORMAT.ampm}
                     value={start}
                     onChange={setStart}
                     disableFuture
@@ -150,6 +159,8 @@ const CustomTimeRangePopover: React.FC<CustomTimeRangePopoverProps> = ({
                 />
                 <DateTimePicker
                     label="To"
+                    format={PICKER_FORMAT.format}
+                    ampm={PICKER_FORMAT.ampm}
                     value={end}
                     onChange={setEnd}
                     disableFuture

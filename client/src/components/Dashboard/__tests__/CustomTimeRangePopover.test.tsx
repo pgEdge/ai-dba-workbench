@@ -14,6 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import dayjs, { type Dayjs } from 'dayjs';
 import renderWithTheme from '../../../test/renderWithTheme';
 import CustomTimeRangePopover from '../CustomTimeRangePopover';
+import { getPickerDateTimeFormat } from '../../../utils/pickerLocale';
 
 /*
  * The real DateTimePicker renders a section-based field whose keyboard
@@ -29,15 +30,21 @@ vi.mock('@mui/x-date-pickers/DateTimePicker', () => ({
         value,
         onChange,
         disableFuture,
+        format,
+        ampm,
     }: {
         label: string;
         value: Dayjs | null;
         onChange: (value: Dayjs | null) => void;
         disableFuture?: boolean;
+        format?: string;
+        ampm?: boolean;
     }) => (
         <input
             aria-label={label}
             data-disable-future={disableFuture === true ? 'true' : 'false'}
+            data-format={format}
+            data-ampm={ampm === true ? 'true' : 'false'}
             value={value === null || !value.isValid() ? '' : value.toISOString()}
             onChange={(event) => {
                 onChange(
@@ -185,6 +192,17 @@ describe('CustomTimeRangePopover', () => {
             'data-disable-future',
             'true',
         );
+    });
+
+    it('gives both pickers the browser locale format and clock', () => {
+        renderPopover({ startISO: START, endISO: END });
+        const { format, ampm } = getPickerDateTimeFormat();
+
+        for (const label of ['From', 'To']) {
+            const field = screen.getByLabelText(label);
+            expect(field).toHaveAttribute('data-format', format);
+            expect(field).toHaveAttribute('data-ampm', String(ampm));
+        }
     });
 
     it('enables Apply once an edit makes the window valid', () => {

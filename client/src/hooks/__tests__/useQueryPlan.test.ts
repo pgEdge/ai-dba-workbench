@@ -684,7 +684,9 @@ describe('fetchTextPlan', () => {
         );
         expect(mockApiFetch).toHaveBeenCalledTimes(1);
         const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
-        expect(body.query).toMatch(/^EXPLAIN \(GENERIC_PLAN\) SELECT/);
+        expect(body.query).toMatch(
+            /^EXPLAIN \/\* ai_dba_wb_internal \*\/ \(GENERIC_PLAN\) SELECT/,
+        );
         expect(body.database_name).toBe('testdb');
     });
 

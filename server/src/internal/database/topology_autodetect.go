@@ -431,17 +431,18 @@ func (d *Datastore) syncAutoDetectedClusterAssignments(ctx context.Context, auto
 		// Upsert the cluster record. Only auto-update the name when the
 		// cluster is still in the default group (the user has not moved it).
 		// The UPSERT also returns the dismissed flag so we can skip
-		// assigning connections to dismissed clusters.
+		// assigning connections to dismissed clusters, and whether it
+		// inserted the row (xmax is zero only for a fresh insert).
 		var clusterID int
-		var dismissed bool
+		var dismissed, inserted bool
 		err := d.pool.QueryRow(ctx, `
             INSERT INTO clusters (name, auto_cluster_key, group_id)
             VALUES ($1, $2, $3)
             ON CONFLICT (auto_cluster_key) DO UPDATE SET
                 name = CASE WHEN clusters.group_id = $3 THEN EXCLUDED.name ELSE clusters.name END,
                 updated_at = CURRENT_TIMESTAMP
-            RETURNING id, dismissed
-        `, cluster.Name, autoKey, defaultGroupID).Scan(&clusterID, &dismissed)
+            RETURNING id, dismissed, xmax = 0
+        `, cluster.Name, autoKey, defaultGroupID).Scan(&clusterID, &dismissed, &inserted)
 		if err != nil {
 			logger.Errorf("syncAutoDetectedClusterAssignments: failed to upsert cluster %q: %v", autoKey, err)
 			continue
@@ -488,9 +489,40 @@ func (d *Datastore) syncAutoDetectedClusterAssignments(ctx context.Context, auto
 				logger.Errorf("syncAutoDetectedClusterAssignments: failed to update role for manual connection %d: %v", sr.ID, err)
 			}
 		}
+
+		if inserted {
+			removed, err := d.deleteAbandonedAutoCluster(ctx, clusterID, serversAndRoles)
+			if err != nil {
+				logger.Errorf("syncAutoDetectedClusterAssignments: failed to remove abandoned cluster %q: %v", autoKey, err)
+			} else if removed {
+				delete(clusterIDMap, autoKey)
+			}
+		}
 	}
 
 	return clusterIDMap
+}
+
+// deleteAbandonedAutoCluster deletes a cluster row the refresh has just
+// inserted when every server detected in it has since been deleted and
+// none joined it. The refresh reads the connections before it upserts
+// the cluster, so it can recreate a cluster DeleteConnection removed
+// with its last server in between (issue #963); the empty row would
+// then hold the cluster's name in its group and block the cluster's
+// return under a new auto_cluster_key. It reports whether the row was
+// deleted.
+func (d *Datastore) deleteAbandonedAutoCluster(ctx context.Context, clusterID int, servers []serverIDAndRole) (bool, error) {
+	ids := make([]int, len(servers))
+	for i, sr := range servers {
+		ids[i] = sr.ID
+	}
+	var removed bool
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		var err error
+		removed, err = deleteEmptyAutoDetectedCluster(ctx, tx, int64(clusterID), ids)
+		return err
+	})
+	return removed, err
 }
 
 // assignAutoDetectedConnection sets the cluster_id and role of a

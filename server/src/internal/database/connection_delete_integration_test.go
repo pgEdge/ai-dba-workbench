@@ -535,10 +535,12 @@ func TestDeleteConnection_StatementFails(t *testing.T) {
 	}
 }
 
-// waitForClusterLockWait polls pg_stat_activity until a backend in the
-// test database is waiting on a lock in a statement on clusters, or
-// fails the test if done delivers first.
-func waitForClusterLockWait(t *testing.T, pool *pgxpool.Pool, done <-chan error) {
+// waitForBlockedBy polls until a backend running a statement on the
+// clusters table is blocked by the backend holderPID, failing the test
+// if done delivers first (the operation finished without blocking) or
+// the wait passes ten seconds. Matching on the holder's PID keeps an
+// unrelated session from satisfying the wait.
+func waitForBlockedBy(t *testing.T, pool *pgxpool.Pool, holderPID uint32, done <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -548,18 +550,18 @@ func waitForClusterLockWait(t *testing.T, pool *pgxpool.Pool, done <-chan error)
             SELECT EXISTS (
                 SELECT 1 FROM pg_stat_activity
                 WHERE datname = current_database()
-                  AND wait_event_type = 'Lock'
-                  AND query LIKE '%FROM clusters%'
+                  AND query LIKE '%clusters%'
+                  AND $1 = ANY(pg_blocking_pids(pid))
             )
-        `).Scan(&blocked); err != nil {
-			t.Fatalf("waiting for the delete to block: %v", err)
+        `, int32(holderPID)).Scan(&blocked); err != nil {
+			t.Fatalf("waiting for the operation to block: %v", err)
 		}
 		if blocked {
 			return
 		}
 		select {
 		case err := <-done:
-			t.Fatalf("DeleteConnection finished (err = %v) before it was seen blocking", err)
+			t.Fatalf("operation finished (err = %v) before it was seen blocking", err)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -608,7 +610,7 @@ func TestDeleteConnection_ConcurrentAssignmentKeepsCluster(t *testing.T) {
 	}()
 
 	// Wait until the delete is blocked on the cluster row lock.
-	waitForClusterLockWait(t, pool, deleteDone)
+	waitForBlockedBy(t, pool, assignTx.Conn().PgConn().PID(), deleteDone)
 
 	if err := assignTx.Commit(ctx); err != nil {
 		t.Fatalf("commit assignment transaction: %v", err)
@@ -696,7 +698,7 @@ func TestDeleteConnection_ConnectionChangedBeforeLock(t *testing.T) {
 			go func() {
 				deleteDone <- ds.DeleteConnection(context.Background(), connID)
 			}()
-			waitForClusterLockWait(t, pool, deleteDone)
+			waitForBlockedBy(t, pool, holdTx.Conn().PgConn().PID(), deleteDone)
 
 			if _, err := pool.Exec(ctx, tc.change, connID, newClusterID); err != nil {
 				t.Fatalf("change connection: %v", err)
@@ -956,5 +958,31 @@ func TestDeleteConnection_DoesNotBlockDatastoreReaders(t *testing.T) {
 
 	if err := <-deleteDone; err != nil {
 		t.Fatalf("DeleteConnection failed: %v", err)
+	}
+}
+
+// TestDeleteEmptyAutoDetectedCluster_LockFails covers the lock failing
+// when the helper is the first to lock the cluster, as the topology
+// refresh's call is.
+func TestDeleteEmptyAutoDetectedCluster_LockFails(t *testing.T) {
+	_, pool, cleanup := newClusterDismissTestDatastore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `ALTER TABLE clusters DROP COLUMN dismissed`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // test cleanup
+
+	removed, err := deleteEmptyAutoDetectedCluster(ctx, tx, 1, nil)
+	if err == nil || !strings.Contains(err.Error(), "failed to lock auto-detected cluster") {
+		t.Fatalf("err = %v, want a lock failure", err)
+	}
+	if removed {
+		t.Error("removed = true on failure")
 	}
 }

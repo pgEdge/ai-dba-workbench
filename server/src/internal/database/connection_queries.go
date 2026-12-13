@@ -686,7 +686,6 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	// than deadlocking. The cluster is read without a lock; the mark
 	// below returns the cluster the row was actually in, and the rare
 	// connection moved in between has its new cluster locked late.
-	var lockedClusterID int64
 	var currentCluster sql.NullInt64
 	err = tx.QueryRow(ctx,
 		`SELECT cluster_id FROM connections WHERE id = $1 AND deleted_at IS NULL`,
@@ -702,7 +701,6 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 		if err := lockAutoDetectedCluster(ctx, tx, currentCluster.Int64); err != nil {
 			return err
 		}
-		lockedClusterID = currentCluster.Int64
 	}
 
 	// Mark the row and capture the cluster it belonged to in one
@@ -740,27 +738,10 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	}
 
 	// If the connection belonged to an auto-detected cluster and
-	// that cluster is now empty, delete it. The cluster row is locked
-	// by now, so the DELETE, a later statement with a fresh snapshot
-	// under READ COMMITTED, sees any connection another transaction
-	// added to the cluster before the lock was granted.
+	// that cluster is now empty, delete it.
 	if clusterID.Valid {
-		if clusterID.Int64 != lockedClusterID {
-			if err := lockAutoDetectedCluster(ctx, tx, clusterID.Int64); err != nil {
-				return err
-			}
-		}
-		_, err = tx.Exec(ctx, `
-            DELETE FROM clusters
-            WHERE id = $1
-              AND auto_cluster_key IS NOT NULL
-              AND dismissed = FALSE
-              AND NOT EXISTS (
-                  SELECT 1 FROM connections WHERE cluster_id = $1
-              )
-        `, clusterID.Int64)
-		if err != nil {
-			return fmt.Errorf("failed to delete empty auto-detected cluster: %w", err)
+		if _, err := deleteEmptyAutoDetectedCluster(ctx, tx, clusterID.Int64, nil); err != nil {
+			return err
 		}
 	}
 
@@ -788,6 +769,37 @@ func lockAutoDetectedCluster(ctx context.Context, tx pgx.Tx, clusterID int64) er
 		return fmt.Errorf("failed to lock auto-detected cluster: %w", err)
 	}
 	return nil
+}
+
+// deleteEmptyAutoDetectedCluster deletes the cluster when it is an
+// auto-detected cluster the user has not dismissed and no connection
+// belongs to it, and, when detectedIDs is not nil, none of those
+// connections is still live. It locks the row first in its own
+// statement (a no-op when the transaction already holds the lock), so
+// the DELETE takes a fresh snapshot under READ COMMITTED and sees a
+// connection another transaction added to the cluster before the lock
+// was granted. It reports whether the row was deleted.
+func deleteEmptyAutoDetectedCluster(ctx context.Context, tx pgx.Tx, clusterID int64, detectedIDs []int) (bool, error) {
+	if err := lockAutoDetectedCluster(ctx, tx, clusterID); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
+        DELETE FROM clusters
+        WHERE id = $1
+          AND auto_cluster_key IS NOT NULL
+          AND dismissed = FALSE
+          AND NOT EXISTS (
+              SELECT 1 FROM connections WHERE cluster_id = $1
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM connections
+              WHERE id = ANY($2) AND deleted_at IS NULL
+          )
+    `, clusterID, detectedIDs)
+	if err != nil {
+		return false, fmt.Errorf("failed to delete empty auto-detected cluster: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // UpdateConnectionFull updates a connection with the provided parameters

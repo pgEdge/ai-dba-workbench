@@ -622,3 +622,73 @@ func TestDismissAutoDetectedClusterKeys_Idempotent(t *testing.T) {
 		t.Fatal("cluster should still be dismissed after idempotent call")
 	}
 }
+
+// TestDismissal_ClusterDeletedConcurrently covers a dismissal that runs
+// whilst DeleteConnection is deleting the cluster with its last server:
+// the dismissal waits for the delete and then records the dismissal in
+// a placeholder row rather than updating a row that no longer exists.
+func TestDismissal_ClusterDeletedConcurrently(t *testing.T) {
+	tests := []struct {
+		name    string
+		dismiss func(ds *Datastore, key string) error
+	}{
+		{
+			name: "DeleteAutoDetectedCluster",
+			dismiss: func(ds *Datastore, key string) error {
+				return ds.DeleteAutoDetectedCluster(context.Background(), key)
+			},
+		},
+		{
+			name: "DismissAutoDetectedClusterKeys",
+			dismiss: func(ds *Datastore, key string) error {
+				return ds.DismissAutoDetectedClusterKeys(context.Background(), []string{key})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ds, pool, cleanup := newClusterDismissTestDatastore(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			groupID := insertClusterDismissTestGroup(t, pool)
+			const key = "binary:500"
+			cluster, err := ds.UpsertAutoDetectedCluster(ctx, key, "race-cluster", nil, &groupID)
+			if err != nil {
+				t.Fatalf("UpsertAutoDetectedCluster failed: %v", err)
+			}
+
+			// Stand in for DeleteConnection: delete the cluster row
+			// and hold the transaction open.
+			holdTx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer holdTx.Rollback(ctx) //nolint:errcheck // no-op after commit
+			if _, err := holdTx.Exec(ctx, `DELETE FROM clusters WHERE id = $1`, cluster.ID); err != nil {
+				t.Fatalf("delete cluster: %v", err)
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- tt.dismiss(ds, key) }()
+
+			waitForBlockedBy(t, pool, holdTx.Conn().PgConn().PID(), done)
+			if err := holdTx.Commit(ctx); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("dismissal failed: %v", err)
+			}
+
+			var dismissed bool
+			if err := pool.QueryRow(ctx,
+				`SELECT dismissed FROM clusters WHERE auto_cluster_key = $1`, key,
+			).Scan(&dismissed); err != nil {
+				t.Fatalf("read dismissal record: %v", err)
+			}
+			if !dismissed {
+				t.Error("dismissal record has dismissed = FALSE")
+			}
+		})
+	}
+}

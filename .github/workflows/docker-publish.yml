@@ -14,6 +14,10 @@ on:
         branches: [main]
         tags:
             - 'v*'
+            # Test and dev tags such as v2.0.0-test1 publish no images.
+            # The negations must stay after 'v*'.
+            - '!v*-test*'
+            - '!v*-dev*'
     pull_request:
         branches: [main]
         # The same filter as ci-docker.yml: pull requests that cannot

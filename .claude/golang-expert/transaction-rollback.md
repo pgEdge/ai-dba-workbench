@@ -62,16 +62,29 @@ A caller that drives a connection over the simple query protocol has
 no `pgx.Tx` and no `Rollback` method, only a raw `*pgconn.PgConn`, so
 it unwinds with `rollback.Simple(ctx, exec)`: `exec` is a
 `func(context.Context, string) error` that issues the statement, and
-`Simple` calls it with `"ROLLBACK"` on `rollback.Context(ctx)`. The
-statement text stays inside `pkg/rollback` so that `Scan` still sees
-every rollback in the tree going through the package. `rollbackSimple`
+`Simple` calls it with `sqlmarker.Tag("ROLLBACK")` on
+`rollback.Context(ctx)`. The statement text stays inside `pkg/rollback`
+so that every other rollback in the tree has to go through the
+package. `rollbackSimple`
 in `server/src/internal/api/query_handlers.go`, added for issue #530,
 is the only user; it wraps `pgConn.Exec(ctx, sql).Close()`.
 
 `tools.BeginReadOnlyTx`, which `query_database`, `execute_explain`,
 `count_rows`, `test_query` and `query_datastore` use to run SQL, has no
-commit: its cleanup always ends the transaction with `rollback.Tx`, so
+commit: it starts the transaction with `database.BeginRollbackOnlyTx`
+and its cleanup always ends it with `database.EndRollbackOnlyTx`, so
 nothing a statement creates in it persists. Do not add a commit to it.
+
+`BeginRollbackOnlyTx` (`server/src/internal/database/tagged_tx.go`)
+exists because pgx's `Tx.Rollback` sends a fixed, untagged `rollback`
+that Top Queries cannot hide (issue #960). It sets
+`pgx.TxOptions.CommitQuery` to a tagged `ROLLBACK`, so even a
+`tx.Commit` rolls back and returns `pgx.ErrTxCommitRollback`;
+`EndRollbackOnlyTx` calls `Commit` on `rollback.Context`, treats that
+error as success, and reports an error if the commit really committed.
+`validateStatements` in `server/src/internal/api/query_handlers.go`
+uses the same pair. `rollback.Simple` and `rollback.ToSavepoint` send
+their statements through `sqlmarker.Tag` for the same reason.
 
 The statements inside the transaction keep using the request-derived
 `ctx`; only the rollback changes. Rollbacks that take no context (the
@@ -113,6 +126,16 @@ concatenation whose leftmost operand is a literal) starts with
 therefore not matched, and neither is a call that passes the statement
 through a variable, which is how `rollback.Simple`'s injected executor
 issues it.
+
+`Scan` cannot see rollbacks that do not look like one. The rollback-only
+transactions from `database.BeginRollbackOnlyTx` roll back through
+`tx.Commit`, whose commit query is the tagged `ROLLBACK`, and that
+statement lives in the `database.TaggedRollback` variable; neither
+shape matches. Those paths are covered by
+`TestTaggedTransactionControl` and `TestEndRollbackOnlyTxTwice` in
+`server/src/internal/database/tagged_tx_integration_test.go` instead,
+and by `server/src/internal/api/query_tagged_tx_test.go` for the query
+tool's Run and Validate setup failures.
 
 Each module runs the scanner over its own root in a test named
 `TestNoDirectRollbacksInModule`, so the check runs under whichever

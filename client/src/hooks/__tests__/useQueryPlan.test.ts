@@ -160,10 +160,10 @@ describe('useQueryPlan', () => {
             (b: { query: string }) => b.query,
         );
         expect(queries).toContain(
-            `EXPLAIN SELECT ${testCounter}`,
+            `EXPLAIN /* ai_dba_wb_internal */ SELECT ${testCounter}`,
         );
         expect(queries).toContain(
-            `EXPLAIN (VERBOSE, FORMAT JSON) SELECT ${testCounter}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (VERBOSE, FORMAT JSON) SELECT ${testCounter}`,
         );
     });
 
@@ -430,12 +430,12 @@ describe('useQueryPlan', () => {
         // The JSON query should contain both VERBOSE and
         // GENERIC_PLAN options.
         expect(queries).toContain(
-            `EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`,
         );
 
         // The text query should contain GENERIC_PLAN.
         expect(queries).toContain(
-            `EXPLAIN (GENERIC_PLAN) ${query}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) ${query}`,
         );
     });
 
@@ -684,7 +684,9 @@ describe('fetchTextPlan', () => {
         );
         expect(mockApiFetch).toHaveBeenCalledTimes(1);
         const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
-        expect(body.query).toMatch(/^EXPLAIN \(GENERIC_PLAN\) SELECT/);
+        expect(body.query).toMatch(
+            /^EXPLAIN \/\* ai_dba_wb_internal \*\/ \(GENERIC_PLAN\) SELECT/,
+        );
         expect(body.database_name).toBe('testdb');
     });
 

@@ -122,9 +122,14 @@ func TestTag(t *testing.T) {
 			want: "SELECT /* ai_dba_wb_internal */ 1",
 		},
 		{
-			name: "marker present anywhere is unchanged",
+			name: "marker in a string literal is not a tag",
 			sql:  "SELECT 'ai_dba_wb_internal' AS m",
-			want: "SELECT 'ai_dba_wb_internal' AS m",
+			want: "SELECT /* ai_dba_wb_internal */ 'ai_dba_wb_internal' AS m",
+		},
+		{
+			name: "marker after the semicolon is not a tag",
+			sql:  "SELECT 1; -- ai_dba_wb_internal",
+			want: "SELECT /* ai_dba_wb_internal */ 1; -- ai_dba_wb_internal",
 		},
 		{
 			name: "multibyte leading character unchanged",

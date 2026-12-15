@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 // txRollbackTracer cancels the caller's context as soon as a chosen
@@ -49,11 +50,14 @@ func (tr *txRollbackTracer) TraceQueryStart(
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 
-	tr.lastSQL = data.SQL
-	if strings.EqualFold(strings.TrimSpace(data.SQL), "commit") {
+	// The Workbench tags its transaction control statements (issue
+	// #960); drop the marker so that the matches below see plain SQL.
+	sql := strings.TrimSpace(strings.Replace(data.SQL, " "+sqlmarker.Comment, "", 1))
+	tr.lastSQL = sql
+	if strings.EqualFold(sql, "commit") {
 		tr.commits++
 	}
-	if strings.EqualFold(strings.TrimSpace(data.SQL), "rollback") {
+	if strings.EqualFold(sql, "rollback") {
 		tr.rollbacks++
 		if ctx.Err() != nil {
 			tr.rollbackCtxCanceled = true

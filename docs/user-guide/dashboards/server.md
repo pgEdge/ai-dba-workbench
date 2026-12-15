@@ -437,11 +437,41 @@ so each change returns the pane to its first page.
 
 The `Hide monitoring queries` toggle filters out the Workbench's own monitoring
 queries from the list. The toggle is on by default to focus on application
-queries. The toggle does not hide every Workbench query: the server's own
-queries against the datastore, most of the alerter's datastore queries, the
-collector's `BEGIN` and `COMMIT` statements, and the schema and ColdFront checks
-that the collector runs once at startup carry no marker, so those statements
-stay in the list, under the datastore database, with the toggle on.
+queries. The toggle matches on the text of each statement, so it hides any
+statement that contains `ai_dba_wb_internal`, including one of your own. The
+toggle does not hide every Workbench query: the server's own queries against
+the datastore, most of the alerter's datastore queries, the collector's `BEGIN`
+and `COMMIT` statements, and the schema and ColdFront checks that the collector
+runs once at startup carry no marker, so those statements stay in the list,
+under the datastore database, with the toggle on. The `deallocate all`
+statement that the server sends to a monitored database each time it returns a
+connection to its pool also stays in the list, because the database driver
+that the server uses fixes its text.
+
+The toggle also hides the statements that the server sends to a monitored
+database around the query tool's `Run` and `Validate` actions, the query plan
+panel, and Ask Ellie's database tools: the `BEGIN`, `COMMIT`, and `ROLLBACK`
+statements that wrap them, `SET TRANSACTION READ ONLY`, `SET LOCAL
+statement_timeout`, the savepoint statements, and the `EXPLAIN` commands that
+produce query plans. The toggle hides the `DISCARD ALL` statement that resets
+each pooled connection, the query that lists a server's databases, the query
+that reads a database's tables and columns when a session first connects to it,
+and the query that reads a server's version for Ask Ellie as well. The
+statements that you or Ask Ellie run stay in the list.
+
+On PostgreSQL 16 and later, `pg_stat_statements` records every `BEGIN`, every
+`COMMIT`, and every `ROLLBACK` that one role runs in one database as a single
+entry, and keeps the text of the first one that it saw; the toggle hides those
+three entries only when the Workbench's statement was the first, which is the
+usual case when the Workbench connects with a role of its own. The same rule
+works the other way for `EXPLAIN`: `pg_stat_statements` replaces constants with
+placeholders, so if you run an `EXPLAIN` with the same options and the same
+query apart from its constants as one that the Workbench recorded first for
+that role and database, your calls are counted in the Workbench's hidden entry;
+turn the toggle off to see them. PostgreSQL 15 and earlier versions record
+each different text of these statements as an entry of its own and do not
+replace the constants in an `EXPLAIN`, so on those versions the toggle always
+hides the Workbench's statements and never hides yours.
 
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a

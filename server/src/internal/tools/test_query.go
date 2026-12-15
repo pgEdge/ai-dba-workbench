@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pgedge/ai-workbench/pkg/rollback"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -144,12 +145,12 @@ DO NOT use for:
 			// failure aborts the transaction, so take a savepoint to
 			// unwind to before the per-statement retry.
 			if _, spErr := rot.Tx.Exec(ctx,
-				"SAVEPOINT "+testQuerySavepoint); spErr != nil {
+				sqlmarker.Tag("SAVEPOINT "+testQuerySavepoint)); spErr != nil {
 				return mcp.NewToolError(fmt.Sprintf(
 					"Query validation failed: %v", spErr))
 			}
 			explainQuery := sqllex.PlainExplainPrefix + query
-			rows, err := rot.Tx.Query(ctx, explainQuery)
+			rows, err := rot.Tx.Query(ctx, sqlmarker.Tag(explainQuery))
 			if err != nil {
 				// Check if the error is about multiple statements
 				if isMultipleStatementError(err) {
@@ -167,7 +168,7 @@ DO NOT use for:
 
 					for i, stmt := range statements {
 						stmtExplain := sqllex.PlainExplainPrefix + stmt
-						stmtRows, stmtErr := rot.Tx.Query(ctx, stmtExplain)
+						stmtRows, stmtErr := rot.Tx.Query(ctx, sqlmarker.Tag(stmtExplain))
 						if stmtErr != nil {
 							return mcp.NewToolError(fmt.Sprintf(
 								"Statement %d is invalid: %v\n\nStatement: %s",
@@ -266,7 +267,8 @@ func validateGenericPlan(ctx context.Context, tx pgx.Tx, query string) (mcp.Tool
 // that ends the read-only transaction.
 func explainGenericPlan(ctx context.Context, tx pgx.Tx, stmt string) error {
 	pgConn := tx.Conn().PgConn()
-	sd, err := pgConn.Prepare(ctx, "", "EXPLAIN (GENERIC_PLAN) "+stmt, nil)
+	sd, err := pgConn.Prepare(ctx, "",
+		sqlmarker.Tag("EXPLAIN (GENERIC_PLAN) "+stmt), nil)
 	if err != nil {
 		return err
 	}
@@ -279,7 +281,7 @@ func explainGenericPlan(ctx context.Context, tx pgx.Tx, stmt string) error {
 func supportsGenericPlan(ctx context.Context, tx pgx.Tx) (bool, error) {
 	var versionNum int
 	err := tx.QueryRow(ctx,
-		"SELECT current_setting('server_version_num')::int").Scan(&versionNum)
+		sqlmarker.Tag("SELECT current_setting('server_version_num')::int")).Scan(&versionNum)
 	if err != nil {
 		return false, err
 	}

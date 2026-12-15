@@ -454,9 +454,10 @@ panel, and Ask Ellie's database tools: the `BEGIN`, `COMMIT`, and `ROLLBACK`
 statements that wrap them, `SET TRANSACTION READ ONLY`, `SET LOCAL
 statement_timeout`, the savepoint statements, and the `EXPLAIN` commands that
 produce query plans. The toggle hides the `DISCARD ALL` statement that resets
-each pooled connection, the query that lists a server's databases, and the
-query that reads a server's version for Ask Ellie as well. The statements that
-you or Ask Ellie run stay in the list.
+each pooled connection, the query that lists a server's databases, the query
+that reads a database's tables and columns when a session first connects to it,
+and the query that reads a server's version for Ask Ellie as well. The
+statements that you or Ask Ellie run stay in the list.
 
 On PostgreSQL 16 and later, `pg_stat_statements` records every `BEGIN`, every
 `COMMIT`, and every `ROLLBACK` that one role runs in one database as a single

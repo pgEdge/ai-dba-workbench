@@ -162,7 +162,9 @@ and a user's `EXPLAIN` never folds into the Workbench's entry.
 The server also tags `DISCARD ALL` (`discardAllSQL` in
 `server/src/internal/database/session_reset.go`, run when a monitored
 pool takes a connection back), `listDatabasesQuery` in
-`connection_queries.go`, and `systemInfoQuery` in
+`connection_queries.go`, `metadataQuery` in `connection.go` (run by
+`LoadMetadataForContext` each time `ClientManager` creates a client),
+and `systemInfoQuery` in
 `server/src/internal/resources/pg_system_info.go`.
 
 The filter matches on text: any statement containing `Marker` anywhere

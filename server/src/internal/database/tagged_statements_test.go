@@ -25,6 +25,7 @@ func TestMonitoredStatementsTagged(t *testing.T) {
 	for name, sql := range map[string]string{
 		"discardAllSQL":      discardAllSQL,
 		"listDatabasesQuery": listDatabasesQuery,
+		"metadataQuery":      metadataQuery,
 	} {
 		if !strings.Contains(sql, sqlmarker.Comment) {
 			t.Errorf("%s lacks %q: %q", name, sqlmarker.Comment, sql)

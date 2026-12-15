@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pgedge/ai-workbench/pkg/connstring"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/config"
 
 	"github.com/jackc/pgx/v5"
@@ -352,8 +353,10 @@ func vectorColumnInfo(typeName sql.NullString, dataType string) (isVector bool, 
 }
 
 // metadataQuery lists every table and view a monitored connection can see,
-// one row per column, for LoadMetadataForContext.
-const metadataQuery = `
+// one row per column, for LoadMetadataForContext. It carries
+// sqlmarker.Comment so that the Top Queries panel can hide it (issue
+// #960).
+var metadataQuery = sqlmarker.Tag(`
 		WITH table_comments AS (
 			SELECT
 				n.nspname AS schema_name,
@@ -480,7 +483,7 @@ const metadataQuery = `
 		LEFT JOIN indexed_columns ix ON ci.schema_name = ix.schema_name AND ci.table_name = ix.table_name AND ci.column_name = ix.column_name
 		LEFT JOIN column_defaults cd ON ci.schema_name = cd.schema_name AND ci.table_name = cd.table_name AND ci.column_name = cd.column_name
 		ORDER BY tc.schema_name, tc.table_name, ci.column_name
-`
+`)
 
 // metadataRow is one row of metadataQuery. A relation with no columns
 // comes back as a single row whose column fields are NULL.

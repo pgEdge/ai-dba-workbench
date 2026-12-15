@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 )
@@ -203,15 +204,23 @@ type invalidIndex struct {
 // build (see settledInvalidIndexesSQL).
 type invalidIndexLister func(ctx context.Context, settledOnly bool) (map[string]invalidIndex, error)
 
+// invalidIndexesQuery returns the catalog read for an
+// invalidIndexLister: settledInvalidIndexesSQL with settledOnly and
+// invalidIndexesSQL otherwise. It runs on the user's monitored
+// connection around their statements, so it carries sqlmarker.Comment
+// for the Top Queries panel to hide (issue #960).
+func invalidIndexesQuery(settledOnly bool) string {
+	if settledOnly {
+		return sqlmarker.Tag(settledInvalidIndexesSQL)
+	}
+	return sqlmarker.Tag(invalidIndexesSQL)
+}
+
 // listInvalidIndexes returns an invalidIndexLister that reads the
 // catalog over pgConn.
 func listInvalidIndexes(pgConn *pgconn.PgConn) invalidIndexLister {
 	return func(ctx context.Context, settledOnly bool) (map[string]invalidIndex, error) {
-		sql := invalidIndexesSQL
-		if settledOnly {
-			sql = settledInvalidIndexesSQL
-		}
-		results, err := pgConn.Exec(ctx, sql).ReadAll()
+		results, err := pgConn.Exec(ctx, invalidIndexesQuery(settledOnly)).ReadAll()
 		if err != nil {
 			return nil, err
 		}

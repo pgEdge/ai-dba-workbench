@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 func TestIsMaintenanceStatement(t *testing.T) {
@@ -124,6 +125,22 @@ func TestDescribeTimeout(t *testing.T) {
 	ok := statementResult{Query: "q"}
 	if got := describeTimeout(expired, ok, queryTimeout); got.Error != "" {
 		t.Errorf("successful result gained error %q", got.Error)
+	}
+}
+
+// TestInvalidIndexesQueryIsTagged checks that both catalog reads carry
+// the marker that lets the Top Queries panel hide them (issue #960).
+func TestInvalidIndexesQueryIsTagged(t *testing.T) {
+	t.Parallel()
+	for _, settledOnly := range []bool{false, true} {
+		got := invalidIndexesQuery(settledOnly)
+		if !strings.HasPrefix(got, "SELECT "+sqlmarker.Comment+" ") {
+			t.Errorf("invalidIndexesQuery(%v) = %q, want it tagged after SELECT",
+				settledOnly, got)
+		}
+	}
+	if invalidIndexesQuery(false) == invalidIndexesQuery(true) {
+		t.Error("invalidIndexesQuery returned the same SQL for both reads")
 	}
 }
 

@@ -42,6 +42,8 @@ export interface AlertInput {
     operator?: string;
     thresholdValue?: number | string | null;
     connectionId: number;
+    // The database a database-scoped alert fired on, when known.
+    databaseName?: string;
     triggeredAt?: string;
     time?: string;
 }
@@ -177,7 +179,7 @@ Metric: ${alert.metricName || alert.title}
 Current Value: ${alert.metricValue ?? 'N/A'}
 Threshold: ${alert.operator || '>'} ${alert.thresholdValue ?? 'N/A'}
 Connection ID: ${alert.connectionId}
-Triggered At: ${alert.triggeredAt || alert.time}
+${alert.databaseName ? `Database: ${alert.databaseName}\n` : ''}Triggered At: ${alert.triggeredAt || alert.time}
 ${connectionContext}${timelineContext}
 Provide remediation recommendations and any threshold tuning suggestions.`;
 

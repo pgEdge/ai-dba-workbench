@@ -221,6 +221,9 @@ describe('DIAGNOSIS_GUIDANCE', () => {
             'also filter database_name to it in both lookups',
         );
         expect(DIAGNOSIS_GUIDANCE).toContain('join it to pg_database on dbid');
+        expect(DIAGNOSIS_GUIDANCE).toContain(
+            'through a database where pg_extension lists pg_stat_statements',
+        );
     });
 
     it("skips the Workbench's own statements and catalog tables", () => {

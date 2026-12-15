@@ -134,6 +134,7 @@ describe('AlertAnalysisDialog', () => {
         const input = analyzeMock.mock.calls[0][0];
         expect(input.id).toBe(5);
         expect(input.connectionId).toBe(7);
+        expect(input.databaseName).toBe('appdb');
         expect(input.aiAnalysisMetricValue).toBe(90);
         expect(input.severity).toBe('critical');
 

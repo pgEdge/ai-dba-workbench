@@ -468,6 +468,7 @@ func TestSystemPromptDiagnosisGuidance(t *testing.T) {
 		"on that row's connection_id and database_name",
 		"also filter database_name to it in both lookups",
 		"join it to pg_database on dbid",
+		"through a database where pg_extension lists pg_stat_statements",
 		"ai_dba_wb_probe or ai_dba_wb_internal",
 		"schemaname not in pg_catalog, information_schema and pg_toast",
 		"with analyze set to false",

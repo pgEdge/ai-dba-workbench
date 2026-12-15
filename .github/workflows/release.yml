@@ -18,6 +18,14 @@
 #      (family, repo_type)).
 #   5. Publish a manifest under _pending/<repo_type>/<component>/ for QA to
 #      certify; promote.yml in pgedge-repo-manager picks it up from there.
+#   6. Certify the server package with PEP (pgedge-pep-test): a separate
+#      receipt job per build cell records a package receipt from the uploaded
+#      artifact, and one call after the pushes and receipts tests
+#      pgedge-ai-dba-server; the other packages are listed as built but not
+#      certified. Neither ever blocks publication or the manifest. In observe
+#      mode product test failures and coverage gaps are only reported, but the
+#      input, evidence and infrastructure failures listed at the certify job
+#      still fail the run.
 #
 # -------------------------------------------------------------------------
 
@@ -417,7 +425,9 @@ jobs:
     # RPM (the spec sets BuildArch: noarch on the client subpackage).
     # =========================================================================
     package-rpm:
-        name: Package RPM (${{ matrix.image }} ${{ matrix.arch }})
+        # The [pep-cell:<cell_id>] marker in the job DISPLAY NAME is how PEP
+        # matches this job to its detector cell.
+        name: Package RPM (${{ matrix.image }} ${{ matrix.arch }}) [pep-cell:${{ matrix.cell_id }}]
         needs: [detect-matrix, determine-repo-type, build-client, build-go]
         # build-client / build-go run unconditionally; we only require
         # determine-repo-type to have produced a repo-type slug (real tag
@@ -648,7 +658,8 @@ jobs:
     # (the debian control file sets Architecture: all on the client package).
     # =========================================================================
     package-deb:
-        name: Package DEB (${{ matrix.image }} ${{ matrix.arch }})
+        # [pep-cell:<cell_id>] marker: see package-rpm.
+        name: Package DEB (${{ matrix.image }} ${{ matrix.arch }}) [pep-cell:${{ matrix.cell_id }}]
         needs: [detect-matrix, determine-repo-type, build-client, build-go]
         # See package-rpm for the rationale on these gates; same shape here.
         if: |
@@ -861,6 +872,373 @@ jobs:
                   targets: ${{ steps.targets.outputs.backup }}
                   aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
                   aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+    # =========================================================================
+    # PEP package receipts — one pep-receipt/2 per build cell, recorded in its
+    # own job from the artifact that cell's package job uploaded. No build,
+    # push or manifest job needs these jobs (only certify does), so a receipt
+    # problem, including the pinned receipt action failing to download, can
+    # never fail a package job or hold back push-dnf/push-apt. A failed receipt
+    # job does not fail the run either (continue-on-error): PEP reports the
+    # cell's missing receipt as a coverage gap, and a present but invalid one
+    # still fails the certify job. If no cell has a receipt, PEP has nothing to
+    # test and certify fails (see the list at the certify job). A cell with no
+    # live package artifact (its build failed) gets no receipt. Job names carry
+    # no [pep-cell:...] marker: PEP links a receipt to its cell by the artifact
+    # name pep-receipt-<cell_id> and checks it against the package artifact it
+    # names.
+    # =========================================================================
+    receipt-rpm:
+        name: PEP receipt RPM (${{ matrix.image }} ${{ matrix.arch }})
+        needs: [detect-matrix, package-rpm]
+        if: |
+            !cancelled() &&
+            needs.detect-matrix.result == 'success' &&
+            needs.detect-matrix.outputs.has_rpm == 'true' &&
+            needs.package-rpm.result != 'skipped'
+        # Reading package headers needs no matching architecture, so every
+        # cell runs on the runner image PEP capture uses to re-read them.
+        runs-on: ubuntu-24.04
+        timeout-minutes: 15
+        continue-on-error: true
+        permissions:
+            actions: read       # list this run's artifacts and download two of them by id
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.detect-matrix.outputs.rpm_matrix) }}
+        steps:
+            - name: Derive os_version from image
+              id: cell
+              env:
+                  IMAGE: ${{ matrix.image }}
+              run: |
+                  set -euo pipefail
+                  echo "os_version=${IMAGE##*:}" >> "$GITHUB_OUTPUT"
+
+            # The package artifact's id and digest come from GitHub's record of
+            # this run, not from the package job. A re-run keeps a receipt an
+            # earlier attempt recorded (artifacts are immutable and receipt
+            # names fixed per cell) once the next steps confirm it binds this
+            # package artifact. Anything ambiguous fails this job, not the build.
+            # Each listing is tried up to three times.
+            - name: Find the package artifact and any recorded receipt
+              id: find
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  BUILD_RESULT: ${{ needs.package-rpm.result }}
+                  API: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+                  PACKAGE_NAME: rpm__el-${{ steps.cell.outputs.os_version }}__${{ matrix.arch }}
+                  RECEIPT_NAME: pep-receipt-${{ matrix.cell_id }}
+              run: |
+                  set -euo pipefail
+                  list_artifacts() {    # this run's artifacts named $1 into file $2
+                      local try
+                      for try in 1 2 3; do
+                          gh api "${API}?name=${1}&per_page=100" > "$2" && return 0
+                          [ "$try" -eq 3 ] || sleep $((try * 10))
+                      done
+                      echo "::error::Could not list this run's artifacts named ${1}."
+                      return 1
+                  }
+                  list_artifacts "$PACKAGE_NAME" packages.json
+                  list_artifacts "$RECEIPT_NAME" receipts.json
+                  for f in packages.json receipts.json; do
+                      jq -e '(.artifacts | type) == "array"
+                             and (.artifacts | length) == .total_count
+                             and all(.artifacts[]; (.expired | type) == "boolean")' "$f" > /dev/null || {
+                          echo "::error::The artifact listing in ${f} is incomplete or malformed."
+                          exit 1
+                      }
+                  done
+                  packages="$(jq -c --arg n "$PACKAGE_NAME" '[.artifacts[] | select(.name == $n and .expired == false)]' packages.json)"
+                  receipts="$(jq -c --arg n "$RECEIPT_NAME" '[.artifacts[] | select(.name == $n and .expired == false)]' receipts.json)"
+                  case "$(jq length <<< "$packages")" in
+                      0)
+                          if jq -e --arg n "$PACKAGE_NAME" 'any(.artifacts[]; .name == $n)' packages.json > /dev/null; then
+                              echo "::notice::Package artifact ${PACKAGE_NAME} has expired, so no receipt can be recorded. PEP reports the cell as a coverage gap."
+                          elif [ "$BUILD_RESULT" = "success" ]; then
+                              echo "::error::Every package job succeeded, but this run lists no package artifact named ${PACKAGE_NAME}."
+                              exit 1
+                          else
+                              echo "::notice::No package artifact ${PACKAGE_NAME} (package jobs: ${BUILD_RESULT}): this cell's build did not upload one, so there is no receipt to record. PEP reports the cell as a coverage gap."
+                          fi
+                          echo "make=false" >> "$GITHUB_OUTPUT"
+                          exit 0 ;;
+                      1) ;;
+                      *)
+                          echo "::error::More than one live package artifact is named ${PACKAGE_NAME}; not choosing one."
+                          exit 1 ;;
+                  esac
+                  id="$(jq -r '.[0].id' <<< "$packages")"
+                  digest="$(jq -r '.[0].digest' <<< "$packages")"
+                  if ! [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                      echo "::error::Package artifact ${PACKAGE_NAME} has no usable id or sha256 digest."
+                      exit 1
+                  fi
+                  echo "package_id=${id}" >> "$GITHUB_OUTPUT"
+                  echo "package_digest=${digest}" >> "$GITHUB_OUTPUT"
+                  case "$(jq length <<< "$receipts")" in
+                      0)
+                          echo "make=true" >> "$GITHUB_OUTPUT" ;;
+                      1)
+                          rid="$(jq -r '.[0].id' <<< "$receipts")"
+                          if ! [[ "$rid" =~ ^[1-9][0-9]*$ ]]; then
+                              echo "::error::Receipt artifact ${RECEIPT_NAME} has no usable id."
+                              exit 1
+                          fi
+                          echo "existing_receipt_id=${rid}" >> "$GITHUB_OUTPUT"
+                          echo "make=false" >> "$GITHUB_OUTPUT" ;;
+                      *)
+                          echo "::error::More than one live receipt artifact is named ${RECEIPT_NAME}; PEP will reject this cell's evidence."
+                          exit 1 ;;
+                  esac
+
+            - name: Download the recorded receipt
+              if: steps.find.outputs.existing_receipt_id != ''
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  artifact-ids: ${{ steps.find.outputs.existing_receipt_id }}
+                  path: recorded-receipt
+
+            - name: Keep the recorded receipt only if it binds this package artifact
+              if: steps.find.outputs.existing_receipt_id != ''
+              env:
+                  PACKAGE_ID: ${{ steps.find.outputs.package_id }}
+              run: |
+                  set -euo pipefail
+                  bound="$(jq -r '.artifact_id' recorded-receipt/receipt.json)"
+                  if [ "$bound" != "$PACKAGE_ID" ]; then
+                      echo "::error::The receipt already recorded for this cell binds package artifact ${bound}, not the live one (${PACKAGE_ID}), and cannot be replaced in this run."
+                      exit 1
+                  fi
+                  echo "::notice::Kept the receipt recorded by an earlier attempt of this run; it binds package artifact ${PACKAGE_ID}."
+
+            # By immutable id into an empty directory: a single artifact is
+            # extracted flat, so the directory holds exactly the files the
+            # package job uploaded, checked against the artifact's digest.
+            - name: Download the package artifact
+              if: steps.find.outputs.make == 'true'
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  artifact-ids: ${{ steps.find.outputs.package_id }}
+                  path: package
+
+            # PEP certifies one package per cell, pgedge-ai-dba-server;
+            # upgrade-check, collector, alerter and client are listed as built
+            # but not certified (source/debug are excluded). The client is
+            # arch-independent: both arch cells build it and one copy per OS is
+            # published, so one cell's checksum need not be the served file.
+            - name: Generate pep-receipt/2 for the RPM cell
+              if: steps.find.outputs.make == 'true'
+              uses: pgEdge/pgedge-pep-test/.github/actions/pep-package-receipt@52cd787341f719191e817d3f1c134fc210fbcc53
+              with:
+                  cell_id: ${{ matrix.cell_id }}
+                  family: rpm
+                  package_dir: package
+                  package_artifact_id: ${{ steps.find.outputs.package_id }}
+                  package_artifact_name: rpm__el-${{ steps.cell.outputs.os_version }}__${{ matrix.arch }}
+                  package_artifact_digest: ${{ steps.find.outputs.package_digest }}
+
+    # DEB receipts: as receipt-rpm (PEP certifies the server .deb, lists the
+    # other packages as built but not certified and excludes -dbgsym).
+    receipt-deb:
+        name: PEP receipt DEB (${{ matrix.image }} ${{ matrix.arch }})
+        needs: [detect-matrix, package-deb]
+        if: |
+            !cancelled() &&
+            needs.detect-matrix.result == 'success' &&
+            needs.detect-matrix.outputs.has_deb == 'true' &&
+            needs.package-deb.result != 'skipped'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 15
+        continue-on-error: true
+        permissions:
+            actions: read       # list this run's artifacts and download two of them by id
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.detect-matrix.outputs.deb_matrix) }}
+        steps:
+            - name: Derive distro from image
+              id: cell
+              env:
+                  IMAGE: ${{ matrix.image }}
+              run: |
+                  set -euo pipefail
+                  echo "distro=${IMAGE##*:}" >> "$GITHUB_OUTPUT"
+
+            - name: Find the package artifact and any recorded receipt
+              id: find
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  BUILD_RESULT: ${{ needs.package-deb.result }}
+                  API: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+                  PACKAGE_NAME: deb__${{ steps.cell.outputs.distro }}__${{ matrix.arch }}
+                  RECEIPT_NAME: pep-receipt-${{ matrix.cell_id }}
+              run: |
+                  set -euo pipefail
+                  list_artifacts() {    # this run's artifacts named $1 into file $2
+                      local try
+                      for try in 1 2 3; do
+                          gh api "${API}?name=${1}&per_page=100" > "$2" && return 0
+                          [ "$try" -eq 3 ] || sleep $((try * 10))
+                      done
+                      echo "::error::Could not list this run's artifacts named ${1}."
+                      return 1
+                  }
+                  list_artifacts "$PACKAGE_NAME" packages.json
+                  list_artifacts "$RECEIPT_NAME" receipts.json
+                  for f in packages.json receipts.json; do
+                      jq -e '(.artifacts | type) == "array"
+                             and (.artifacts | length) == .total_count
+                             and all(.artifacts[]; (.expired | type) == "boolean")' "$f" > /dev/null || {
+                          echo "::error::The artifact listing in ${f} is incomplete or malformed."
+                          exit 1
+                      }
+                  done
+                  packages="$(jq -c --arg n "$PACKAGE_NAME" '[.artifacts[] | select(.name == $n and .expired == false)]' packages.json)"
+                  receipts="$(jq -c --arg n "$RECEIPT_NAME" '[.artifacts[] | select(.name == $n and .expired == false)]' receipts.json)"
+                  case "$(jq length <<< "$packages")" in
+                      0)
+                          if jq -e --arg n "$PACKAGE_NAME" 'any(.artifacts[]; .name == $n)' packages.json > /dev/null; then
+                              echo "::notice::Package artifact ${PACKAGE_NAME} has expired, so no receipt can be recorded. PEP reports the cell as a coverage gap."
+                          elif [ "$BUILD_RESULT" = "success" ]; then
+                              echo "::error::Every package job succeeded, but this run lists no package artifact named ${PACKAGE_NAME}."
+                              exit 1
+                          else
+                              echo "::notice::No package artifact ${PACKAGE_NAME} (package jobs: ${BUILD_RESULT}): this cell's build did not upload one, so there is no receipt to record. PEP reports the cell as a coverage gap."
+                          fi
+                          echo "make=false" >> "$GITHUB_OUTPUT"
+                          exit 0 ;;
+                      1) ;;
+                      *)
+                          echo "::error::More than one live package artifact is named ${PACKAGE_NAME}; not choosing one."
+                          exit 1 ;;
+                  esac
+                  id="$(jq -r '.[0].id' <<< "$packages")"
+                  digest="$(jq -r '.[0].digest' <<< "$packages")"
+                  if ! [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                      echo "::error::Package artifact ${PACKAGE_NAME} has no usable id or sha256 digest."
+                      exit 1
+                  fi
+                  echo "package_id=${id}" >> "$GITHUB_OUTPUT"
+                  echo "package_digest=${digest}" >> "$GITHUB_OUTPUT"
+                  case "$(jq length <<< "$receipts")" in
+                      0)
+                          echo "make=true" >> "$GITHUB_OUTPUT" ;;
+                      1)
+                          rid="$(jq -r '.[0].id' <<< "$receipts")"
+                          if ! [[ "$rid" =~ ^[1-9][0-9]*$ ]]; then
+                              echo "::error::Receipt artifact ${RECEIPT_NAME} has no usable id."
+                              exit 1
+                          fi
+                          echo "existing_receipt_id=${rid}" >> "$GITHUB_OUTPUT"
+                          echo "make=false" >> "$GITHUB_OUTPUT" ;;
+                      *)
+                          echo "::error::More than one live receipt artifact is named ${RECEIPT_NAME}; PEP will reject this cell's evidence."
+                          exit 1 ;;
+                  esac
+
+            - name: Download the recorded receipt
+              if: steps.find.outputs.existing_receipt_id != ''
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  artifact-ids: ${{ steps.find.outputs.existing_receipt_id }}
+                  path: recorded-receipt
+
+            - name: Keep the recorded receipt only if it binds this package artifact
+              if: steps.find.outputs.existing_receipt_id != ''
+              env:
+                  PACKAGE_ID: ${{ steps.find.outputs.package_id }}
+              run: |
+                  set -euo pipefail
+                  bound="$(jq -r '.artifact_id' recorded-receipt/receipt.json)"
+                  if [ "$bound" != "$PACKAGE_ID" ]; then
+                      echo "::error::The receipt already recorded for this cell binds package artifact ${bound}, not the live one (${PACKAGE_ID}), and cannot be replaced in this run."
+                      exit 1
+                  fi
+                  echo "::notice::Kept the receipt recorded by an earlier attempt of this run; it binds package artifact ${PACKAGE_ID}."
+
+            - name: Download the package artifact
+              if: steps.find.outputs.make == 'true'
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  artifact-ids: ${{ steps.find.outputs.package_id }}
+                  path: package
+
+            - name: Generate pep-receipt/2 for the DEB cell
+              if: steps.find.outputs.make == 'true'
+              uses: pgEdge/pgedge-pep-test/.github/actions/pep-package-receipt@52cd787341f719191e817d3f1c134fc210fbcc53
+              with:
+                  cell_id: ${{ matrix.cell_id }}
+                  family: deb
+                  package_dir: package
+                  package_artifact_id: ${{ steps.find.outputs.package_id }}
+                  package_artifact_name: deb__${{ steps.cell.outputs.distro }}__${{ matrix.arch }}
+                  package_artifact_digest: ${{ steps.find.outputs.package_digest }}
+
+    # =========================================================================
+    # PEP certification — release evidence, NOT a prerequisite for publishing
+    # the packages or the manifest (no job needs this one). AI DBA Workbench
+    # passes only facts it owns: the detector matrices, the parsed release
+    # identity, whether the run is simulated, and each push job's result. PEP
+    # validates them and decides the rest: a simulated run gets a preview
+    # (nothing installed), a real tag gets full testing from the channel just
+    # published. PEP certifies only pgedge-ai-dba-server (one package per cell)
+    # and lists upgrade-check, collector, alerter and client as built but not
+    # certified. The server is not built per PostgreSQL major, so PEP runs its
+    # test once for every PG major it supports (16-18 today); the test does not
+    # use PostgreSQL, so those runs repeat the same package test and are not
+    # PostgreSQL coverage.
+    #
+    # This job runs after publication and never changes it, but it can still
+    # turn the run red. In observe mode, product test failures and coverage gaps
+    # (a missing receipt, a family whose push did not succeed) are only
+    # reported. In either mode the job fails when:
+    #   - PEP rejects the inputs (for example a malformed matrix or a missing
+    #     push result);
+    #   - capture fails, or rejects a cell's package evidence as invalid (for
+    #     example a malformed or duplicate receipt, or a checksum mismatch);
+    #   - a test run fails on infrastructure (Docker, image pulls, repository
+    #     access, or on a real release a missing or rejected repository client
+    #     certificate) or cannot prove which package it installed;
+    #   - nothing could be tested at all.
+    # =========================================================================
+    certify:
+        name: Certify packages (PEP)
+        # After the client, Go and package builds, the receipt jobs and the
+        # pushes, so the receipts and the publication results are final.
+        # always() keeps it running under partial builds, failed or skipped
+        # receipt jobs, skipped pushes (simulate_tag, or a family with no
+        # cells) and failures.
+        needs: [detect-matrix, determine-repo-type, build-client, build-go, package-rpm, package-deb, receipt-rpm, receipt-deb, push-dnf, push-apt]
+        if: always() && needs.determine-repo-type.result == 'success'
+        permissions:
+            contents: read      # nested checkouts of the pinned PEP implementation
+            actions: read       # PEP lists THIS run's jobs and downloads its artifacts by id
+        uses: pgEdge/pgedge-pep-test/.github/workflows/pep-release-certify.yml@v1_STABLE
+        with:
+            rpm_matrix:      ${{ needs.detect-matrix.outputs.rpm_matrix }}
+            deb_matrix:      ${{ needs.detect-matrix.outputs.deb_matrix }}
+            component:       ai_db_workbench
+            version:         ${{ needs.determine-repo-type.outputs.component-version }}
+            buildnum:        ${{ needs.determine-repo-type.outputs.component-buildnum }}
+            effective_tag:   ${{ needs.determine-repo-type.outputs.effective-tag }}
+            channel:         ${{ needs.determine-repo-type.outputs.repo-type }}
+            simulated:       ${{ needs.determine-repo-type.outputs.simulated }}
+            rpm_publication: ${{ needs.push-dnf.result }}
+            deb_publication: ${{ needs.push-apt.result }}
+            enforcement:     observe      # report-only: product test failures do not fail the run
+        # Only for a real release (empty on a simulated run), and PEP forwards them
+        # only to full certification: the optional Docker Hub login, which raises
+        # the image-pull rate limit, and the repository client certificate and key,
+        # which full certification needs to install the published packages from the
+        # gated pgEdge repositories (a full run without them is reported as an
+        # infrastructure failure). No signing, AWS or builder credentials go to PEP.
+        secrets:
+            DOCKERHUB_USERNAME: ${{ needs.determine-repo-type.outputs.simulated == 'false' && secrets.DOCKERHUB_USERNAME || '' }}
+            DOCKERHUB_TOKEN:    ${{ needs.determine-repo-type.outputs.simulated == 'false' && secrets.DOCKERHUB_TOKEN || '' }}
+            PGEDGE_REPO_CLIENT_CRT: ${{ needs.determine-repo-type.outputs.simulated == 'false' && secrets.PGEDGE_REPO_CLIENT_CRT || '' }}
+            PGEDGE_REPO_CLIENT_KEY: ${{ needs.determine-repo-type.outputs.simulated == 'false' && secrets.PGEDGE_REPO_CLIENT_KEY || '' }}
 
     # =========================================================================
     # Aggregated manifest — written to _runs/ (legacy audit path) and, when

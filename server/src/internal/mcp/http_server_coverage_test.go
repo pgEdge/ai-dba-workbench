@@ -129,7 +129,7 @@ func TestRunHTTPRunsTheShutdownHook(t *testing.T) {
 }
 
 // TestLoadTLSConfigAppendsTheChain checks that each certificate in the
-// chain file other than the leaf is appended to the served certificate,
+// chain file not already served is appended to the served certificate,
 // that other PEM blocks such as private keys are never appended, and
 // that an unreadable, empty or malformed chain file is reported.
 func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
@@ -160,6 +160,7 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 
 	tests := []struct {
 		name      string
+		certFile  string
 		chainFile string
 		wantCerts int
 		wantErr   string
@@ -173,6 +174,17 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 			name: "combined file sends no key and no second leaf",
 			chainFile: writeChain("combined.pem", leafPEM, interPEM, keyPEM,
 				[]byte("trailing text\n")),
+			wantCerts: 2,
+		},
+		{
+			name:      "intermediate repeated in the chain file is sent once",
+			chainFile: writeChain("twice.pem", interPEM, interPEM),
+			wantCerts: 2,
+		},
+		{
+			name:      "intermediate already in the certificate file is sent once",
+			certFile:  writeChain("fullchain.pem", leafPEM, interPEM),
+			chainFile: writeChain("only-chain.pem", interPEM),
 			wantCerts: 2,
 		},
 		{
@@ -210,8 +222,12 @@ func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			cf := certFile
+			if tt.certFile != "" {
+				cf = tt.certFile
+			}
 			tlsConfig, err := server.loadTLSConfig(&HTTPConfig{
-				CertFile: certFile, KeyFile: keyFile, ChainFile: tt.chainFile,
+				CertFile: cf, KeyFile: keyFile, ChainFile: tt.chainFile,
 			})
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {

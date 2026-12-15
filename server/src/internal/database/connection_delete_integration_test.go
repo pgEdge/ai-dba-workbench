@@ -636,14 +636,17 @@ func TestDeleteConnection_ConcurrentAssignmentKeepsCluster(t *testing.T) {
 // TestDeleteConnection_ConnectionChangedBeforeLock covers another
 // transaction changing the connection after DeleteConnection read its
 // cluster but before it locked it. A connection moved to another
-// cluster has that cluster locked late and deleted once empty, leaving
-// the cluster it left alone; a connection deleted meanwhile answers as
-// missing.
+// cluster makes the delete start again, or on its last attempt lock the
+// new cluster late, and either way deletes that cluster once empty,
+// leaving the cluster it left alone; a connection deleted meanwhile
+// answers as missing.
 func TestDeleteConnection_ConnectionChangedBeforeLock(t *testing.T) {
 	cases := []struct {
 		name    string
 		change  string
 		wantErr error
+		// attempts overrides deleteConnectionAttempts when non-zero.
+		attempts int
 		// wantOld and wantNew say whether each cluster row survives.
 		wantOld, wantNew bool
 	}{
@@ -652,6 +655,13 @@ func TestDeleteConnection_ConnectionChangedBeforeLock(t *testing.T) {
 			change:  `UPDATE connections SET cluster_id = $2 WHERE id = $1`,
 			wantOld: true,
 			wantNew: false,
+		},
+		{
+			name:     "moved to another cluster on the last attempt",
+			change:   `UPDATE connections SET cluster_id = $2 WHERE id = $1`,
+			attempts: 1,
+			wantOld:  true,
+			wantNew:  false,
 		},
 		{
 			name: "deleted concurrently",
@@ -664,6 +674,11 @@ func TestDeleteConnection_ConnectionChangedBeforeLock(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.attempts != 0 {
+				saved := deleteConnectionAttempts
+				deleteConnectionAttempts = tc.attempts
+				defer func() { deleteConnectionAttempts = saved }()
+			}
 			ds, pool, cleanup := newClusterDismissTestDatastore(t)
 			defer cleanup()
 

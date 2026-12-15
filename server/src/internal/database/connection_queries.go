@@ -665,9 +665,31 @@ func (d *Datastore) CreateConnection(ctx context.Context, params ConnectionCreat
 // the transaction, as it must anyway, since the collector and alerter
 // write to the same tables without the mutex.
 func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
+	for attempt := 1; ; attempt++ {
+		retry, err := d.deleteConnectionOnce(ctx, id, attempt < deleteConnectionAttempts)
+		if !retry {
+			return err
+		}
+	}
+}
+
+// deleteConnectionAttempts bounds how many times DeleteConnection
+// starts again because the connection moved to another cluster between
+// reading its cluster and marking it. The last attempt locks the new
+// cluster late rather than starting again. It is a variable so that
+// tests can reach that last-attempt path.
+var deleteConnectionAttempts = 3
+
+// deleteConnectionOnce runs one DeleteConnection transaction. When
+// mayRetry is true and the mark finds the connection in a cluster other
+// than the one it locked, it rolls back and reports retry, since
+// locking that cluster now, whilst holding the connection row, takes
+// the locks in the opposite order to lockClusterMembers and can
+// deadlock with a relationship edit in that cluster.
+func (d *Datastore) deleteConnectionOnce(ctx context.Context, id int, mayRetry bool) (retry bool, err error) {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to begin delete connection transaction: %w", err)
+		return false, fmt.Errorf("failed to begin delete connection transaction: %w", err)
 	}
 	defer rollback.Tx(ctx, tx) //nolint:errcheck // no-op after commit
 
@@ -677,7 +699,7 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 		`SELECT set_config('statement_timeout', $1, true)`,
 		strconv.FormatInt(ConnectionDeleteTimeout.Milliseconds(), 10),
 	); err != nil {
-		return fmt.Errorf("failed to set delete connection statement timeout: %w", err)
+		return false, fmt.Errorf("failed to set delete connection statement timeout: %w", err)
 	}
 
 	// Lock the connection's auto-detected cluster before the
@@ -685,7 +707,7 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	// concurrent relationship edit in the cluster waits here rather
 	// than deadlocking. The cluster is read without a lock; the mark
 	// below returns the cluster the row was actually in, and the rare
-	// connection moved in between has its new cluster locked late.
+	// connection moved in between makes the transaction start again.
 	var currentCluster sql.NullInt64
 	err = tx.QueryRow(ctx,
 		`SELECT cluster_id FROM connections WHERE id = $1 AND deleted_at IS NULL`,
@@ -693,13 +715,13 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
 	).Scan(&currentCluster)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrConnectionNotFound
+			return false, ErrConnectionNotFound
 		}
-		return fmt.Errorf("failed to read connection cluster: %w", err)
+		return false, fmt.Errorf("failed to read connection cluster: %w", err)
 	}
 	if currentCluster.Valid {
 		if err := lockAutoDetectedCluster(ctx, tx, currentCluster.Int64); err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -728,27 +750,32 @@ func (d *Datastore) DeleteConnection(ctx context.Context, id int) error {
     `, id).Scan(&clusterID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrConnectionNotFound
+			return false, ErrConnectionNotFound
 		}
-		return fmt.Errorf("failed to mark connection deleted: %w", err)
+		return false, fmt.Errorf("failed to mark connection deleted: %w", err)
+	}
+
+	if mayRetry && clusterID.Valid &&
+		(!currentCluster.Valid || clusterID.Int64 != currentCluster.Int64) {
+		return true, nil
 	}
 
 	if err := deleteConnectionDependents(ctx, tx, id); err != nil {
-		return err
+		return false, err
 	}
 
 	// If the connection belonged to an auto-detected cluster and
 	// that cluster is now empty, delete it.
 	if clusterID.Valid {
 		if _, err := deleteEmptyAutoDetectedCluster(ctx, tx, clusterID.Int64, nil); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit delete connection transaction: %w", err)
+		return false, fmt.Errorf("failed to commit delete connection transaction: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 // lockAutoDetectedCluster takes a FOR UPDATE lock on the cluster row

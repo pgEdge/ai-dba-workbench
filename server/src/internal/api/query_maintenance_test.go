@@ -413,7 +413,9 @@ func invalidIndexNames(indexes map[string]invalidIndex) []string {
 // back for the read taken before a statement but not for the settled
 // read taken after it, and the REINDEX's new index, whose progress row
 // names the index it replaces, must not be attributable in the settled
-// read. A role that cannot read the progress of other roles' builds
+// read, even though the progress row names the TOAST table, which the
+// REINDEX also rebuilds, whilst it waits; nor may the TOAST table's new
+// index. A role that cannot read the progress of other roles' builds
 // must get every index in its settled read marked as not attributable.
 func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 	if os.Getenv("SKIP_DB_TESTS") != "" {
@@ -438,7 +440,7 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		CREATE TABLE issue955_s.issue955_sdup (c int);
 		INSERT INTO issue955_s.issue955_sdup VALUES (1), (1);
 		CREATE TABLE issue955_s.issue955_busy (c int);
-		CREATE TABLE issue955_s.issue955_re (c int);
+		CREATE TABLE issue955_s.issue955_re (c int, d text);
 		CREATE INDEX issue955_re_idx ON issue955_s.issue955_re (c)`); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
@@ -528,6 +530,15 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		if index, ok := byName[ccnew]; !ok || index.unattributable != settledOnly {
 			t.Errorf("settledOnly=%v: %s listed=%v unattributable=%v: %v",
 				settledOnly, ccnew, ok, index.unattributable, names)
+		}
+		// The REINDEX also rebuilds the TOAST table's index, and its
+		// progress row names the TOAST table whilst it waits, so neither
+		// that index nor the main table's may be attributed to it.
+		for _, index := range indexes {
+			if settledOnly && strings.Contains(index.name, "_ccnew") &&
+				!index.unattributable {
+				t.Errorf("settled read: %s attributable: %v", index.name, names)
+			}
 		}
 	}
 

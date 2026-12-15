@@ -160,18 +160,30 @@ const currentDatabaseBuilds = `SELECT 1 ` +
 const invalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
 	`format('%I.%I', n.nspname, c.relname), false` + invalidIndexesFrom
 
+// sameTableOrTOAST is true when the progress row p is for the table of
+// the index i, or for that table's TOAST table, or i is on the TOAST
+// table of p's table. REINDEX TABLE CONCURRENTLY rebuilds the TOAST
+// table's index too, and its progress row names whichever table's index
+// it is processing, so a table and its TOAST table count as one.
+const sameTableOrTOAST = `(p.relid = i.indrelid ` +
+	`OR p.relid = (SELECT t.reltoastrelid FROM pg_catalog.pg_class t ` +
+	`WHERE t.oid = i.indrelid) ` +
+	`OR i.indrelid = (SELECT t.reltoastrelid FROM pg_catalog.pg_class t ` +
+	`WHERE t.oid = p.relid))`
+
 // settledInvalidIndexesSQL is invalidIndexesSQL without the indexes that
 // a CREATE INDEX CONCURRENTLY in another session is still creating, which
 // are INVALID only until that build finishes. Its third column marks an
 // index that cannot be told apart from another build still running: one
-// on the same table, which covers REINDEX CONCURRENTLY, whose progress
-// row holds the OID of the index being replaced rather than of the new
-// one it is building, and any build whose progress this role cannot
-// read, since that could be on any table.
+// on the same table or its TOAST table (see sameTableOrTOAST), which
+// covers REINDEX CONCURRENTLY, whose progress row holds the OID of the
+// index being replaced rather than of the new one it is building, and
+// any build whose progress this role cannot read, since that could be
+// on any table.
 const settledInvalidIndexesSQL = `SELECT i.indexrelid::oid::text, ` +
 	`format('%I.%I', n.nspname, c.relname), ` +
 	`EXISTS (` + currentDatabaseBuilds + ` AND ` +
-	`(p.relid = i.indrelid OR p.relid IS NULL))` +
+	`(` + sameTableOrTOAST + ` OR p.relid IS NULL))` +
 	invalidIndexesFrom + ` AND NOT EXISTS (` + currentDatabaseBuilds +
 	` AND p.index_relid = i.indexrelid)`
 

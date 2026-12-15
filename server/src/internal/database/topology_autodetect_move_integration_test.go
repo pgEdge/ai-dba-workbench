@@ -11,6 +11,7 @@ package database
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -132,7 +133,7 @@ func TestAssignAutoDetectedConnection(t *testing.T) {
 	t.Run("auto member moves and drops old rows", func(t *testing.T) {
 		f := newMoveFixture(t)
 		defer f.cleanup()
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err != nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err != nil {
 			t.Fatalf("assignAutoDetectedConnection: %v", err)
 		}
 		if got := f.clusterOf(t, f.moved); got != f.newCluster {
@@ -145,7 +146,7 @@ func TestAssignAutoDetectedConnection(t *testing.T) {
 		f := newMoveFixture(t)
 		defer f.cleanup()
 		f.exec(t, "UPDATE connections SET cluster_id = NULL WHERE id = $1", f.moved)
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err != nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err != nil {
 			t.Fatalf("assignAutoDetectedConnection: %v", err)
 		}
 		f.assertOldRowsDropped(t, 1)
@@ -156,7 +157,7 @@ func TestAssignAutoDetectedConnection(t *testing.T) {
 	t.Run("reconfirmed member keeps its rows", func(t *testing.T) {
 		f := newMoveFixture(t)
 		defer f.cleanup()
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.oldCluster, f.moved, "binary_primary"); err != nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.oldCluster, f.moved, "binary_primary"); err != nil {
 			t.Fatalf("assignAutoDetectedConnection: %v", err)
 		}
 		var role string
@@ -174,7 +175,7 @@ func TestAssignAutoDetectedConnection(t *testing.T) {
 		f := newMoveFixture(t)
 		defer f.cleanup()
 		f.exec(t, "UPDATE connections SET membership_source = 'manual' WHERE id = $1", f.moved)
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err != nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err != nil {
 			t.Fatalf("assignAutoDetectedConnection: %v", err)
 		}
 		if got := f.clusterOf(t, f.moved); got != f.oldCluster {
@@ -187,7 +188,7 @@ func TestAssignAutoDetectedConnection(t *testing.T) {
 		f := newMoveFixture(t)
 		defer f.cleanup()
 		f.exec(t, "UPDATE connections SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1", f.moved)
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err != nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err != nil {
 			t.Fatalf("assignAutoDetectedConnection: %v", err)
 		}
 		if got := f.clusterOf(t, f.moved); got != f.oldCluster {
@@ -225,7 +226,7 @@ func TestAssignAutoDetectedConnection_Failures(t *testing.T) {
 			f := newMoveFixture(t)
 			defer f.cleanup()
 			f.exec(t, tt.setup)
-			if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err == nil {
+			if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err == nil {
 				t.Fatal("assignAutoDetectedConnection returned nil; want error")
 			}
 			if got := f.clusterOf(t, f.moved); got != f.oldCluster {
@@ -252,7 +253,7 @@ func TestAssignAutoDetectedConnection_Failures(t *testing.T) {
 			_, _ = f.pool.Exec(context.Background(),
 				`DROP FUNCTION IF EXISTS fail_autodetect_move() CASCADE`)
 		}()
-		if err := f.ds.assignAutoDetectedConnection(ctx, f.newCluster, f.moved, "binary_standby"); err == nil {
+		if err := f.ds.assignAutoDetectedConnection(ctx, f.pool, f.newCluster, f.moved, "binary_standby"); err == nil {
 			t.Fatal("assignAutoDetectedConnection with a failing commit returned nil; want error")
 		}
 		if got := f.clusterOf(t, f.moved); got != f.oldCluster {
@@ -264,9 +265,116 @@ func TestAssignAutoDetectedConnection_Failures(t *testing.T) {
 	t.Run("begin fails", func(t *testing.T) {
 		ds, pool, cleanup := newSyncAutoDetectedTestDatastore(t)
 		cleanup()
-		_ = pool
-		if err := ds.assignAutoDetectedConnection(ctx, 1, 1, "binary_primary"); err == nil {
+		if err := ds.assignAutoDetectedConnection(ctx, pool, 1, 1, "binary_primary"); err == nil {
 			t.Fatal("assignAutoDetectedConnection against a closed pool returned nil; want error")
 		}
 	})
+}
+
+// TestSyncAutoDetectedClusterAssignments_NewCluster covers a refresh
+// that inserts the cluster row: the row is kept when a detected server
+// joins it or is live but could not be assigned, and is not created
+// when every detected server has been deleted meanwhile (issue #963)
+// or when that check fails.
+func TestSyncAutoDetectedClusterAssignments_NewCluster(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name        string
+		setup       []string
+		wantCluster bool
+	}{
+		{
+			name:        "live server joins",
+			wantCluster: true,
+		},
+		{
+			name: "every server deleted",
+			setup: []string{
+				"UPDATE connections SET deleted_at = CURRENT_TIMESTAMP, cluster_id = NULL WHERE id = $1",
+			},
+		},
+		{
+			name:        "assignment fails",
+			setup:       []string{"ALTER TABLE connections DROP COLUMN role"},
+			wantCluster: true,
+		},
+		{
+			name: "check fails",
+			setup: []string{
+				"UPDATE connections SET deleted_at = CURRENT_TIMESTAMP, cluster_id = NULL WHERE id = $1",
+				`CREATE FUNCTION block_cluster_delete() RETURNS trigger
+                 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'blocked'; END $$`,
+				`CREATE TRIGGER block_cluster_delete BEFORE DELETE ON clusters
+                 FOR EACH ROW EXECUTE FUNCTION block_cluster_delete()`,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newMoveFixture(t)
+			defer f.cleanup()
+			defer f.exec(t, "DROP FUNCTION IF EXISTS block_cluster_delete() CASCADE")
+			var groupID int
+			if err := f.pool.QueryRow(ctx,
+				"INSERT INTO cluster_groups (name, is_default) VALUES ('default', TRUE) RETURNING id",
+			).Scan(&groupID); err != nil {
+				t.Fatalf("Insert group: %v", err)
+			}
+			for _, stmt := range tt.setup {
+				if strings.Contains(stmt, "$1") {
+					f.exec(t, stmt, f.moved)
+				} else {
+					f.exec(t, stmt)
+				}
+			}
+
+			ids := f.ds.syncAutoDetectedClusterAssignments(ctx, map[string]TopologyCluster{
+				"binary:fresh": {
+					Name:        "fresh",
+					ClusterType: "binary",
+					Servers: []TopologyServerInfo{
+						{ID: f.moved, PrimaryRole: "binary_primary"},
+					},
+				},
+			}, groupID)
+
+			var rows int
+			if err := f.pool.QueryRow(ctx,
+				"SELECT count(*) FROM clusters WHERE auto_cluster_key = 'binary:fresh'",
+			).Scan(&rows); err != nil {
+				t.Fatalf("count clusters: %v", err)
+			}
+			_, inMap := ids["binary:fresh"]
+			if inMap != tt.wantCluster || (rows == 1) != tt.wantCluster {
+				t.Fatalf("cluster id map = %v, rows = %d, want cluster kept = %v",
+					ids, rows, tt.wantCluster)
+			}
+			switch tt.name {
+			case "live server joins":
+				if got := f.clusterOf(t, f.moved); got != ids["binary:fresh"] {
+					t.Errorf("cluster_id = %d, want %d", got, ids["binary:fresh"])
+				}
+			case "assignment fails":
+				if got := f.clusterOf(t, f.moved); got != f.oldCluster {
+					t.Errorf("cluster_id = %d, want %d", got, f.oldCluster)
+				}
+			}
+		})
+	}
+}
+
+// TestSyncAutoDetectedClusterAssignments_BeginFails covers a refresh
+// that cannot start its transaction: the failure is logged and the
+// cluster is left out of the map.
+func TestSyncAutoDetectedClusterAssignments_BeginFails(t *testing.T) {
+	ds, _, cleanup := newSyncAutoDetectedTestDatastore(t)
+	cleanup()
+
+	ids := ds.syncAutoDetectedClusterAssignments(context.Background(), map[string]TopologyCluster{
+		"binary:closed": {Name: "closed", ClusterType: "binary"},
+	}, 0)
+	if len(ids) != 0 {
+		t.Errorf("cluster id map = %v, want empty", ids)
+	}
 }

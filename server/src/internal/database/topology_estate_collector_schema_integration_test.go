@@ -1176,3 +1176,61 @@ func TestCollectorSchema_IdentChangeDetection(t *testing.T) {
 		t.Errorf("newest ident event at %v, want about %v", result.Events[0].OccurredAt, want)
 	}
 }
+
+// TestCollectorSchema_ReAddDeletedBinaryCluster is the regression test
+// for issue #963. Deleting both servers of an auto-detected binary
+// cluster used to dismiss the cluster and keep its row, which still
+// held the cluster's name in the default group; the re-added primary
+// has a new ID and so a new auto_cluster_key, and the upsert for it
+// failed on clusters_group_name_unique, leaving the servers out of any
+// cluster. Deleting the last member now deletes the cluster, so the
+// re-added pair forms a cluster of the same name.
+func TestCollectorSchema_ReAddDeletedBinaryCluster(t *testing.T) {
+	e := newCSEnv(t)
+
+	addPair := func() (int, int) {
+		primary := e.conn("readd-primary", "192.0.2.90", "", nil, nil)
+		e.live(primary, csRole{primary: "binary_primary"}, "17.2", int64(963))
+		standby := e.conn("readd-standby", "192.0.2.91", "", nil, nil)
+		e.live(standby, csRole{primary: "binary_standby", streaming: true,
+			upHost: "192.0.2.90", upPort: 5432}, "17.2", int64(963))
+		if err := e.ds.RefreshClusterAssignments(e.ctx); err != nil {
+			t.Fatalf("RefreshClusterAssignments: %v", err)
+		}
+		return primary, standby
+	}
+	clusterOf := func(id int) *int {
+		var cluster *int
+		if err := e.pool.QueryRow(e.ctx,
+			`SELECT cluster_id FROM connections WHERE id = $1`, id,
+		).Scan(&cluster); err != nil {
+			t.Fatalf("reading cluster_id of %d: %v", id, err)
+		}
+		return cluster
+	}
+
+	primary, standby := addPair()
+	first := e.clusterIDForKey("binary:" + itoa(primary))
+	for _, id := range []int{primary, standby} {
+		if err := e.ds.DeleteConnection(e.ctx, id); err != nil {
+			t.Fatalf("DeleteConnection(%d): %v", id, err)
+		}
+	}
+	if n := e.queryInt(`SELECT count(*) FROM clusters WHERE id = $1`, first); n != 0 {
+		t.Fatalf("cluster %d survived the deletion of all its members", first)
+	}
+
+	primary, standby = addPair()
+	second := e.queryInt(`SELECT count(*) FROM clusters
+        WHERE auto_cluster_key = $1 AND name = 'readd-primary' AND NOT dismissed`,
+		"binary:"+itoa(primary))
+	if second != 1 {
+		t.Fatalf("re-added primary %d has %d clusters, want 1", primary, second)
+	}
+	want := e.clusterIDForKey("binary:" + itoa(primary))
+	for _, id := range []int{primary, standby} {
+		if got := clusterOf(id); got == nil || *got != want {
+			t.Errorf("connection %d cluster_id = %v, want %d", id, got, want)
+		}
+	}
+}

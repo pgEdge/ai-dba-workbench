@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -425,57 +426,128 @@ func (d *Datastore) syncAutoDetectedClusterAssignments(ctx context.Context, auto
 			continue
 		}
 
-		serversAndRoles := collectServerIDsAndRoles(cluster.Servers)
+		if clusterID, ok := d.syncAutoDetectedCluster(ctx, autoKey, cluster, defaultGroupID); ok {
+			clusterIDMap[autoKey] = clusterID
+		}
+	}
 
-		// For real clusters (spock, binary, logical, spock_ha):
-		// Upsert the cluster record. Only auto-update the name when the
-		// cluster is still in the default group (the user has not moved it).
-		// The UPSERT also returns the dismissed flag so we can skip
-		// assigning connections to dismissed clusters.
-		var clusterID int
-		var dismissed bool
-		err := d.pool.QueryRow(ctx, `
-            INSERT INTO clusters (name, auto_cluster_key, group_id)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (auto_cluster_key) DO UPDATE SET
-                name = CASE WHEN clusters.group_id = $3 THEN EXCLUDED.name ELSE clusters.name END,
-                updated_at = CURRENT_TIMESTAMP
-            RETURNING id, dismissed
-        `, cluster.Name, autoKey, defaultGroupID).Scan(&clusterID, &dismissed)
-		if err != nil {
-			logger.Errorf("syncAutoDetectedClusterAssignments: failed to upsert cluster %q: %v", autoKey, err)
-			continue
+	return clusterIDMap
+}
+
+// txBeginner starts a transaction: on a pool, a new one; on a
+// transaction, a savepoint, so that a failed statement rolls back only
+// its own step.
+type txBeginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// syncAutoDetectedCluster upserts the record of one auto-detected
+// cluster and assigns its detected servers to it, logging failures. It
+// returns the cluster's ID and true when the cluster exists, is not
+// dismissed and keeps its record.
+//
+// The refresh reads the connections before it upserts the cluster, so
+// it can insert a cluster again just after DeleteConnection has deleted
+// it with its last server (issue #963). A freshly inserted cluster is
+// therefore assigned its servers and checked in the same transaction as
+// the insert, and dropped unless a server joined it or is still live,
+// so that a failure anywhere rolls the insert back too. Nothing else
+// can see the new row until then, and the servers are locked in ID
+// order, the order lockClusterMembers uses, so holding the transaction
+// open across them cannot deadlock. An existing cluster's transaction
+// commits straight after the upsert, as a DeleteCluster detaching its
+// members could otherwise wait on it whilst it waits on them.
+func (d *Datastore) syncAutoDetectedCluster(ctx context.Context, autoKey string, cluster TopologyCluster, defaultGroupID int) (int, bool) {
+	serversAndRoles := collectServerIDsAndRoles(cluster.Servers)
+	sort.Slice(serversAndRoles, func(i, j int) bool {
+		return serversAndRoles[i].ID < serversAndRoles[j].ID
+	})
+
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		logger.Errorf("syncAutoDetectedClusterAssignments: failed to begin transaction for cluster %q: %v", autoKey, err)
+		return 0, false
+	}
+	defer rollback.Tx(ctx, tx) //nolint:errcheck // no-op after commit
+
+	// For real clusters (spock, binary, logical, spock_ha):
+	// Upsert the cluster record. Only auto-update the name when the
+	// cluster is still in the default group (the user has not moved it).
+	// The UPSERT also returns the dismissed flag so we can skip
+	// assigning connections to dismissed clusters, and whether it
+	// inserted the row (xmax is zero only for a fresh insert).
+	var clusterID int
+	var dismissed, inserted bool
+	err = tx.QueryRow(ctx, `
+        INSERT INTO clusters (name, auto_cluster_key, group_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (auto_cluster_key) DO UPDATE SET
+            name = CASE WHEN clusters.group_id = $3 THEN EXCLUDED.name ELSE clusters.name END,
+            updated_at = CURRENT_TIMESTAMP
+        RETURNING id, dismissed, xmax = 0
+    `, cluster.Name, autoKey, defaultGroupID).Scan(&clusterID, &dismissed, &inserted)
+	if err != nil {
+		logger.Errorf("syncAutoDetectedClusterAssignments: failed to upsert cluster %q: %v", autoKey, err)
+		return 0, false
+	}
+
+	var assignVia txBeginner = d.pool
+	if inserted {
+		assignVia = tx
+	} else if err := tx.Commit(ctx); err != nil {
+		logger.Errorf("syncAutoDetectedClusterAssignments: failed to commit cluster %q: %v", autoKey, err)
+		return 0, false
+	}
+
+	// Skip connection assignment for dismissed clusters; the
+	// dismissed row stays in the DB to prevent re-insertion.
+	if dismissed {
+		return 0, false
+	}
+
+	d.assignAutoDetectedServers(ctx, assignVia, clusterID, serversAndRoles)
+
+	if !inserted {
+		return clusterID, true
+	}
+	ids := make([]int, len(serversAndRoles))
+	for i, sr := range serversAndRoles {
+		ids[i] = sr.ID
+	}
+	removed, err := deleteEmptyAutoDetectedCluster(ctx, tx, int64(clusterID), ids)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		logger.Errorf("syncAutoDetectedClusterAssignments: failed to create cluster %q: %v", autoKey, err)
+		return 0, false
+	}
+	return clusterID, !removed
+}
+
+// assignAutoDetectedServers updates each detected server's cluster_id
+// and role based on membership_source, logging failures:
+//
+//   - cluster_id IS NULL: new discovery; assign cluster_id and role
+//     regardless of membership_source.
+//   - cluster_id = this cluster: re-confirm; update role to reflect
+//     current metrics (handles failover).
+//   - cluster_id != this cluster AND membership_source = 'auto':
+//     reassign to the newly detected cluster.
+//   - cluster_id != this cluster AND membership_source = 'manual':
+//     leave cluster_id unchanged but still update role when the
+//     connection is detected in this cluster.
+func (d *Datastore) assignAutoDetectedServers(ctx context.Context, db txBeginner, clusterID int, servers []serverIDAndRole) {
+	for _, sr := range servers {
+		// Assign when NULL (new discovery) or reassign when auto
+		if err := d.assignAutoDetectedConnection(ctx, db, clusterID, sr.ID, sr.Role); err != nil {
+			logger.Errorf("syncAutoDetectedClusterAssignments: failed to update connection %d: %v", sr.ID, err)
 		}
 
-		// Skip connection assignment for dismissed clusters; the
-		// dismissed row stays in the DB to prevent re-insertion.
-		if dismissed {
-			continue
-		}
-
-		clusterIDMap[autoKey] = clusterID
-
-		// Update each connection's cluster_id and role based on
-		// membership_source:
-		//
-		// - cluster_id IS NULL: new discovery; assign cluster_id and
-		//   role regardless of membership_source.
-		// - cluster_id = this cluster: re-confirm; update role to
-		//   reflect current metrics (handles failover).
-		// - cluster_id != this cluster AND membership_source = 'auto':
-		//   reassign to the newly detected cluster.
-		// - cluster_id != this cluster AND membership_source = 'manual':
-		//   leave cluster_id unchanged but still update role when the
-		//   connection is detected in this cluster.
-		for _, sr := range serversAndRoles {
-			// Assign when NULL (new discovery) or reassign when auto
-			if err := d.assignAutoDetectedConnection(ctx, clusterID, sr.ID, sr.Role); err != nil {
-				logger.Errorf("syncAutoDetectedClusterAssignments: failed to update connection %d: %v", sr.ID, err)
-			}
-
-			// For manual connections pointing to a different cluster,
-			// update only the role so failover is tracked.
-			_, err := d.pool.Exec(ctx,
+		// For manual connections pointing to a different cluster,
+		// update only the role so failover is tracked.
+		if err := pgx.BeginFunc(ctx, db, func(step pgx.Tx) error {
+			_, err := step.Exec(ctx,
 				`UPDATE connections
                  SET role = $1, updated_at = CURRENT_TIMESTAMP
                  WHERE id = $2
@@ -484,13 +556,11 @@ func (d *Datastore) syncAutoDetectedClusterAssignments(ctx context.Context, auto
                    AND cluster_id != $3`,
 				sr.Role, sr.ID, clusterID,
 			)
-			if err != nil {
-				logger.Errorf("syncAutoDetectedClusterAssignments: failed to update role for manual connection %d: %v", sr.ID, err)
-			}
+			return err
+		}); err != nil {
+			logger.Errorf("syncAutoDetectedClusterAssignments: failed to update role for manual connection %d: %v", sr.ID, err)
 		}
 	}
-
-	return clusterIDMap
 }
 
 // assignAutoDetectedConnection sets the cluster_id and role of a
@@ -499,9 +569,10 @@ func (d *Datastore) syncAutoDetectedClusterAssignments(ctx context.Context, auto
 // connection out of another cluster, or out of none, its relationship
 // rows outside clusterID are deleted in the same transaction, the rule
 // AssignConnectionToCluster applies (issue #719); a connection already
-// in clusterID keeps its rows.
-func (d *Datastore) assignAutoDetectedConnection(ctx context.Context, clusterID, connectionID int, role string) error {
-	tx, err := d.pool.Begin(ctx)
+// in clusterID keeps its rows. db is the pool, or the transaction of a
+// cluster being created, in which case the steps run in a savepoint.
+func (d *Datastore) assignAutoDetectedConnection(ctx context.Context, db txBeginner, clusterID, connectionID int, role string) error {
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}

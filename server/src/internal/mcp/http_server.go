@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -118,7 +119,10 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 		}
 		httpServer.TLSConfig = tlsConfig
 
-		serveErr = httpServer.ListenAndServeTLS(config.CertFile, config.KeyFile)
+		// Pass empty file names: given either, ServeTLS reloads the key
+		// pair into TLSConfig.Certificates and drops the chain that
+		// loadTLSConfig appended.
+		serveErr = httpServer.ListenAndServeTLS("", "")
 	} else {
 		serveErr = httpServer.ListenAndServe()
 	}
@@ -199,20 +203,68 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read certificate chain: %w", err)
 		}
-
-		// Parse PEM-encoded chain and append DER blocks to certificate
-		for {
-			block, rest := pem.Decode(chainData)
-			if block == nil {
-				break
-			}
-			cert.Certificate = append(cert.Certificate, block.Bytes)
-			chainData = rest
+		chain, err := parseCertificateChain(chainData, cert.Certificate)
+		if err != nil {
+			return nil, fmt.Errorf("invalid certificate chain %s: %w",
+				config.ChainFile, err)
 		}
+		cert.Certificate = append(cert.Certificate, chain...)
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	return tlsConfig, nil
+}
+
+// parseCertificateChain returns the DER bytes of each CERTIFICATE block
+// in a PEM chain file, in order, for the server to send after the
+// certificates loaded from cert_file. Every block is sent to
+// unauthenticated clients, so other block types, such as a private key
+// in a combined PEM file, are skipped, as is a certificate already in
+// loaded (those from cert_file) or earlier in the chain file. A
+// CERTIFICATE block that does not decode or parse, or a file with no
+// CERTIFICATE blocks, is an error.
+func parseCertificateChain(data []byte, loaded [][]byte) ([][]byte, error) {
+	// pem.Decode silently skips an envelope it cannot decode, so count
+	// the envelopes to catch one that would otherwise go missing.
+	envelopes := bytes.Count(data, []byte("-----BEGIN CERTIFICATE-----"))
+	var chain [][]byte
+	found := 0
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		found++
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("failed to parse certificate: %w", err)
+		}
+		if containsCertificate(loaded, block.Bytes) ||
+			containsCertificate(chain, block.Bytes) {
+			continue
+		}
+		chain = append(chain, block.Bytes)
+	}
+	if found != envelopes {
+		return nil, errors.New("failed to decode a PEM CERTIFICATE block")
+	}
+	if found == 0 {
+		return nil, errors.New("no PEM CERTIFICATE blocks found")
+	}
+	return chain, nil
+}
+
+// containsCertificate reports whether certs holds the DER bytes der.
+func containsCertificate(certs [][]byte, der []byte) bool {
+	for _, c := range certs {
+		if bytes.Equal(c, der) {
+			return true
+		}
+	}
+	return false
 }
 
 // handleHTTPRequest handles HTTP requests and translates them to JSON-RPC

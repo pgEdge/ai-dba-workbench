@@ -158,15 +158,15 @@ func NewIPExtractor(trustedProxyCIDRs []string) *IPExtractor {
 	for _, cidr := range trustedProxyCIDRs {
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
-			// Try parsing as a single IP address (add /32 or /128 suffix)
+			// Try parsing as a single IP address. The single-host network
+			// is built directly rather than by appending "/32" to the text,
+			// because an IPv4-mapped entry such as "::ffff:127.0.0.1" would
+			// then parse as the IPv6 network ::/32.
 			ip := net.ParseIP(cidr)
-			if ip != nil {
-				// IP address is valid (ParseIP succeeded), so adding prefix length will work
-				if ip.To4() != nil {
-					_, ipNet, _ = net.ParseCIDR(cidr + "/32") //nolint:errcheck // IP is already validated
-				} else {
-					_, ipNet, _ = net.ParseCIDR(cidr + "/128") //nolint:errcheck // IP is already validated
-				}
+			if v4 := ip.To4(); v4 != nil {
+				ipNet = &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)}
+			} else if ip != nil {
+				ipNet = &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}
 			} else {
 				log.Printf("[WARN] Ignoring invalid trusted proxy CIDR: %q", cidr)
 			}
@@ -176,7 +176,52 @@ func NewIPExtractor(trustedProxyCIDRs []string) *IPExtractor {
 		}
 	}
 
+	extractor.TrustedProxies = pairLoopbackProxies(extractor.TrustedProxies)
+
 	return extractor
+}
+
+// pairLoopbackProxies treats the IPv4 and IPv6 loopback host addresses
+// as one proxy: if the trusted networks contain one of 127.0.0.1 and ::1
+// but not the other, it appends the missing one as a single-host network.
+//
+// A reverse proxy on the same host is usually pointed at
+// "http://localhost:PORT", and localhost commonly resolves to both
+// 127.0.0.1 and ::1. nginx, for one, then alternates between the two
+// addresses, so with only 127.0.0.1 trusted some requests arrive from an
+// untrusted address. That changes TrustsRequest, and with it whether the
+// OIDC state cookie carries the "__Host-" name prefix, between the login
+// and callback requests, so the callback cannot find its cookie and the
+// login fails intermittently; the client address used for rate limiting
+// flips in the same way.
+//
+// Only the two exact host addresses are ever added, and nothing at all
+// is added when neither loopback address is trusted.
+func pairLoopbackProxies(trusted []*net.IPNet) []*net.IPNet {
+	contains := func(ip net.IP) bool {
+		for _, ipNet := range trusted {
+			if ipNet.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	hasV4 := contains(net.IPv4(127, 0, 0, 1))
+	hasV6 := contains(net.IPv6loopback)
+
+	var missing *net.IPNet
+	switch {
+	case hasV4 && !hasV6:
+		missing = &net.IPNet{IP: net.IPv6loopback, Mask: net.CIDRMask(128, 128)}
+	case hasV6 && !hasV4:
+		missing = &net.IPNet{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(32, 32)}
+	default:
+		return trusted
+	}
+
+	log.Printf("[INFO] Also trusting %s as a proxy, since the other loopback address is trusted and localhost may resolve to either", missing)
+	return append(trusted, missing)
 }
 
 // isTrustedProxy checks if the given IP is within any trusted proxy range.

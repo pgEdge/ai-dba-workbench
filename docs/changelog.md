@@ -163,6 +163,18 @@ project adheres to
   position in the ranking, so a lower-ranked chunk could be reported
   with a higher score than it earned, and the other way round. (#982)
 
+- Stop federated login failing intermittently behind a reverse proxy on
+  the same host. A proxy that points at `localhost` reaches the server
+  over both `127.0.0.1` and `::1`, and when `http.trusted_proxies` listed
+  only one of them, the login start and callback could use different
+  state cookie names, so the callback rejected the login. The server now
+  trusts both loopback addresses when the list contains either one, and
+  the packaged nginx configuration and documentation examples proxy to
+  `127.0.0.1` rather than `localhost`. A bare IPv4-mapped entry such as
+  `::ffff:10.0.0.5` in `http.trusted_proxies` now trusts that single
+  IPv4 address; it previously became the IPv6 network `::/32`, which did
+  not trust the proxy at `10.0.0.5` but did trust `::1`. (#954)
+
 - Keep an active anomaly alert's description current. The alerter
   already updated the alert's value and z-score while the anomaly
   continued, but the description, which is what the alert panel shows

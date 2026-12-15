@@ -232,6 +232,9 @@ deployment it always does. The setting is required, not advisory, for a
 production deployment behind a proxy; without it, any anonymous caller
 can block federated login for every user, and the login state cookie
 loses the protection that stops login CSRF from a sibling subdomain.
+For a proxy on the same host, list the loopback address, such as
+`127.0.0.1/32`; the server then trusts `::1` as well, so a login still works
+when the proxy reaches the server over either loopback address.
 
 The start and callback endpoints are each rate limited per client
 address, with an allowance of 240 requests a minute; a completed login

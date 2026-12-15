@@ -15,6 +15,7 @@ import {
     clearAlertAnalysisCache,
     type AlertInput,
 } from '../useAlertAnalysis';
+import { DIAGNOSIS_GUIDANCE } from '../../utils/analysisPrompts';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -171,6 +172,9 @@ describe('useAlertAnalysis', () => {
         expect(callArgs.messages[0].role).toBe('user');
         expect(callArgs.messages[0].content).toContain('High CPU Usage');
         expect(callArgs.systemPrompt).toContain('PostgreSQL database expert');
+        // Issue #959: the alert analysis blamed a missing index on pool
+        // exhaustion; it must check query statistics first.
+        expect(callArgs.systemPrompt).toContain(DIAGNOSIS_GUIDANCE);
     });
 
     it('analyze sets analysis result on success', async () => {
@@ -378,6 +382,7 @@ describe('useAlertAnalysis', () => {
             operator: '>=',
             thresholdValue: 90,
             connectionId: 5,
+            databaseName: 'ecommerce',
             triggeredAt: '2024-06-15T08:30:00Z',
         });
 
@@ -395,7 +400,7 @@ describe('useAlertAnalysis', () => {
         expect(userMessage).toContain('Metric: memory_usage');
         expect(userMessage).toContain('Current Value: 95');
         expect(userMessage).toContain('Threshold: >= 90');
-        expect(userMessage).toContain('Connection ID: 5');
+        expect(userMessage).toContain('Connection ID: 5\nDatabase: ecommerce\nTriggered At:');
         expect(userMessage).toContain('Triggered At: 2024-06-15T08:30:00Z');
     });
 
@@ -417,6 +422,7 @@ describe('useAlertAnalysis', () => {
 
         expect(userMessage).toContain('Description: N/A');
         expect(userMessage).toContain('Current Value: N/A');
+        expect(userMessage).not.toContain('Database:');
     });
 
     it('fetches connection context', async () => {

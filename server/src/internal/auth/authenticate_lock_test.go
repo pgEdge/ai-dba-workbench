@@ -523,3 +523,74 @@ func TestProvisionFederatedUserLockedSurfacesDatabaseErrors(t *testing.T) {
 		t.Fatal("provisioning through a closed store succeeded")
 	}
 }
+
+// TestResolveFederatedUserRechecksTheSubjectUnderTheLock starts two first
+// logins for one new subject, holds both whilst they hash their unusable
+// password with the lock free, then lets them finish. The second to take the
+// lock must find the account the first created rather than try to create
+// another, so both return the same account and only one user.create event is
+// recorded.
+func TestResolveFederatedUserRechecksTheSubjectUnderTheLock(t *testing.T) {
+	store, cleanup := createTestAuthStoreForStore(t)
+	defer cleanup()
+
+	g := blockingGenerate(t)
+	results := make(chan resolveResult, 2)
+	for range 2 {
+		go func() {
+			user, err := store.ResolveFederatedUser(testIdentity(),
+				FederationOptions{ProvisionUsers: true})
+			results <- resolveResult{user: user, err: err}
+		}()
+	}
+	awaitEntry(t, g, results)
+	awaitEntry(t, g, results)
+
+	g.release()
+	var ids []int64
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("ResolveFederatedUser: %v", r.err)
+		}
+		ids = append(ids, r.user.ID)
+	}
+	if ids[0] != ids[1] {
+		t.Errorf("the two logins resolved to accounts %d and %d, want one account",
+			ids[0], ids[1])
+	}
+	if got := len(federatedEvents(t, store, "user.create")); got != 1 {
+		t.Errorf("recorded %d user.create event(s), want 1", got)
+	}
+}
+
+// TestResolveFederatedUserFailsWhenTheRecheckFails covers the subject lookup
+// under the lock failing after the unlocked lookup and the hash succeeded.
+func TestResolveFederatedUserFailsWhenTheRecheckFails(t *testing.T) {
+	store, cleanup := createTestAuthStoreForStore(t)
+	defer cleanup()
+
+	g := blockingGenerate(t)
+	results := make(chan resolveResult, 1)
+	go func() {
+		user, err := store.ResolveFederatedUser(testIdentity(),
+			FederationOptions{ProvisionUsers: true})
+		results <- resolveResult{user: user, err: err}
+	}()
+	awaitEntry(t, g, results)
+	if err := store.db.Close(); err != nil {
+		g.release()
+		<-results
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	g.release()
+	if r := <-results; r.err == nil {
+		t.Fatal("provisioning succeeded although the re-check could not run")
+	}
+}
+
+type resolveResult struct {
+	user *StoredUser
+	err  error
+}

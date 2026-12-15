@@ -207,8 +207,8 @@ type invalidIndexLister func(ctx context.Context, settledOnly bool) (map[string]
 // invalidIndexesQuery returns the catalog read for an
 // invalidIndexLister: settledInvalidIndexesSQL with settledOnly and
 // invalidIndexesSQL otherwise. It runs on the user's monitored
-// connection around their statements, so it carries sqlmarker.Comment
-// for the Top Queries panel to hide (issue #960).
+// connection around their concurrent index builds, so it carries
+// sqlmarker.Comment for the Top Queries panel to hide (issue #960).
 func invalidIndexesQuery(settledOnly bool) string {
 	if settledOnly {
 		return sqlmarker.Tag(settledInvalidIndexesSQL)

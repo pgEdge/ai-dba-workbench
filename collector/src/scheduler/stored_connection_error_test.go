@@ -660,18 +660,15 @@ func TestExecuteProbeForConnection_CancelsHeldFailure(t *testing.T) {
 		ps.afterFunc = timers.afterFunc
 		return ps, timers
 	}
+	// The connection takes the fixture's host, port, user and stored
+	// password, so it connects with whatever credentials the test
+	// database needs rather than relying on PGPASSWORD.
 	reachable := func(t *testing.T, name string) database.MonitoredConnection {
 		t.Helper()
-		return database.MonitoredConnection{
-			ID:           seedTestConnection(t, f, fmt.Sprintf("%s-%d", name, time.Now().UnixNano())),
-			Name:         name,
-			Host:         "127.0.0.1",
-			Port:         5432,
-			DatabaseName: "postgres",
-			Username:     "postgres",
-			SSLMode:      sql.NullString{String: "disable", Valid: true},
-			UpdatedAt:    time.Now(),
-		}
+		conn := makeMonitoredConn(f)
+		conn.ID = seedTestConnection(t, f, fmt.Sprintf("%s-%d", name, time.Now().UnixNano()))
+		conn.Name = name
+		return conn
 	}
 
 	t.Run("a probe that executes cancels the write", func(t *testing.T) {

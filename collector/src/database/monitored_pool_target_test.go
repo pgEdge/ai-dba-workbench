@@ -389,6 +389,24 @@ func TestLookupWithin(t *testing.T) {
 			t.Errorf("got %v, %v, want no addresses and a deadline error", addrs, err)
 		}
 	})
+
+	t.Run("stops when the caller's context ends", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		// The bound is far off and the lookup never answers, so only
+		// the caller's cancellation can end the wait.
+		lookup := lookupWithin(time.Minute, func(context.Context, string) ([]string, error) {
+			<-release
+			return []string{"192.0.2.1"}, nil
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		addrs, err := lookup(ctx, "db.example.com")
+		if !errors.Is(err, context.Canceled) || addrs != nil {
+			t.Errorf("got %v, %v, want no addresses and a cancellation error", addrs, err)
+		}
+	})
 }
 
 // TestMonitoredPool_BoundsLookup checks that every connect of a

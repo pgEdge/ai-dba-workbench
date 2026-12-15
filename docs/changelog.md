@@ -796,15 +796,15 @@ project adheres to
   `hostaddr` for a name whose DNS server answers more slowly; when a
   host name resolves to more than one address, the collector now
   connects to the first address only, so set the connection's
-  `hostaddr` where another address should be used. A collector schema migration replaces the
-  error text already stored for connections and in the description of
-  every connection alert, whether active, acknowledged or cleared, and
-  discards any AI analysis cached for those alerts. The collector no
-  longer changes a connection's `updated_at` time when it records or
-  clears a connection error. This removes the cause from the web
-  client and from alerts, so administrators should look in the
-  collector log, or the server log for the server's own connections,
-  for the reason a connection fails.
+  `hostaddr` where another address should be used. A collector schema
+  migration replaces the error text already stored for connections and
+  in the description of every connection alert, whether active,
+  acknowledged or cleared, and discards any AI analysis cached for those
+  alerts. The collector no longer changes a connection's `updated_at`
+  time when it records or clears a connection error. This removes the
+  cause from the web client and from alerts, so administrators should
+  look in the collector log, or the server log for the server's own
+  connections, for the reason a connection fails.
 
 ## [2.0.0-beta1] - 2026-11-12
 

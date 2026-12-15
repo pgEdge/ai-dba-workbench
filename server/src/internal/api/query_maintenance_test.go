@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
@@ -600,5 +601,117 @@ func TestListInvalidIndexes_QualifiedAndSkipsBuildsInProgress(t *testing.T) {
 		case <-time.After(30 * time.Second):
 			t.Error("an index build did not finish")
 		}
+	}
+}
+
+// TestListInvalidIndexes_ReindexWaitingForSnapshotsNamesMainTable holds
+// another session's REINDEX TABLE CONCURRENTLY at its wait for older
+// snapshots, where its progress row names the main table whilst the
+// TOAST table's new index is still INVALID. The settled read must not
+// attribute that TOAST index, which only the test of an index on the
+// TOAST table of the progress row's table catches.
+func TestListInvalidIndexes_ReindexWaitingForSnapshotsNamesMainTable(t *testing.T) {
+	if os.Getenv("SKIP_DB_TESTS") != "" {
+		t.Skip("Skipping database test (SKIP_DB_TESTS is set)")
+	}
+	connStr := os.Getenv("TEST_AI_WORKBENCH_SERVER")
+	if connStr == "" {
+		t.Skip("TEST_AI_WORKBENCH_SERVER not set, skipping database test")
+	}
+	ctx := context.Background()
+	setup, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer setup.Close()
+
+	if _, err := setup.Exec(ctx, `DROP SCHEMA IF EXISTS issue955_t CASCADE;
+		CREATE SCHEMA issue955_t;
+		CREATE TABLE issue955_t.issue955_snap (c int, d text);
+		CREATE INDEX issue955_snap_idx ON issue955_t.issue955_snap (c)`); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	defer func() {
+		_, _ = setup.Exec(ctx, "DROP SCHEMA IF EXISTS issue955_t CASCADE")
+	}()
+
+	// A repeatable read transaction's snapshot holds the REINDEX once
+	// it has built its new indexes and before it marks them valid.
+	holder, err := setup.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }()
+	if _, err := holder.Exec(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("take a snapshot: %v", err)
+	}
+	built := make(chan error, 1)
+	go func() {
+		_, err := setup.Exec(ctx,
+			"REINDEX TABLE CONCURRENTLY issue955_t.issue955_snap")
+		built <- err
+	}()
+
+	var toastCCNew string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := setup.QueryRow(ctx, `SELECT format('%I.%I', n.nspname, c.relname) `+
+			`FROM pg_catalog.pg_stat_progress_create_index p, `+
+			`pg_catalog.pg_index i `+
+			`JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid `+
+			`JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace `+
+			`WHERE p.relid = 'issue955_t.issue955_snap'::regclass `+
+			`AND p.phase = 'waiting for old snapshots' `+
+			`AND i.indrelid = (SELECT t.reltoastrelid FROM pg_catalog.pg_class t `+
+			`WHERE t.oid = p.relid) `+
+			`AND NOT i.indisvalid`).Scan(&toastCCNew)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the REINDEX never waited for old snapshots: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pool, err := openQueryPool(ctx, connStr, "issue-955-test", nil)
+	if err != nil {
+		t.Fatalf("openQueryPool: %v", err)
+	}
+	defer pool.Close()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+
+	indexes, err := listInvalidIndexes(conn.Conn().PgConn())(ctx, true)
+	if err != nil {
+		t.Fatalf("listInvalidIndexes: %v", err)
+	}
+	found := false
+	for _, index := range indexes {
+		if index.name == toastCCNew {
+			found = true
+			if !index.unattributable {
+				t.Errorf("%s attributable: %v", toastCCNew,
+					invalidIndexNames(indexes))
+			}
+		}
+	}
+	if !found {
+		t.Errorf("%s not listed: %v", toastCCNew, invalidIndexNames(indexes))
+	}
+
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	select {
+	case err := <-built:
+		if err != nil {
+			t.Errorf("REINDEX: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("the REINDEX did not finish")
 	}
 }

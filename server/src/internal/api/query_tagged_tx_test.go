@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -260,6 +261,26 @@ func TestRunReadOnlyStatements_LostConnectionAfterFailedStatement(t *testing.T) 
 	}
 	if len(results) != 1 || results[0].Error == "" {
 		t.Fatalf("results = %+v, want one failed statement", results)
+	}
+}
+
+// TestRunReadOnlyStatements_TimeoutIsDescribed checks that a statement
+// cut off by the request deadline reports the limit that applied rather
+// than the driver's cancellation error (issue #955).
+func TestRunReadOnlyStatements_TimeoutIsDescribed(t *testing.T) {
+	tr := &cancelingTracer{}
+	pool, ctx := newCancelingPool(t, tr)
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+
+	results, err := runReadOnlyStatements(ctx, pool,
+		[]string{"SELECT pg_sleep(30)"}, defaultRowLimit, 1, queryTimeout)
+	if err != nil {
+		t.Fatalf("runReadOnlyStatements: %v", err)
+	}
+	if len(results) != 1 ||
+		!strings.Contains(results[0].Error, "query timed out after 30 seconds.") {
+		t.Fatalf("results = %+v, want a described timeout", results)
 	}
 }
 

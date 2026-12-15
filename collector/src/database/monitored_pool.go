@@ -777,10 +777,12 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 	// attempts different addresses, and pgx starts connect_timeout
 	// afresh when the address changes, so give every connect its own
 	// lookup that resolves each host name once (see resolveOnce).
-	// pgxpool hands BeforeConnect a copy of the config for that connect
-	// alone, so wrapping its LookupFunc leaves the pool's own untouched.
+	// pgx also runs the lookup before connect_timeout starts, so bound
+	// it separately (see lookupWithin). pgxpool hands BeforeConnect a
+	// copy of the config for that connect alone, so wrapping its
+	// LookupFunc leaves the pool's own untouched.
 	config.BeforeConnect = func(_ context.Context, connConfig *pgx.ConnConfig) error {
-		connConfig.LookupFunc = resolveOnce(connConfig.LookupFunc)
+		connConfig.LookupFunc = resolveOnce(lookupWithin(MonitoredLookupTimeout, connConfig.LookupFunc))
 		return nil
 	}
 
@@ -847,6 +849,37 @@ func resolveOnce(lookup pgconn.LookupFunc) pgconn.LookupFunc {
 	}
 }
 
+// lookupWithin returns a lookup that gives up after timeout, returning
+// an error wrapping context.DeadlineExceeded. pgx (v5.12.0) resolves the
+// host name on the caller's context before its connect_timeout starts,
+// so without this a name whose DNS answers slowly would add its delay
+// to a filtered port's connect_timeout but not to a refused port's
+// immediate failure, which the scheduler's fixed hold would then not
+// hide (see MonitoredLookupTimeout). The lookup runs in its own
+// goroutine, so the bound holds even for a resolver that ignores the
+// context; such a lookup's late answer is discarded.
+func lookupWithin(timeout time.Duration, lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	type answer struct {
+		addrs []string
+		err   error
+	}
+	return func(ctx context.Context, host string) ([]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		done := make(chan answer, 1)
+		go func() {
+			addrs, err := lookup(ctx, host)
+			done <- answer{addrs: addrs, err: err}
+		}()
+		select {
+		case a := <-done:
+			return a.addrs, a.err
+		case <-ctx.Done():
+			return nil, fmt.Errorf("lookup %s: %w", host, ctx.Err())
+		}
+	}
+}
+
 // createMonitoredPool creates a pgxpool.Pool for a monitored connection
 func createMonitoredPool(ctx context.Context, connStr string, maxConns int, maxIdleSeconds int) (*pgxpool.Pool, error) {
 	config, err := monitoredPoolConfig(connStr, maxConns, maxIdleSeconds)
@@ -901,13 +934,21 @@ var monitoredConnStringKeys = []string{
 
 // MonitoredConnectTimeout is the connect_timeout of every monitored
 // connection: the longest a connect attempt to one address of a
-// monitored server takes to fail and, since only one address is
-// tried (see firstAddressOnly), the longest any connect takes to
-// fail. The scheduler defers the write of a failed connect to
-// connections.connection_error until this long, plus a fixed margin
-// covering the probe's setup before it dials, after the probe started,
-// so that a refused port and a filtered one are stored at the same time.
+// monitored server takes to fail once its host name is resolved and,
+// since only one address is tried (see firstAddressOnly), the longest
+// any connect takes to fail after its lookup. The scheduler defers
+// the write of a failed connect to connections.connection_error until
+// MonitoredLookupTimeout plus this long, plus a fixed margin covering
+// the probe's setup before it dials, after the probe started, so that a
+// refused port and a filtered one are stored at the same time.
 const MonitoredConnectTimeout = 10 * time.Second
+
+// MonitoredLookupTimeout bounds the host name lookup of every connect
+// to a monitored server (see lookupWithin). pgx resolves the name
+// before connect_timeout starts, so this time is added to
+// MonitoredConnectTimeout to give the longest any connect takes to
+// fail, which is what the scheduler's failed-connect hold must cover.
+const MonitoredLookupTimeout = 5 * time.Second
 
 // buildMonitoredConnectionParams returns the libpq parameters for a
 // monitored connection, with an optional database name override.

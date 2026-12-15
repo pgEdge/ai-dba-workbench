@@ -789,12 +789,14 @@ project adheres to
   including when a probe runs out of time before it connects, and a
   connect that times out during a query is reported as a connection
   error rather than as a query timeout. The collector records a failed
-  connection no sooner than eleven seconds after the probe started, so
+  connection no sooner than sixteen seconds after the probe started, so
   the time at which the message appears no longer shows whether the
-  port refused the connection or did not answer; when a host name
-  resolves to more than one address, the collector now connects to the
-  first address only, so set the connection's `hostaddr` where another
-  address should be used. A collector schema migration replaces the
+  port refused the connection or did not answer; the collector abandons
+  a host name lookup after five seconds, so set the connection's
+  `hostaddr` for a name whose DNS server answers more slowly; when a
+  host name resolves to more than one address, the collector now
+  connects to the first address only, so set the connection's
+  `hostaddr` where another address should be used. A collector schema migration replaces the
   error text already stored for connections and in the description of
   every connection alert, whether active, acknowledged or cleared, and
   discards any AI analysis cached for those alerts. The collector no

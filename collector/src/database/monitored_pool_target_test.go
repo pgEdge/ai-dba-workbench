@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -338,6 +339,100 @@ func TestResolveOnce(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s looked up %d times, want 1", host, n)
 		}
+	}
+}
+
+// TestLookupWithin checks that the lookup passes an answer or error
+// through when it arrives in time, and otherwise gives up at the bound
+// with an error wrapping context.DeadlineExceeded, even when the lookup
+// it wraps ignores its context, as a slow DNS server would make it.
+func TestLookupWithin(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("lookup failed")
+
+	t.Run("answer in time", func(t *testing.T) {
+		t.Parallel()
+		lookup := lookupWithin(time.Minute, func(ctx context.Context, host string) ([]string, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("the wrapped lookup ran without a deadline")
+			}
+			return []string{"192.0.2.1"}, nil
+		})
+		addrs, err := lookup(context.Background(), "db.example.com")
+		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.1" {
+			t.Errorf("got %v, %v, want [192.0.2.1]", addrs, err)
+		}
+	})
+
+	t.Run("error in time", func(t *testing.T) {
+		t.Parallel()
+		lookup := lookupWithin(time.Minute, func(context.Context, string) ([]string, error) {
+			return nil, lookupErr
+		})
+		if _, err := lookup(context.Background(), "db.example.com"); !errors.Is(err, lookupErr) {
+			t.Errorf("err = %v, want %v", err, lookupErr)
+		}
+	})
+
+	t.Run("gives up at the bound", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		// The answer never comes before the bound, and the lookup does
+		// not watch its context.
+		lookup := lookupWithin(10*time.Millisecond, func(context.Context, string) ([]string, error) {
+			<-release
+			return []string{"192.0.2.1"}, nil
+		})
+		addrs, err := lookup(context.Background(), "db.example.com")
+		if !errors.Is(err, context.DeadlineExceeded) || addrs != nil {
+			t.Errorf("got %v, %v, want no addresses and a deadline error", addrs, err)
+		}
+	})
+}
+
+// TestMonitoredPool_BoundsLookup checks that every connect of a
+// monitored pool runs its lookup under a MonitoredLookupTimeout
+// deadline, and that a sslmode=prefer connect whose lookup fails does
+// not look the name up again for its plain-text retry, so a slow DNS
+// answer is waited for at most once per connect.
+func TestMonitoredPool_BoundsLookup(t *testing.T) {
+	t.Parallel()
+	cfg, err := monitoredPoolConfig("host=db.example.com port=5432 user=u dbname=d sslmode=prefer", 1, 0)
+	if err != nil {
+		t.Fatalf("monitoredPoolConfig: %v", err)
+	}
+	var mu sync.Mutex
+	var remaining []time.Duration
+	lookupErr := errors.New("lookup failed")
+	cfg.ConnConfig.LookupFunc = func(ctx context.Context, _ string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = append(remaining, time.Until(deadline))
+		} else {
+			remaining = append(remaining, -1)
+		}
+		return nil, lookupErr
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer pool.Close()
+
+	before := time.Now()
+	if err := pool.Ping(context.Background()); !errors.Is(err, lookupErr) {
+		t.Fatalf("err = %v, want the lookup error", err)
+	}
+	elapsed := time.Since(before)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(remaining) != 1 {
+		t.Fatalf("looked up %d times, want once", len(remaining))
+	}
+	if remaining[0] > MonitoredLookupTimeout || remaining[0] < MonitoredLookupTimeout-elapsed {
+		t.Errorf("lookup deadline %v away, want MonitoredLookupTimeout (%v)", remaining[0], MonitoredLookupTimeout)
 	}
 }
 

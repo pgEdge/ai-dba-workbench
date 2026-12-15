@@ -785,12 +785,15 @@ func TestFailedConnectDelay(t *testing.T) {
 		// TestMain builds a scheduler before it lowers the default, so
 		// this fails if either the default or NewProbeScheduler's use
 		// of it changes.
-		if productionFailedConnectFloor != 11*time.Second {
-			t.Errorf("production floor = %v, want MonitoredConnectTimeout plus a 1s margin (11s)",
+		if productionFailedConnectFloor != 16*time.Second {
+			t.Errorf("production floor = %v, want MonitoredLookupTimeout plus MonitoredConnectTimeout plus a 1s margin (16s)",
 				productionFailedConnectFloor)
 		}
 		if database.MonitoredConnectTimeout != 10*time.Second {
 			t.Errorf("MonitoredConnectTimeout = %v, want the 10s connect_timeout", database.MonitoredConnectTimeout)
+		}
+		if database.MonitoredLookupTimeout != 5*time.Second {
+			t.Errorf("MonitoredLookupTimeout = %v, want the 5s lookup bound", database.MonitoredLookupTimeout)
 		}
 	})
 

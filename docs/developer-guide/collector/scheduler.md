@@ -556,11 +556,13 @@ unreachable. Recording or clearing the error leaves
 `connections.updated_at` unchanged.
 
 The scheduler writes a connect failure no sooner
-than eleven seconds after the probe started: the
-ten seconds of `database.MonitoredConnectTimeout`,
-which is also the collector's `connect_timeout`,
-plus a one-second margin (`failedConnectMargin`)
-for the probe's setup before it dials. A refused
+than sixteen seconds after the probe started: the
+five seconds of `database.MonitoredLookupTimeout`,
+which bounds the host name lookup, the ten seconds
+of `database.MonitoredConnectTimeout`, which is also
+the collector's `connect_timeout`, and a one-second
+margin (`failedConnectMargin`) for the probe's setup
+before it dials. A refused
 port and a filtered port are therefore stored at
 the same point, and polling the column cannot tell
 them apart. The
@@ -572,7 +574,15 @@ connection has at most one write waiting; a later
 probe that connects cancels it, and stopping the
 scheduler drops it.
 
-The timeout bounds every failed connect because
+The lookup bound and the timeout together bound
+every failed connect. The driver resolves the host
+name before `connect_timeout` starts, so without
+its own bound a slow DNS answer would delay a
+filtered port's failure but not a refused one's,
+and the stored error would appear later for the
+filtered port; the collector therefore abandons a
+lookup after `MonitoredLookupTimeout` and fails the
+connect. The timeout covers the dialling because
 the collector dials one address per connection. The
 driver applies `connect_timeout` to each address a
 host name resolves to, so the collector keeps only

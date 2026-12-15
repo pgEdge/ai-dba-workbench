@@ -296,7 +296,10 @@ release 1.0.0 tried each address in turn. A host name that resolves to
 both an IPv6 and an IPv4 address, for example, is reached only on the
 first address returned. Set the connection's `hostaddr` to the address
 the collector should use when the first address of such a host does
-not accept connections.
+not accept connections. The 2.0.0 collector also abandons a host name
+lookup that takes longer than five seconds and records the connection
+as failed, so set `hostaddr` for a host whose name resolves more
+slowly.
 
 The internal ranges now include the IPv6 unspecified address `::`, the
 IPv4-compatible range `::/96`, the SIIT range `::ffff:0:0:0/96`, the NAT64

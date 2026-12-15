@@ -233,9 +233,10 @@ moved.
   error; migration 35 replaced older text there and in the description
   of every `connection` alert, whatever its status, and nulled any
   `ai_analysis` cached from the old text. A connect failure is written
-  no sooner than `database.MonitoredConnectTimeout` (10 s, the collector's
-  `connect_timeout`) plus `failedConnectMargin` (1 s, the setup before
-  pgx dials) after the probe started (the scheduler's
+  no sooner than `database.MonitoredLookupTimeout` (5 s, the bound on
+  the host name lookup) plus `database.MonitoredConnectTimeout` (10 s,
+  the collector's `connect_timeout`) plus `failedConnectMargin` (1 s, the
+  setup before pgx dials) after the probe started (the scheduler's
   `scheduleFailedConnect`, on a timer so the probe's slots are freed),
   so polling `connection_error` cannot tell a refusal from a timeout.
   pgx applies `connect_timeout` per resolved address, so the collector
@@ -246,7 +247,10 @@ moved.
   them on different addresses, each with its own `connect_timeout`;
   the pool's `BeforeConnect` installs `resolveOnce` so every attempt
   of one connect reuses the first answer. Removing it reopens the gap
-  for round-robin names.
+  for round-robin names. pgx resolves before `connect_timeout` starts,
+  so `resolveOnce` wraps `lookupWithin(MonitoredLookupTimeout, ...)`;
+  removing that bound lets a slow DNS zone delay a filtered port's
+  failure past the floor but not a refused port's.
   `SetConnectionError` must not stamp `updated_at`: `query_datastore`
   returns that column, and the time of each failure tells a refusal
   from a timeout. On the server, the issue #850 rule above covers the

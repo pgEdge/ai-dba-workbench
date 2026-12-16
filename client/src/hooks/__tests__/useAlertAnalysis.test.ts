@@ -79,6 +79,12 @@ vi.mock('../../utils/agenticLoop', () => ({
     runAgenticLoop: (...args: unknown[]) => mockRunAgenticLoop(...args),
 }));
 
+const mockCreateSqlValidator = vi.fn();
+
+vi.mock('../../utils/sqlValidation', () => ({
+    createSqlValidator: (...args: unknown[]) => mockCreateSqlValidator(...args),
+}));
+
 vi.mock('../../utils/timelineEvents', () => ({
     fetchTimelineEventsCentered: vi.fn().mockResolvedValue(''),
 }));
@@ -457,6 +463,20 @@ describe('useAlertAnalysis', () => {
         expect(systemPrompt).toContain(
             "database_name is fixed to the alert's database");
     });
+
+    it.each([['ecommerce'], [undefined]])(
+        'validates SQL against alert database %s',
+        async (databaseName) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(
+                    makeAlertInput({ connectionId: 7, databaseName }));
+            });
+
+            expect(mockCreateSqlValidator)
+                .toHaveBeenCalledWith(7, databaseName);
+        });
 
     it.each([0, -1, 1.5, Number.NaN, null, undefined])(
         'refuses to analyze an alert with connection id %s',

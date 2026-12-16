@@ -213,7 +213,8 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
                 maxIterations,
                 onActiveTools: setActiveTools,
                 onProgress: setProgressMessage,
-                validateSqlBlocks: createSqlValidator(alert.connectionId),
+                validateSqlBlocks: createSqlValidator(
+                    alert.connectionId, alert.databaseName),
                 prepareToolInput: pinToolConnection(
                     tools, alert.connectionId, alert.databaseName,
                 ),

@@ -439,6 +439,25 @@ describe('useAlertAnalysis', () => {
         expect(onlyOfferedTools).toBe(true);
     });
 
+    it.each([
+        ['ecommerce', { database_name: 'ecommerce', connection_id: 7 }],
+        [undefined, { connection_id: 7 }],
+    ])('pins database_name to alert database %s', async (databaseName, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(
+                makeAlertInput({ connectionId: 7, databaseName }));
+        });
+
+        const { prepareToolInput, systemPrompt } =
+            mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput('get_schema_info', { database_name: 'other' }))
+            .toEqual(expected);
+        expect(systemPrompt).toContain(
+            "database_name is fixed to the alert's database");
+    });
+
     it.each([0, -1, 1.5, Number.NaN, null, undefined])(
         'refuses to analyze an alert with connection id %s',
         async (connectionId) => {

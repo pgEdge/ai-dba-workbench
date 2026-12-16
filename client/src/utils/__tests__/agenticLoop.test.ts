@@ -395,6 +395,21 @@ describe('runAgenticLoop', () => {
                 .toBe('Note: this call ran with connection_id=7.\n\nok');
         });
 
+        it('notes an argument prepareToolInput removed', async () => {
+            const { sent, result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput: (_name, input) => {
+                    const { query, ...rest } = input ?? {};
+                    return { ...rest, connection_id: 7, other: query };
+                },
+            });
+
+            expect(sent.arguments)
+                .toEqual({ connection_id: 7, other: 'SELECT 1' });
+            expect(result.text).toBe('Note: this call ran with '
+                + 'connection_id=7, other="SELECT 1", query removed.\n\nok');
+        });
+
         it('adds no note when prepareToolInput changes nothing', async () => {
             const { result } = await runOneToolCall({
                 ...baseOptions,

@@ -45,7 +45,9 @@ describe('pinToolConnection', () => {
         ['get_blackouts', {}, { connection_id: 7 }],
         ['get_blackouts', { connection_id: '99' }, { connection_id: 7 }],
         ['get_schema_info', { connection_id: 99, database_name: 'app' },
-            { connection_id: 7, database_name: 'app' }],
+            { connection_id: 7 }],
+        ['test_query', { query: 'SELECT 1', database_name: 'other' },
+            { connection_id: 7, query: 'SELECT 1' }],
         ['test_query', { connection_id: 99, query: 'SELECT 1' },
             { connection_id: 7, query: 'SELECT 1' }],
         ['query_datastore',
@@ -55,6 +57,40 @@ describe('pinToolConnection', () => {
             { source: 'pg_stat_statements', connection_ids: [7] }],
     ])('pins %s %j to the alert connection', (name, input, expected) => {
         expect(pin(name, input)).toEqual(expected);
+    });
+
+    describe('with the alert database', () => {
+        const pinDb = pinToolConnection(
+            [...ALERT_ANALYSIS_TOOLS, KB_TOOL],
+            ALERT_CONNECTION,
+            'appdb',
+        );
+
+        it.each([
+            ['get_schema_info', { database_name: 'other' },
+                { connection_id: 7, database_name: 'appdb' }],
+            ['get_schema_info', {},
+                { connection_id: 7, database_name: 'appdb' }],
+            ['test_query', { query: 'SELECT 1', database_name: 'postgres' },
+                { connection_id: 7, query: 'SELECT 1',
+                    database_name: 'appdb' }],
+            ['get_alert_rules', { connection_id: 99 }, { connection_id: 7 }],
+        ])('pins %s %j to the alert database', (name, input, expected) => {
+            expect(pinDb(name, input)).toEqual(expected);
+        });
+
+        it('leaves a tool without database_name unchanged', () => {
+            const input = { query: 'vacuum', database_name: 'other' };
+            expect(pinDb('search_knowledgebase', input)).toBe(input);
+        });
+
+        it('treats an empty database name as none', () => {
+            const pinEmpty = pinToolConnection(
+                ALERT_ANALYSIS_TOOLS, ALERT_CONNECTION, '',
+            );
+            expect(pinEmpty('get_schema_info', { database_name: 'other' }))
+                .toEqual({ connection_id: 7 });
+        });
     });
 
     it('pins a tool call with no arguments', () => {

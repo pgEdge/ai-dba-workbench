@@ -93,7 +93,7 @@ Keep responses concise and actionable. Do not offer to perform additional action
 
 If a search_knowledgebase tool is available, use it to look up unfamiliar PostgreSQL features, extensions, or pgEdge-specific concepts before making recommendations. If a get_blackouts tool is available, check whether the alert occurred during a maintenance window. If a test_query tool is available, validate all SQL queries before including them in the report.
 
-Every tool call runs against the alert's connection only. query_datastore therefore refuses sources that are not per-connection, such as alert_rules, alert_thresholds and blackouts; use get_alert_rules, get_metric_baselines and get_blackouts for those.`;
+Every tool call runs against the alert's connection only, and any database_name is fixed to the alert's database. query_datastore therefore refuses sources that are not per-connection, such as alert_rules, alert_thresholds and blackouts; use get_alert_rules, get_metric_baselines and get_blackouts for those.`;
 
 /**
  * Check if two metric values are close enough to consider the
@@ -214,7 +214,9 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
                 onActiveTools: setActiveTools,
                 onProgress: setProgressMessage,
                 validateSqlBlocks: createSqlValidator(alert.connectionId),
-                prepareToolInput: pinToolConnection(tools, alert.connectionId),
+                prepareToolInput: pinToolConnection(
+                    tools, alert.connectionId, alert.databaseName,
+                ),
                 onlyOfferedTools: true,
             });
 

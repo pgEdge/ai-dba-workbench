@@ -68,6 +68,10 @@ function describeChangedInput(
         .filter(([key, value]) =>
             JSON.stringify(value) !== JSON.stringify(raw?.[key]))
         .map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+    const removed = Object.keys(raw ?? {})
+        .filter(key => !(key in (sent ?? {})))
+        .map(key => `${key} removed`);
+    changed.push(...removed);
     return changed.length > 0
         ? `Note: this call ran with ${changed.join(', ')}.\n\n`
         : '';

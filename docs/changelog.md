@@ -787,8 +787,8 @@ project adheres to
   (#850)
 
 - Run alert analysis only with its offered tools, pinned to the alerted
-  connection, so a saved analysis cannot carry another connection's
-  data to users who can see the alert.
+  connection and database, so a saved analysis cannot carry another
+  connection's data to users who can see the alert.
 
 ## [2.0.0-beta1] - 2026-11-12
 

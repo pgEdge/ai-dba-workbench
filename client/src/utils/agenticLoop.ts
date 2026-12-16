@@ -44,6 +44,14 @@ export interface AgenticLoopOptions {
      * resolve to null, leaves the text untouched.
      */
     validateSqlBlocks?: SqlBlockValidator;
+    /**
+     * Rewrites a tool call's arguments before it is executed; the
+     * model's own tool_use block is replayed to it unchanged.
+     */
+    prepareToolInput?: (
+        toolName: string,
+        input: Record<string, unknown> | undefined,
+    ) => Record<string, unknown> | undefined;
 }
 
 /** The report an agentic loop produced. */
@@ -366,7 +374,9 @@ async function continueReport(
 export async function runAgenticLoop(
     options: AgenticLoopOptions,
 ): Promise<AgenticLoopResult> {
-    const { messages, maxIterations, onActiveTools, onProgress } = options;
+    const {
+        messages, maxIterations, onActiveTools, onProgress, prepareToolInput,
+    } = options;
 
     let iterations = 0;
     let earlierReport = '';
@@ -441,12 +451,17 @@ export async function runAgenticLoop(
         const toolResults: ToolResult[] = [];
         for (const toolUse of toolUses) {
             try {
+                const toolName = toolUse.tool_use?.name;
+                const rawInput = toolUse.tool_use?.input;
+                const toolInput = prepareToolInput
+                    ? prepareToolInput(toolName ?? '', rawInput)
+                    : rawInput;
                 const toolResponse = await apiFetch('/api/v1/mcp/tools/call', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        name: toolUse.tool_use?.name,
-                        arguments: toolUse.tool_use?.input,
+                        name: toolName,
+                        arguments: toolInput,
                     }),
                 });
 

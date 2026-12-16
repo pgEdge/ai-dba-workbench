@@ -786,6 +786,12 @@ project adheres to
   cause. A wrong host or port therefore takes 10 seconds to report.
   (#850)
 
+- Pin every tool call an alert analysis makes to the alerted
+  connection, so a model steered by collected text such as statement
+  text can no longer read another connection the analysing user can
+  see and place that data in a saved analysis shown to every user who
+  can see the alert.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

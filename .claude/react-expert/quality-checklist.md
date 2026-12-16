@@ -1032,6 +1032,16 @@ sits outside the `maxIterations` budget deliberately, and every
 failure path (no validator, null result, non-OK response, a tool call
 instead of text, empty text) returns the original text unchanged.
 
+`runAgenticLoop` also takes an optional `prepareToolInput`, applied to
+each tool call's arguments before `/api/v1/mcp/tools/call`; the
+replayed tool_use block keeps the model's own input. Alert analysis
+passes `pinToolConnection` (`utils/pinToolConnection.ts`), which sets
+`connection_id` and `connection_ids` to the alerted connection on every
+tool whose schema declares them, injecting them when omitted, because
+the saved report is shown to everyone who can see the alert. A new
+connection-scoping parameter in `ALERT_ANALYSIS_TOOLS` must be added
+there too.
+
 `runAgenticLoop` never returns an empty report. Text written beside
 tool calls is kept when it has a `## ` heading, and replaces a final
 turn whose text has none, so a later boilerplate turn cannot overwrite

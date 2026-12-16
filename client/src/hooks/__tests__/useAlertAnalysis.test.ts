@@ -72,9 +72,6 @@ vi.mock('../../utils/mcpTools', () => ({
     getKnowledgebaseTool: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('../../utils/analysisTools', () => ({
-    ALERT_ANALYSIS_TOOLS: [],
-}));
 
 const mockRunAgenticLoop = vi.fn();
 
@@ -423,6 +420,21 @@ describe('useAlertAnalysis', () => {
         expect(userMessage).toContain('Description: N/A');
         expect(userMessage).toContain('Current Value: N/A');
         expect(userMessage).not.toContain('Database:');
+    });
+
+    it.each([
+        ['get_schema_info', { connection_id: 99 }, { connection_id: 7 }],
+        ['query_datastore', { source: 's', connection_ids: [99, 7] },
+            { source: 's', connection_ids: [7] }],
+    ])('pins %s tool calls to the alert connection', async (name, input, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(makeAlertInput({ connectionId: 7 }));
+        });
+
+        const { prepareToolInput } = mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput(name, input)).toEqual(expected);
     });
 
     it('fetches connection context', async () => {

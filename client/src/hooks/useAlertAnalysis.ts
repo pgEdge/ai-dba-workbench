@@ -17,6 +17,7 @@ import { ALERT_ANALYSIS_TOOLS } from '../utils/analysisTools';
 import { DIAGNOSIS_GUIDANCE, SQL_CODE_BLOCK_RULES } from '../utils/analysisPrompts';
 import { runAgenticLoop } from '../utils/agenticLoop';
 import { createSqlValidator } from '../utils/sqlValidation';
+import { pinToolConnection } from '../utils/pinToolConnection';
 import { fetchTimelineEventsCentered } from '../utils/timelineEvents';
 import type { Message } from '../types/llm';
 import { useAnalysisState } from './useAnalysisState';
@@ -203,6 +204,7 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
                 onActiveTools: setActiveTools,
                 onProgress: setProgressMessage,
                 validateSqlBlocks: createSqlValidator(alert.connectionId),
+                prepareToolInput: pinToolConnection(tools, alert.connectionId),
             });
 
             setAnalysis(analysisText);

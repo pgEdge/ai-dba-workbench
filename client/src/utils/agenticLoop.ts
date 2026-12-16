@@ -52,6 +52,25 @@ export interface AgenticLoopOptions {
         toolName: string,
         input: Record<string, unknown> | undefined,
     ) => Record<string, unknown> | undefined;
+    /** Refuse, without calling the server, tools not in `tools`. */
+    onlyOfferedTools?: boolean;
+}
+
+/**
+ * Name the arguments prepareToolInput changed, since the model is
+ * replayed its own input beside the result.
+ */
+function describeChangedInput(
+    raw: Record<string, unknown> | undefined,
+    sent: Record<string, unknown> | undefined,
+): string {
+    const changed = Object.entries(sent ?? {})
+        .filter(([key, value]) =>
+            JSON.stringify(value) !== JSON.stringify(raw?.[key]))
+        .map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+    return changed.length > 0
+        ? `Note: this call ran with ${changed.join(', ')}.\n\n`
+        : '';
 }
 
 /** The report an agentic loop produced. */
@@ -376,7 +395,9 @@ export async function runAgenticLoop(
 ): Promise<AgenticLoopResult> {
     const {
         messages, maxIterations, onActiveTools, onProgress, prepareToolInput,
+        onlyOfferedTools, tools,
     } = options;
+    const offered = new Set(tools.map(tool => tool.name));
 
     let iterations = 0;
     let earlierReport = '';
@@ -450,8 +471,17 @@ export async function runAgenticLoop(
         // Execute each tool call
         const toolResults: ToolResult[] = [];
         for (const toolUse of toolUses) {
+            const toolName = toolUse.tool_use?.name;
+            if (onlyOfferedTools && !offered.has(toolName ?? '')) {
+                toolResults.push({
+                    type: 'tool_result',
+                    tool_use_id: toolUse.tool_use?.id ?? '',
+                    text: `Tool "${toolName ?? ''}" is not available here.`,
+                    is_error: true,
+                });
+                continue;
+            }
             try {
-                const toolName = toolUse.tool_use?.name;
                 const rawInput = toolUse.tool_use?.input;
                 const toolInput = prepareToolInput
                     ? prepareToolInput(toolName ?? '', rawInput)
@@ -476,7 +506,8 @@ export async function runAgenticLoop(
                 toolResults.push({
                     type: 'tool_result',
                     tool_use_id: toolUse.tool_use?.id ?? '',
-                    text: resultText,
+                    text: describeChangedInput(rawInput, toolInput)
+                        + resultText,
                 });
             } catch (toolErr) {
                 toolResults.push({

@@ -71,7 +71,6 @@ describe('pinToolConnection', () => {
     it.each([
         ['search_knowledgebase', { query: 'vacuum' }],
         ['search_knowledgebase', undefined],
-        ['not_a_listed_tool', { connection_id: 99 }],
     ])('leaves %s %j unchanged', (name, input) => {
         expect(pin(name, input)).toBe(input);
     });

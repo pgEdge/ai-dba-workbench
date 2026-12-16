@@ -433,9 +433,29 @@ describe('useAlertAnalysis', () => {
             await result.current.analyze(makeAlertInput({ connectionId: 7 }));
         });
 
-        const { prepareToolInput } = mockRunAgenticLoop.mock.calls[0][0];
+        const { prepareToolInput, onlyOfferedTools } =
+            mockRunAgenticLoop.mock.calls[0][0];
         expect(prepareToolInput(name, input)).toEqual(expected);
+        expect(onlyOfferedTools).toBe(true);
     });
+
+    it.each([0, -1, 1.5, Number.NaN, null, undefined])(
+        'refuses to analyze an alert with connection id %s',
+        async (connectionId) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(makeAlertInput({
+                    connectionId: connectionId as unknown as number,
+                }));
+            });
+
+            expect(mockRunAgenticLoop).not.toHaveBeenCalled();
+            expect(mockSetError).toHaveBeenCalledWith(
+                'This alert has no valid connection to analyze.');
+            expect(mockSetLoading).toHaveBeenLastCalledWith(false);
+        },
+    );
 
     it('fetches connection context', async () => {
         const { result } = renderHook(() => useAlertAnalysis());

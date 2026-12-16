@@ -91,7 +91,9 @@ ${SQL_CODE_BLOCK_RULES}
 
 Keep responses concise and actionable. Do not offer to perform additional actions, run further queries, or investigate anything else. Do not ask follow-up questions or ask what the user would like to do next. Your analysis is displayed in a read-only report that the user cannot respond to.
 
-If a search_knowledgebase tool is available, use it to look up unfamiliar PostgreSQL features, extensions, or pgEdge-specific concepts before making recommendations. If a get_blackouts tool is available, check whether the alert occurred during a maintenance window. If a test_query tool is available, validate all SQL queries before including them in the report.`;
+If a search_knowledgebase tool is available, use it to look up unfamiliar PostgreSQL features, extensions, or pgEdge-specific concepts before making recommendations. If a get_blackouts tool is available, check whether the alert occurred during a maintenance window. If a test_query tool is available, validate all SQL queries before including them in the report.
+
+Every tool call runs against the alert's connection only. query_datastore therefore refuses sources that are not per-connection, such as alert_rules, alert_thresholds and blackouts; use get_alert_rules, get_metric_baselines and get_blackouts for those.`;
 
 /**
  * Check if two metric values are close enough to consider the
@@ -128,6 +130,14 @@ export const useAlertAnalysis = (): UseAlertAnalysisReturn => {
         setAnalysis(null);
         setProgressMessage('Gathering context...');
         setActiveTools([]);
+
+        // A missing id is dropped from tool arguments, and several tools
+        // then read every connection.
+        if (!Number.isInteger(alert.connectionId) || alert.connectionId <= 0) {
+            setError('This alert has no valid connection to analyze.');
+            setLoading(false);
+            return;
+        }
 
         // Check server-side cache (from alert object)
         if (alert.aiAnalysis && alert.aiAnalysisMetricValue != null &&
@@ -205,6 +215,7 @@ Provide remediation recommendations and any threshold tuning suggestions.`;
                 onProgress: setProgressMessage,
                 validateSqlBlocks: createSqlValidator(alert.connectionId),
                 prepareToolInput: pinToolConnection(tools, alert.connectionId),
+                onlyOfferedTools: true,
             });
 
             setAnalysis(analysisText);

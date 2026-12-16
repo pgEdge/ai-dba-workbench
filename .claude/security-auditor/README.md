@@ -1237,6 +1237,19 @@ host addresses, or that adds one when neither loopback is configured.
 A bare IPv4-mapped entry (`::ffff:a.b.c.d`) parses as that single IPv4
 host, not as `::/32`.
 
+## Alert Analysis Tool Calls Are Pinned
+
+A saved alert analysis is shown to everyone who can see the alert, so
+its tool calls must not reach another connection the analysing user
+can read. `useAlertAnalysis` passes `onlyOfferedTools: true` and
+`prepareToolInput: pinToolConnection(...)` to `runAgenticLoop`
+(`client/src/utils/agenticLoop.ts`): a tool not offered is refused
+without a server call, and every `connection_id` and `connection_ids`
+is set to the alert's connection. It also refuses an alert without a
+positive integer connection id. Report any new alert-analysis tool with
+another connection-identifying argument that `pinToolConnection` does
+not cover, or a caller that drops either option.
+
 ## Reporting
 
 Findings go in the audit report returned to the primary agent, with

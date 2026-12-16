@@ -11,16 +11,10 @@
 import type { AnalysisTool } from './mcpTools';
 
 /**
- * Build a tool-input rewriter that pins every connection-scoping
- * argument a tool's schema declares to one connection.
- *
- * A saved alert analysis is shown to everyone who can see the alert,
- * so it must not carry data from a connection they may not read, and
- * tool arguments come from a model that reads attacker-influenced text
- * such as statement text. The argument is set even when the model
- * omitted it, because omission means all connections or global scope.
- * A filter on connection_id inside query_datastore needs no pinning:
- * filters are ANDed with connection_ids, so they can only narrow it.
+ * Pin each connection argument a tool declares, injecting it when
+ * omitted: a saved alert analysis is shown to everyone who can see the
+ * alert. connection_id filters in query_datastore are ANDed with
+ * connection_ids, so they can only narrow it.
  */
 export function pinToolConnection(
     tools: AnalysisTool[],

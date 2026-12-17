@@ -252,9 +252,16 @@ var (
         WHERE id = $1 AND is_monitored = TRUE AND deleted_at IS NULL
     `)
 
+	// setConnectionErrorStatement leaves updated_at alone. That column
+	// records when someone last edited the connection, and the collector
+	// rebuilds a connection's pool when it changes; stamping it here
+	// rebuilt a healthy pool after every recovery and, because the MCP
+	// query_datastore tool returns it, recorded when each connect attempt
+	// failed or recovered, which tells a quick refusal from a slow
+	// timeout. The error path removes the pool itself.
 	setConnectionErrorStatement = sqlmarker.Tag(
-		"UPDATE connections SET connection_error = $1, " +
-			"updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL")
+		"UPDATE connections SET connection_error = $1 " +
+			"WHERE id = $2 AND deleted_at IS NULL")
 )
 
 // GetMonitoredConnections returns all connections that should be monitored
@@ -316,6 +323,17 @@ func (ds *Datastore) GetMonitoredConnectionByID(connectionID int) (MonitoredConn
 
 	return c, nil
 }
+
+// StoredConnectionError is the only text the scheduler stores in
+// connections.connection_error when it cannot connect to a monitored
+// server. The server returns that column through its cluster and
+// topology views, and the alerter copies it into connection alerts, so
+// it must not say why the attempt failed: pgx's error names the dialed
+// address and port and tells a refused connection from a timeout, a TLS
+// failure or the target's own error, such as a failed password, which
+// would let anyone able to save a connection probe the hosts and ports
+// the collector can reach. The full error goes to the collector log.
+const StoredConnectionError = "unable to connect to the database server"
 
 // SetConnectionError updates the connection_error column for a connection.
 // Pass nil to clear the error, or a string pointer to set it.

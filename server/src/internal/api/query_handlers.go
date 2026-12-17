@@ -882,10 +882,17 @@ func containsBindPlaceholder(s string) bool {
 }
 
 // safeQueryError extracts a user-facing error message from a query error.
-// For PostgreSQL errors it returns only the database message; for known
-// safe error types it returns a descriptive message; for other errors it
+// For PostgreSQL errors it returns only the database message, except for
+// errors raised whilst connecting, which describe whatever host the pool
+// dialed and so are logged and replaced with generic text; for known safe
+// error types it returns a descriptive message; for other errors it
 // returns a generic message to avoid leaking Go internals.
 func safeQueryError(prefix string, err error) string {
+	if database.IsConnectFailure(err) {
+		log.Printf("Query connection error: %v", err)
+		return fmt.Sprintf("%s: connection error; the database may be unreachable", prefix)
+	}
+
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if pgErr.Detail != "" {

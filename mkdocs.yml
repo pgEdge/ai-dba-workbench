@@ -160,6 +160,7 @@ nav:
     - Configuration Parse Errors: troubleshooting/config-parse-error.md
     - Too Many Connections: troubleshooting/too-many-connections.md
     - Connection Timeouts: troubleshooting/connection-timeout.md
+    - Unable to Connect: troubleshooting/unable-to-connect.md
     - ColdFront Metrics Storage Errors: troubleshooting/coldfront-errors.md
 
   - Developer's Guide:

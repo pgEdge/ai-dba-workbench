@@ -289,6 +289,18 @@ has no hostaddr, is such an address never connects, so change it; one
 whose host name also resolves to a permitted address connects to that
 address.
 
+When a monitored connection's `host` resolves to more than one
+permitted address, the 2.0.0 collector connects to the first of them
+only, and does not try the others when that address does not answer;
+release 1.0.0 tried each address in turn. A host name that resolves to
+both an IPv6 and an IPv4 address, for example, is reached only on the
+first address returned. Set the connection's `hostaddr` to the address
+the collector should use when the first address of such a host does
+not accept connections. The 2.0.0 collector also abandons a host name
+lookup that takes longer than five seconds and records the connection
+as failed, so set `hostaddr` for a host whose name resolves more
+slowly.
+
 The internal ranges now include the IPv6 unspecified address `::`, the
 IPv4-compatible range `::/96`, the SIIT range `::ffff:0:0:0/96`, the NAT64
 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, the 6to4 range `2002::/16`

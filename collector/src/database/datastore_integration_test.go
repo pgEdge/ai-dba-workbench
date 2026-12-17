@@ -478,18 +478,30 @@ func TestSetConnectionError(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	// Setting and clearing the error must leave updated_at alone: it
+	// would otherwise record when each connect attempt failed or
+	// recovered, and rebuild the connection's pool.
+	seeded := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := conn.Exec(ctx,
+		"UPDATE connections SET updated_at = $1 WHERE id = $2", seeded, id); err != nil {
+		t.Fatalf("seed updated_at error = %v", err)
+	}
 	msg := "kapow"
 	if err := SetConnectionError(ctx, conn, id, &msg); err != nil {
 		t.Fatalf("SetConnectionError(set) error = %v", err)
 	}
 
 	var got sql.NullString
+	var stamped time.Time
 	if err := conn.QueryRow(ctx,
-		"SELECT connection_error FROM connections WHERE id=$1", id).Scan(&got); err != nil {
+		"SELECT connection_error, updated_at FROM connections WHERE id=$1", id).Scan(&got, &stamped); err != nil {
 		t.Fatalf("readback error = %v", err)
 	}
 	if !got.Valid || got.String != "kapow" {
 		t.Errorf("got %v, want 'kapow'", got)
+	}
+	if !stamped.Equal(seeded) {
+		t.Errorf("setting the error changed updated_at to %v", stamped)
 	}
 
 	// Clear it.
@@ -497,11 +509,14 @@ func TestSetConnectionError(t *testing.T) {
 		t.Fatalf("SetConnectionError(clear) error = %v", err)
 	}
 	if err := conn.QueryRow(ctx,
-		"SELECT connection_error FROM connections WHERE id=$1", id).Scan(&got); err != nil {
+		"SELECT connection_error, updated_at FROM connections WHERE id=$1", id).Scan(&got, &stamped); err != nil {
 		t.Fatalf("readback error = %v", err)
 	}
 	if got.Valid {
 		t.Errorf("expected NULL connection_error, got %q", got.String)
+	}
+	if !stamped.Equal(seeded) {
+		t.Errorf("clearing the error changed updated_at to %v", stamped)
 	}
 
 	// A connection the server has marked deleted (issue #669) is left

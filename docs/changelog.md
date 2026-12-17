@@ -882,6 +882,38 @@ project adheres to
   now joins the always-refused cloud metadata addresses, together with
   the IPv6 forms that embed it.
 
+- [GHSA-gj3p-3mhc-8gr4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-gj3p-3mhc-8gr4):
+  stop connection errors revealing which hosts and ports the collector
+  and server can reach. When the collector could not connect to a
+  monitored server it stored the driver's full error, which the
+  cluster and topology views, `list_connections` and connection alerts
+  returned, and an MCP session on a selected connection, the query
+  endpoints and the MCP query tools could report similar detail; that
+  error names the address and tells a refused connection from a
+  timeout, a TLS failure or a failed password, so a user who could
+  save a connection could use it to probe the network. Each now
+  reports only a generic message such as `unable to connect to the
+  database server` or `Failed to establish database connection`,
+  including when a probe runs out of time before it connects, and a
+  connect that times out during a query is reported as a connection
+  error rather than as a query timeout. The collector records a failed
+  connection no sooner than sixteen seconds after the probe started, so
+  the time at which the message appears no longer shows whether the
+  port refused the connection or did not answer; the collector abandons
+  a host name lookup after five seconds, so set the connection's
+  `hostaddr` for a name whose DNS server answers more slowly; when a
+  host name resolves to more than one address, the collector now
+  connects to the first address only, so set the connection's
+  `hostaddr` where another address should be used. A collector schema
+  migration replaces the error text already stored for connections and
+  in the description of every connection alert, whether active,
+  acknowledged or cleared, and discards any AI analysis cached for those
+  alerts. The collector no longer changes a connection's `updated_at`
+  time when it records or clears a connection error. This removes the
+  cause from the web client and from alerts, so administrators should
+  look in the collector log, or the server log for the server's own
+  connections, for the reason a connection fails.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

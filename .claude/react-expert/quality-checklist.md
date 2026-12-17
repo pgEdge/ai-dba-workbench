@@ -1038,12 +1038,14 @@ replayed tool_use block keeps the model's own input. Alert analysis
 passes `pinToolConnection` (`utils/pinToolConnection.ts`), which sets
 `connection_id` and `connection_ids` to the alerted connection on every
 tool whose schema declares them, injecting them when omitted, because
-the saved report is shown to everyone who can see the alert. A declared
+the saved report is shown to everyone who can see the alert. Arguments
+the tool's schema does not declare are dropped first. A declared
 `database_name` is set to the alert's database, or removed without one.
-A changed or removed argument is named in a note before the tool result. Alert analysis also
-sets `onlyOfferedTools`, so a tool name outside `tools` gets an error
-result without a server call. A new connection-scoping parameter in
-`ALERT_ANALYSIS_TOOLS` must be added to `pinToolConnection` too.
+A changed or removed argument is named in a note before the tool
+result. Alert analysis also sets `onlyOfferedTools`, so a tool name
+outside `tools` gets an error result without a server call. A new
+connection-scoping parameter in `ALERT_ANALYSIS_TOOLS` must be added to
+`pinToolConnection` too.
 
 `runAgenticLoop` never returns an empty report. Text written beside
 tool calls is kept when it has a `## ` heading, and replaces a final

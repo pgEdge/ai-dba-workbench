@@ -11,11 +11,10 @@
 import type { AnalysisTool } from './mcpTools';
 
 /**
- * Pin each connection argument a tool declares, injecting it when
- * omitted: a saved alert analysis is shown to everyone who can see the
- * alert. connection_id filters in query_datastore are ANDed with
- * connection_ids, so they can only narrow it. A declared database_name
- * is set to databaseName, or removed when there is none.
+ * Drop arguments a tool does not declare, then pin each declared
+ * connection argument, injecting it when omitted: a saved alert
+ * analysis is shown to everyone who can see the alert. A declared
+ * database_name is set to databaseName, or removed when there is none.
  */
 export function pinToolConnection(
     tools: AnalysisTool[],
@@ -31,15 +30,23 @@ export function pinToolConnection(
 
     return (toolName, input) => {
         const properties = schemas.get(toolName);
-        const hasId = properties !== undefined && 'connection_id' in properties;
-        const hasIds = properties !== undefined
-            && 'connection_ids' in properties;
-        const hasDb = properties !== undefined
-            && 'database_name' in properties;
-        if (!hasId && !hasIds && !hasDb) {
+        if (properties === undefined) {
             return input;
         }
-        const pinned: Record<string, unknown> = { ...input };
+        const hasId = 'connection_id' in properties;
+        const hasIds = 'connection_ids' in properties;
+        const hasDb = 'database_name' in properties;
+        const declared = (key: string): boolean =>
+            Object.prototype.hasOwnProperty.call(properties, key);
+        const undeclared = Object.keys(input ?? {})
+            .some(key => !declared(key));
+        if (!hasId && !hasIds && !hasDb && !undeclared) {
+            return input;
+        }
+        const pinned: Record<string, unknown> = Object.fromEntries(
+            Object.entries(input ?? {})
+                .filter(([key]) => declared(key)),
+        );
         if (hasId) {
             pinned.connection_id = connectionId;
         }

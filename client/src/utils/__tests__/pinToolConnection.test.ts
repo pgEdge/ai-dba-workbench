@@ -79,9 +79,16 @@ describe('pinToolConnection', () => {
             expect(pinDb(name, input)).toEqual(expected);
         });
 
-        it('leaves a tool without database_name unchanged', () => {
-            const input = { query: 'vacuum', database_name: 'other' };
-            expect(pinDb('search_knowledgebase', input)).toBe(input);
+        it('drops database_name from a tool that does not take one', () => {
+            expect(pinDb('search_knowledgebase',
+                { query: 'vacuum', database_name: 'other' }))
+                .toEqual({ query: 'vacuum' });
+        });
+
+        it('drops the database_name query_metrics does not declare', () => {
+            expect(pinDb('query_metrics',
+                { probe_name: 'p', database_name: 'other' }))
+                .toEqual({ probe_name: 'p', connection_id: 7 });
         });
 
         it('treats an empty database name as none', () => {
@@ -91,6 +98,34 @@ describe('pinToolConnection', () => {
             expect(pinEmpty('get_schema_info', { database_name: 'other' }))
                 .toEqual({ connection_id: 7 });
         });
+    });
+
+    it('drops arguments a tool does not declare', () => {
+        expect(pin('search_knowledgebase', { query: 'vacuum', limit: 5 }))
+            .toEqual({ query: 'vacuum' });
+        expect(pin('query_metrics',
+            { probe_name: 'p', database_name: 'other', extra: 1 }))
+            .toEqual({ probe_name: 'p', connection_id: 7 });
+    });
+
+    it('keeps every declared argument', () => {
+        const input = {
+            probe_name: 'p', time_start: '1h', metrics: 'a,b',
+            buckets: 10, series: false,
+        };
+        expect(pin('query_metrics', input))
+            .toEqual({ ...input, connection_id: 7 });
+    });
+
+    it('does not treat inherited names as declared', () => {
+        expect(pin('search_knowledgebase',
+            { query: 'vacuum', toString: 'x' }))
+            .toEqual({ query: 'vacuum' });
+    });
+
+    it('leaves a tool not offered unchanged', () => {
+        const input = { connection_id: 99, anything: true };
+        expect(pin('not_offered', input)).toBe(input);
     });
 
     it('pins a tool call with no arguments', () => {

@@ -786,9 +786,11 @@ project adheres to
   cause. A wrong host or port therefore takes 10 seconds to report.
   (#850)
 
-- Run alert analysis only with its offered tools, pinned to the alerted
-  connection and database, so a saved analysis cannot carry another
-  connection's data to users who can see the alert.
+- Run alert analysis only with its offered tools and declared
+  arguments, pinned to the alerted connection, and to the alerted
+  database for tools that take a database name, so an analysis saved
+  from now on cannot carry another connection's data to users who can
+  see the alert. (#988)
 
 ## [2.0.0-beta1] - 2026-11-12
 

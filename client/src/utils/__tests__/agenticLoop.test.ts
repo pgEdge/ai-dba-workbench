@@ -21,6 +21,7 @@ import {
     type AgenticLoopOptions,
 } from '../agenticLoop';
 import type { LLMContentBlock, ToolResult } from '../../types/llm';
+import { pinToolConnection } from '../pinToolConnection';
 
 // Mock dependencies
 vi.mock('../apiClient', () => ({
@@ -408,6 +409,25 @@ describe('runAgenticLoop', () => {
                 .toEqual({ connection_id: 7, other: 'SELECT 1' });
             expect(result.text).toBe('Note: this call ran with '
                 + 'connection_id=7, other="SELECT 1", query removed.\n\nok');
+        });
+
+        it('notes an argument pinToolConnection drops', async () => {
+            const { sent, result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput: pinToolConnection([{
+                    name: 'query_database',
+                    description: 'Run a query',
+                    inputSchema: {
+                        type: 'object',
+                        properties: { connection_id: { type: 'integer' } },
+                        required: [],
+                    },
+                }], 7),
+            });
+
+            expect(sent.arguments).toEqual({ connection_id: 7 });
+            expect(result.text).toBe('Note: this call ran with '
+                + 'connection_id=7, query removed.\n\nok');
         });
 
         it('adds no note when prepareToolInput changes nothing', async () => {

@@ -460,8 +460,13 @@ describe('useAlertAnalysis', () => {
             mockRunAgenticLoop.mock.calls[0][0];
         expect(prepareToolInput('get_schema_info', { database_name: 'other' }))
             .toEqual(expected);
+        expect(prepareToolInput('query_metrics',
+            { probe_name: 'p', database_name: 'other' }))
+            .toEqual({ probe_name: 'p', connection_id: 7 });
         expect(systemPrompt).toContain(
-            "database_name is fixed to the alert's database");
+            'arguments a tool does not declare are removed');
+        expect(systemPrompt).toContain(
+            "database_name, where a tool takes one, is fixed to the alert's database");
     });
 
     it.each([['ecommerce'], [undefined]])(

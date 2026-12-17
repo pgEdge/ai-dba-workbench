@@ -1244,13 +1244,15 @@ its tool calls must not reach another connection the analysing user
 can read. `useAlertAnalysis` passes `onlyOfferedTools: true` and
 `prepareToolInput: pinToolConnection(...)` to `runAgenticLoop`
 (`client/src/utils/agenticLoop.ts`): a tool not offered is refused
-without a server call, and every `connection_id` and `connection_ids`
-is set to the alert's connection. A declared `database_name` is set to
-the alert's database, or removed when it has none, so `get_schema_info`
-and `test_query` cannot read another database on the same server. It
-also refuses an alert without a positive integer connection id. Report any new alert-analysis tool with
-another connection-identifying argument that `pinToolConnection` does
-not cover, or a caller that drops either option.
+without a server call, arguments the tool does not declare are
+dropped, and every `connection_id` and `connection_ids` is set to the
+alert's connection. A declared `database_name` is set to the alert's
+database, or removed when it has none, so `get_schema_info` and
+`test_query` cannot read another database on the same server. It also
+refuses an alert without a positive integer connection id. Report any
+new alert-analysis tool with another connection-identifying argument
+that `pinToolConnection` does not cover, or a caller that drops either
+option.
 
 ## Reporting
 

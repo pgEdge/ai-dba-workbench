@@ -12,13 +12,17 @@ package database
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +107,76 @@ func writeClientCert(t *testing.T, certPath, keyPath string) []byte {
 	return der
 }
 
+// sentClientCert returns the DER of the client certificate pgx presents
+// for cfg. Since pgx 5.13, sslcert and sslkey are loaded when connecting
+// rather than into TLSConfig.Certificates, so the only way to see them
+// is a handshake: cfg connects over an in-memory pipe to a stub server
+// that accepts the SSLRequest and asks for a client certificate. Server
+// verification is switched off on the existing tls.Config, rather than
+// a replacement, because pgx keys its certificate loader to that value.
+func sentClientCert(t *testing.T, cfg *pgconn.Config) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	srvCertPath := filepath.Join(dir, "server.crt")
+	srvKeyPath := filepath.Join(dir, "server.key")
+	writeClientCert(t, srvCertPath, srvKeyPath)
+	srvCert, err := tls.LoadX509KeyPair(srvCertPath, srvKeyPath)
+	if err != nil {
+		t.Fatalf("load server certificate: %v", err)
+	}
+
+	cfg.TLSConfig.InsecureSkipVerify = true
+	cfg.TLSConfig.VerifyPeerCertificate = nil
+	cfg.TLSConfig.VerifyConnection = nil
+	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+		return []string{host}, nil
+	}
+	got := make(chan []byte, 1)
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			var sslRequest [8]byte
+			if _, err := io.ReadFull(server, sslRequest[:]); err != nil {
+				got <- nil
+				return
+			}
+			if _, err := server.Write([]byte{'S'}); err != nil {
+				got <- nil
+				return
+			}
+			conn := tls.Server(server, &tls.Config{
+				Certificates:           []tls.Certificate{srvCert},
+				ClientAuth:             tls.RequestClientCert,
+				SessionTicketsDisabled: true,
+			})
+			if err := conn.Handshake(); err != nil {
+				got <- nil
+				return
+			}
+			if peers := conn.ConnectionState().PeerCertificates; len(peers) > 0 {
+				got <- peers[0].Raw
+				return
+			}
+			got <- nil
+		}()
+		return client, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// The stub closes after the handshake, so the connect itself fails.
+	if conn, err := pgconn.ConnectConfig(ctx, cfg); err == nil {
+		_ = conn.Close(ctx)
+	}
+	select {
+	case der := <-got:
+		return der
+	default:
+		return nil
+	}
+}
+
 // TestConnstringBuildRoundTripPgconn builds connection strings with a
 // hostile value in each field, parses them with pgconn.ParseConfig as
 // the collector's pools do, and checks that every field comes back
@@ -110,8 +184,8 @@ func writeClientCert(t *testing.T, certPath, keyPath string) []byte {
 // no runtime parameter beyond application_name appears.
 //
 // sslcert and sslkey are not exposed by pgconn.Config, so they name real
-// files: pgconn reads both while parsing, and loads the expected
-// certificate only if each path survived intact.
+// files: pgconn reads both while parsing, and presents the expected
+// certificate in a handshake only if each path survived intact.
 func TestConnstringBuildRoundTripPgconn(t *testing.T) {
 	clearPGEnv(t)
 	dir := t.TempDir()
@@ -190,8 +264,7 @@ func TestConnstringBuildRoundTripPgconn(t *testing.T) {
 				t.Errorf("%s=%q: RuntimeParams = %q, want only application_name=%q",
 					target, v, cfg.RuntimeParams, params["application_name"])
 			}
-			if cfg.TLSConfig == nil || len(cfg.TLSConfig.Certificates) != 1 ||
-				!bytes.Equal(cfg.TLSConfig.Certificates[0].Certificate[0], wantDER) {
+			if cfg.TLSConfig == nil || !bytes.Equal(sentClientCert(t, cfg), wantDER) {
 				t.Errorf("%s=%q: TLS client certificate is not the one at the given path", target, v)
 			}
 		}

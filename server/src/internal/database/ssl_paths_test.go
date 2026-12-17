@@ -10,15 +10,20 @@
 package database
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -103,8 +108,9 @@ func TestBuildConnectionStringRefusesStoredSSLPath(t *testing.T) {
 }
 
 // writeTestCertPair writes a self-signed certificate and its private key
-// in PEM form, which serves pgx as a CA file and as a client pair alike.
-func writeTestCertPair(t *testing.T, certPath, keyPath string) {
+// in PEM form, which serves pgx as a CA file and as a client pair alike,
+// and returns the certificate's DER bytes.
+func writeTestCertPair(t *testing.T, certPath, keyPath string) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -129,6 +135,77 @@ func writeTestCertPair(t *testing.T, certPath, keyPath string) {
 	}
 	writeTestFile(t, certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	writeTestFile(t, keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	return der
+}
+
+// sentClientCert returns the DER of the client certificate pgx presents
+// for cfg. Since pgx 5.13, sslcert and sslkey are loaded when connecting
+// rather than into TLSConfig.Certificates, so the only way to see them
+// is a handshake: cfg connects over an in-memory pipe to a stub server
+// that accepts the SSLRequest and asks for a client certificate. Server
+// verification is switched off on the existing tls.Config, rather than
+// a replacement, because pgx keys its certificate loader to that value.
+func sentClientCert(t *testing.T, cfg *pgconn.Config) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	srvCertPath := filepath.Join(dir, "server.crt")
+	srvKeyPath := filepath.Join(dir, "server.key")
+	writeTestCertPair(t, srvCertPath, srvKeyPath)
+	srvCert, err := tls.LoadX509KeyPair(srvCertPath, srvKeyPath)
+	if err != nil {
+		t.Fatalf("load server certificate: %v", err)
+	}
+
+	cfg.TLSConfig.InsecureSkipVerify = true
+	cfg.TLSConfig.VerifyPeerCertificate = nil
+	cfg.TLSConfig.VerifyConnection = nil
+	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+		return []string{host}, nil
+	}
+	got := make(chan []byte, 1)
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			var sslRequest [8]byte
+			if _, err := io.ReadFull(server, sslRequest[:]); err != nil {
+				got <- nil
+				return
+			}
+			if _, err := server.Write([]byte{'S'}); err != nil {
+				got <- nil
+				return
+			}
+			conn := tls.Server(server, &tls.Config{
+				Certificates:           []tls.Certificate{srvCert},
+				ClientAuth:             tls.RequestClientCert,
+				SessionTicketsDisabled: true,
+			})
+			if err := conn.Handshake(); err != nil {
+				got <- nil
+				return
+			}
+			if peers := conn.ConnectionState().PeerCertificates; len(peers) > 0 {
+				got <- peers[0].Raw
+				return
+			}
+			got <- nil
+		}()
+		return client, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// The stub closes after the handshake, so the connect itself fails.
+	if conn, err := pgconn.ConnectConfig(ctx, cfg); err == nil {
+		_ = conn.Close(ctx)
+	}
+	select {
+	case der := <-got:
+		return der
+	default:
+		return nil
+	}
 }
 
 // TestBuildConnectionStringHostileSSLValues checks that SSL file paths
@@ -152,7 +229,7 @@ func TestBuildConnectionStringHostileSSLValues(t *testing.T) {
 		t.Run(h, func(t *testing.T) {
 			certPath := filepath.Join(dir, "cert"+h+".crt")
 			keyPath := filepath.Join(dir, "key"+h+".key")
-			writeTestCertPair(t, certPath, keyPath)
+			wantDER := writeTestCertPair(t, certPath, keyPath)
 			conn := &MonitoredConnection{
 				Host:         "db.example.com",
 				Port:         5433,
@@ -201,7 +278,7 @@ func TestBuildConnectionStringHostileSSLValues(t *testing.T) {
 					"db.example.com:5433/mydb alone", cfg.Host, cfg.Port,
 					cfg.Database, len(cfg.Fallbacks))
 			}
-			if cfg.TLSConfig == nil || len(cfg.TLSConfig.Certificates) != 1 {
+			if cfg.TLSConfig == nil || !bytes.Equal(sentClientCert(t, cfg), wantDER) {
 				t.Errorf("pgx did not load the client certificate from the stored path")
 			}
 		})

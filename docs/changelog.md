@@ -758,7 +758,7 @@ project adheres to
 
 ### Security
 
-- [GHSA-8qvf-gm7c-2rg8](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8qvf-gm7c-2rg8)
+- Breaking: [GHSA-8qvf-gm7c-2rg8](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8qvf-gm7c-2rg8)
   (High): protect the REST API and the MCP endpoint against cross-site
   request forgery, through which another site could have a signed-in
   user's browser make changes such as creating a superuser account.

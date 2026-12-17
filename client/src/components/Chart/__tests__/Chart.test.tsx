@@ -15,7 +15,7 @@ import { ThemeProvider, createTheme, type PaletteOptions } from '@mui/material/s
 import { Chart } from '../Chart';
 import type { ChartData } from '../types';
 
-// Chart.tsx imports ReactEChartsCore from `echarts-for-react/esm/core`
+// Chart.tsx imports ReactEChartsCore from `echarts-for-react/lib/core`
 // (switched in commit aa28aa8 to align with Vite's ESM resolution).
 // The mock must target that exact path so the test environment short
 // circuits before the real component reaches `echarts.init()` on the
@@ -28,7 +28,7 @@ import type { ChartData } from '../types';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const captured = vi.hoisted(() => ({ option: null as any, events: null as any, instance: null as any }));
 
-vi.mock('echarts-for-react/esm/core', () => ({
+vi.mock('echarts-for-react/lib/core', () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     default: vi.fn(({ style, onChartReady, option, onEvents }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown }) => {
         captured.option = option;

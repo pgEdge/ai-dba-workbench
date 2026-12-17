@@ -46,7 +46,7 @@ jobs:
     e2e:
         name: E2E (${{ matrix.browser }})
         # Held at 24.04 (#827) because Playwright 1.59.1 had no browser
-        # builds for Ubuntu 26.04. The pinned 1.65.0 (e2e/package-lock.json)
+        # builds for Ubuntu 26.04. The pinned 1.66.0 (e2e/package-lock.json)
         # lists ubuntu26.04 as supported; move on once a CI run confirms it.
         runs-on: ubuntu-24.04
         strategy:
@@ -92,7 +92,7 @@ jobs:
             - name: Set up Go
               uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
               with:
-                  go-version: '1.26.11'
+                  go-version: '1.26.12'
 
             - name: Set up Node.js
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

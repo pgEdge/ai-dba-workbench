@@ -24,7 +24,7 @@ import {
     DataZoomComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import ReactEChartsCore from 'echarts-for-react/esm/core';
+import ReactEChartsCore from 'echarts-for-react/lib/core';
 
 import useTheme from '@mui/material/styles/useTheme';
 import type { ChartProps, ChartData } from './types';

@@ -26,8 +26,8 @@ database estates.
 
 Install the following tools before starting development:
 
-- [Go 1.26.11](https://go.dev/doc/install) or a later 1.26 release, or
-  Go 1.27.4 or later, for building server-side components.
+- [Go 1.26.12](https://go.dev/doc/install) or a later 1.26 release, or
+  Go 1.27.5 or later, for building server-side components.
 - [Node.js 22.12](https://nodejs.org/) or later for building the web
   client.
 - [PostgreSQL 15](https://www.postgresql.org/download/)

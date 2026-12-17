@@ -74,9 +74,8 @@ func homeClientCert(t *testing.T) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(control.TLSConfig.Certificates) != 1 ||
-		!bytes.Equal(control.TLSConfig.Certificates[0].Certificate[0], der) {
-		t.Fatal("pgx did not load the certificate from the temporary HOME; the test no longer shows the risk")
+	if !bytes.Equal(sentClientCert(t, control), der) {
+		t.Fatal("pgx did not present the certificate from the temporary HOME; the test no longer shows the risk")
 	}
 	return der
 }
@@ -119,7 +118,8 @@ func useHomeCertService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if control.SSLCertMode != "require" || len(control.TLSConfig.Certificates) != 1 {
+	homeDER := certDER(t, filepath.Join(home, ".postgresql", "postgresql.crt"))
+	if control.SSLCertMode != "require" || !bytes.Equal(sentClientCert(t, control), homeDER) {
 		t.Fatal("pgx did not apply the service file; the test no longer shows the risk")
 	}
 }
@@ -183,21 +183,22 @@ func TestBuildConnectionStringIgnoresDefaultClientCert(t *testing.T) {
 			if cfg.ConnConfig.SSLCertMode != tt.wantMode {
 				t.Errorf("SSLCertMode = %q, want %q", cfg.ConnConfig.SSLCertMode, tt.wantMode)
 			}
-			var certs []tls.Certificate
-			if cfg.ConnConfig.TLSConfig != nil {
-				certs = cfg.ConnConfig.TLSConfig.Certificates
+			// sslmode=require leaves a single TLS attempt, so the
+			// handshake below covers every certificate pgx could send.
+			if cfg.ConnConfig.TLSConfig == nil || len(cfg.ConnConfig.Fallbacks) != 0 {
+				t.Fatalf("want one TLS attempt, got TLSConfig %v and %d fallbacks",
+					cfg.ConnConfig.TLSConfig != nil, len(cfg.ConnConfig.Fallbacks))
 			}
-			for _, c := range certs {
-				if bytes.Equal(c.Certificate[0], homeDER) {
-					t.Fatal("the connection would present the certificate from ~/.postgresql")
-				}
+			sent := sentClientCert(t, &cfg.ConnConfig.Config)
+			if bytes.Equal(sent, homeDER) {
+				t.Fatal("the connection presented the certificate from ~/.postgresql")
 			}
 			if tt.wantOwn {
-				if len(certs) != 1 || !bytes.Equal(certs[0].Certificate[0], ownDER) {
-					t.Error("connection does not carry its own client certificate")
+				if !bytes.Equal(sent, ownDER) {
+					t.Error("connection does not present its own client certificate")
 				}
-			} else if len(certs) != 0 {
-				t.Errorf("connection carries %d client certificates, want none", len(certs))
+			} else if sent != nil {
+				t.Error("connection presented a client certificate, want none")
 			}
 		})
 	}

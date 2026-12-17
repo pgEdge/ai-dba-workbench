@@ -59,6 +59,17 @@ Tokens can be one of two types:
 - Service tokens are created via the server command
   line for programmatic access.
 
+The web client authenticates with the session cookie
+that login sets instead. The server refuses a request
+that carries the cookie and changes state (any method
+other than `GET`, `HEAD` or `OPTIONS`), and any login
+request, with HTTP 403 when the browser reports it as
+coming from another origin than the server's own or
+the configured `http.cors_origin`, and with HTTP 415
+when it has a body whose `Content-Type` is not
+`application/json`. Other requests that use a Bearer
+token are not checked.
+
 For detailed authentication information, see
 [Managing Users and Permissions](../managing-users-and-permissions/permission_model.md).
 

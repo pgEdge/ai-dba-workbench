@@ -282,9 +282,9 @@ func TestExecuteQuery_RowCapHoldsForEveryStatementForm(t *testing.T) {
 				t.Fatalf("results = %d, want 2 (%+v)", len(results), results)
 			}
 			assertCapped(t, results[0])
-			if results[1].Error != connectionClosedAtCapError {
+			if results[1].Error != stoppedAtCapError {
 				t.Errorf("following statement error = %q, want %q",
-					results[1].Error, connectionClosedAtCapError)
+					results[1].Error, stoppedAtCapError)
 			}
 		})
 	}
@@ -391,12 +391,48 @@ func TestRunSimpleStatementsWith_StopsAfterClosedConnection(t *testing.T) {
 	if len(results) != 2 {
 		t.Fatalf("results = %d, want 2", len(results))
 	}
-	if results[1].Query != "SELECT b" || results[1].Error != connectionClosedAtCapError {
+	if results[1].Query != "SELECT b" || results[1].Error != stoppedAtCapError {
 		t.Errorf("second result = %+v, want SELECT b reported as not run", results[1])
 	}
 	want := database.TaggedBegin + "," +
 		sqlmarker.Tag("SET TRANSACTION READ ONLY")
 	if strings.Join(issued, ",") != want {
 		t.Errorf("transaction control = %v, want only BEGIN and SET", issued)
+	}
+}
+
+// TestRunSimpleStatementsWith_RollsBackAfterCanceledStatement checks
+// that a statement the row cap canceled, on a connection that is still
+// open, stops the batch, reports the next statement as not run, and
+// rolls back the aborted transaction rather than committing it.
+func TestRunSimpleStatementsWith_RollsBackAfterCanceledStatement(t *testing.T) {
+	t.Parallel()
+
+	var issued []string
+	exec := func(_ context.Context, sql string) error {
+		issued = append(issued, sql)
+		return nil
+	}
+	run := func(_ context.Context, stmt string) statementResult {
+		return statementResult{Query: stmt, Truncated: true, capCanceled: true}
+	}
+
+	results := runSimpleStatementsWith(context.Background(), exec, run,
+		[]string{"SELECT a", "SELECT b", "SELECT c"}, 0, true)
+
+	if len(results) != 2 {
+		t.Fatalf("results = %d, want 2", len(results))
+	}
+	if results[0].Error != "" || !results[0].Truncated {
+		t.Errorf("first result = %+v, want the capped rows", results[0])
+	}
+	if results[1].Query != "SELECT b" || results[1].Error != stoppedAtCapError {
+		t.Errorf("second result = %+v, want SELECT b reported as not run", results[1])
+	}
+	want := database.TaggedBegin + "," +
+		sqlmarker.Tag("SET TRANSACTION READ ONLY") + "," +
+		sqlmarker.Tag("ROLLBACK")
+	if strings.Join(issued, ",") != want {
+		t.Errorf("transaction control = %v, want BEGIN, SET and ROLLBACK", issued)
 	}
 }

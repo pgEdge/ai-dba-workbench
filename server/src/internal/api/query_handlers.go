@@ -53,13 +53,27 @@ type statementResult struct {
 	// rows past the row cap is stopped (see rowcap.Stop). The batch
 	// cannot go on without the connection, so the caller stops there.
 	connClosed bool
+
+	// capCanceled is set on a successful result whose statement the row
+	// cap's cancellation ended with an error. The pool openQueryPool
+	// builds answers that cancellation with a cancel request (see
+	// queryContextWatcher), so the connection usually survives, but any
+	// transaction the statement ran in is aborted; the caller stops the
+	// batch there too, and ends that transaction.
+	capCanceled bool
 }
 
-// connectionClosedAtCapError is the error reported for the statement
-// after one that had to be stopped at the row cap.
-const connectionClosedAtCapError = "Query error: the previous statement " +
-	"returned more rows than the limit and was stopped, which closed the " +
-	"connection, so this statement and any after it were not run"
+// stopsBatch reports whether the batch must stop after result because
+// the row cap stopped its statement; see connClosed and capCanceled.
+func (r statementResult) stopsBatch() bool {
+	return r.connClosed || r.capCanceled
+}
+
+// stoppedAtCapError is the error reported for the statement after one
+// that had to be stopped at the row cap.
+const stoppedAtCapError = "Query error: the previous statement " +
+	"returned more rows than the limit and was stopped, so this " +
+	"statement and any after it were not run"
 
 // multiQueryResponse is the JSON response for query execution containing
 // results from one or more SQL statements
@@ -299,7 +313,7 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 			if result.Error != "" {
 				break
 			}
-			if result.connClosed {
+			if result.stopsBatch() {
 				results = reportNotRun(results, statements[i+1:])
 				break
 			}
@@ -374,11 +388,12 @@ func runReadOnlyStatements(
 			hasError = true
 			break
 		}
-		if result.connClosed {
-			// A closed connection has nothing to commit, and the
-			// transaction was read-only, so nothing is lost by
-			// skipping it; the deferred cleanup still ends the
-			// transaction, which returns the connection to the pool.
+		if result.stopsBatch() {
+			// A closed connection or an aborted transaction has
+			// nothing to commit, and the transaction was read-only, so
+			// nothing is lost by skipping it; the deferred cleanup
+			// still ends the transaction, which returns the connection
+			// to the pool.
 			return reportNotRun(results, statements[i+1:]), nil
 		}
 	}
@@ -1033,15 +1048,14 @@ func noteClosedConn(pgConn *pgconn.PgConn, result statementResult) statementResu
 
 // reportNotRun appends a result reporting the first of the remaining
 // statements as not run, because the statement before it was stopped
-// at the row cap and its connection closed. Nothing is appended when no
-// statements remain.
+// at the row cap. Nothing is appended when no statements remain.
 func reportNotRun(results []statementResult, remaining []string) []statementResult {
 	if len(remaining) == 0 {
 		return results
 	}
 	return append(results, statementResult{
 		Query: remaining[0],
-		Error: connectionClosedAtCapError,
+		Error: stoppedAtCapError,
 	})
 }
 
@@ -1051,8 +1065,9 @@ func reportNotRun(results []statementResult, remaining []string) []statementResu
 // which marks the result truncated, and rowcap.Stop then stops the
 // statement rather than reading the rest of its rows. When the
 // statement is still sending rows after rowcap.DrainGrace, stopping it
-// closes the connection, which the caller detects with noteClosedConn.
-// withRowLimit adds a LIMIT where one is valid, so most statements end
+// closes the connection, which the caller detects with noteClosedConn,
+// or, on a pool with queryContextWatcher, cancels it, which the result
+// reports as capCanceled. withRowLimit adds a LIMIT where one is valid, so most statements end
 // on the server and keep the connection.
 func runStatement(ctx context.Context, q queryable, stmt string, limit int, connectionID int) statementResult {
 	sqlQuery := withRowLimit(stmt, limit)
@@ -1112,11 +1127,12 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 	// caller's context, ended the statement: the rows already read are
 	// the result.
 	stoppedAtCap := truncated && queryCtx.Err() != nil && ctx.Err() == nil
-	if err := rows.Err(); err != nil && !stoppedAtCap {
-		log.Printf("[ERROR] Error iterating query rows: %v", err)
+	rowsErr := rows.Err()
+	if rowsErr != nil && !stoppedAtCap {
+		log.Printf("[ERROR] Error iterating query rows: %v", rowsErr)
 		return statementResult{
 			Query: stmt,
-			Error: safeQueryError("Failed to read query results", err),
+			Error: safeQueryError("Failed to read query results", rowsErr),
 		}
 	}
 
@@ -1126,11 +1142,12 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 	}
 
 	return statementResult{
-		Columns:   columns,
-		Rows:      resultRows,
-		RowCount:  len(resultRows),
-		Truncated: truncated,
-		Query:     stmt,
+		Columns:     columns,
+		Rows:        resultRows,
+		RowCount:    len(resultRows),
+		Truncated:   truncated,
+		Query:       stmt,
+		capCanceled: rowsErr != nil,
 	}
 }
 
@@ -1282,8 +1299,11 @@ func runSimpleStatementsWith(
 			failed = true
 			break
 		}
-		if result.connClosed {
-			connLost = true
+		if result.stopsBatch() {
+			// A canceled statement leaves the transaction aborted on a
+			// connection that is still open, so it is rolled back.
+			connLost = result.connClosed
+			failed = !connLost
 			results = reportNotRun(results, statements[i+1:])
 			break
 		}
@@ -1345,7 +1365,9 @@ func rollbackSimple(
 // statement that finishes within rowcap.DrainGrace keeps the connection
 // usable for the rest of the batch and for the transaction control
 // around it; one still sending rows is stopped by closing the
-// connection, which the caller detects with noteClosedConn.
+// connection, which the caller detects with noteClosedConn, or, on a
+// pool with queryContextWatcher, by canceling it, which the result
+// reports as capCanceled.
 func runSimpleStatement(ctx context.Context, pgConn *pgconn.PgConn, stmt string, limit int, connectionID int) statementResult {
 	queryCtx, cancelQuery := context.WithCancel(ctx)
 	defer cancelQuery()
@@ -1367,11 +1389,12 @@ func runSimpleStatement(ctx context.Context, pgConn *pgconn.PgConn, stmt string,
 	}
 
 	return statementResult{
-		Columns:   set.columns,
-		Rows:      set.rows,
-		RowCount:  len(set.rows),
-		Truncated: set.truncated,
-		Query:     stmt,
+		Columns:     set.columns,
+		Rows:        set.rows,
+		RowCount:    len(set.rows),
+		Truncated:   set.truncated,
+		Query:       stmt,
+		capCanceled: err != nil,
 	}
 }
 

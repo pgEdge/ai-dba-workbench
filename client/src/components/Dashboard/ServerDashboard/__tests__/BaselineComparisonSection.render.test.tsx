@@ -28,7 +28,7 @@ import BaselineComparisonSection from '../BaselineComparisonSection';
  * the `echarts-for-react` wrapper replaced by ECharts' server-side SVG
  * renderer.
  */
-vi.mock('echarts-for-react/esm/core', () => ({
+vi.mock('echarts-for-react/lib/core', () => ({
     default: ({ option }: { option: Record<string, unknown> }) => {
         const chart = echarts.init(null, null, {
             renderer: 'svg',

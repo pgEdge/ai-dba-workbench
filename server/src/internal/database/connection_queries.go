@@ -978,6 +978,16 @@ func (d *Datastore) UpdateConnectionFull(ctx context.Context, id int, params Con
 // connection_security.ssl_cert_dir (SetSSLCertDir) for the same reason,
 // because pgx reads those files as soon as it parses the string. A
 // refused path returns ErrUnsafeSSLPath, whose text names no path.
+//
+// A row naming only one of sslcert and sslkey returns
+// connstring.ErrIncompleteClientCert. The string always carries
+// sslcertmode=disable unless both are named, so that pgx never completes
+// the pair from the service account's defaults, and a half pair would
+// otherwise connect silently without the certificate the user chose.
+//
+// The string always sets the password, empty when none is stored, and
+// passfile=/dev/null, so that pgx never supplies a password from the
+// service account's environment, service file or ~/.pgpass.
 func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password string, databaseOverride string) (string, error) {
 	hostaddr := ""
 	if conn.HostAddr.Valid {
@@ -989,6 +999,9 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	if err := d.checkStoredSSLPaths(conn); err != nil {
 		log.Printf("[WARN] connection %d: refusing stored SSL file path: %v", conn.ID, err)
 		return "", fmt.Errorf("connection %d: %w", conn.ID, ErrUnsafeSSLPath)
+	}
+	if err := connstring.CheckClientCertPair(validString(conn.SSLCert), validString(conn.SSLKey)); err != nil {
+		return "", fmt.Errorf("connection %d: %w", conn.ID, err)
 	}
 
 	// Use override database if specified, otherwise use connection's default
@@ -1006,27 +1019,31 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	// incorrectly. url.User/url.UserPassword apply the correct userinfo
 	// encoding instead.
 	//
-	// When no password is present, emit the username only (no ':' and no
-	// empty password component) so pgx can still fall back to the .pgpass
-	// file, preserving the previous behavior.
+	// When no password is stored, the password goes in the query string
+	// instead, as an empty password= parameter, because pgx's URL parser
+	// drops an empty userinfo password (user:@). Together with the empty
+	// passfile, that stops pgx taking a password from PGPASSWORD,
+	// PGSERVICE or the service account's ~/.pgpass, which is keyed on
+	// host whilst the dial goes to hostaddr; see connstring.EmptyPassfile.
+	params := url.Values{}
 	var userinfo *url.Userinfo
 	if password != "" {
 		userinfo = url.UserPassword(conn.Username, password)
 	} else {
 		userinfo = url.User(conn.Username)
+		params.Set(connstring.PasswordKey, "")
 	}
+	params.Set(connstring.PassfileKey, connstring.EmptyPassfile)
 
 	// net.JoinHostPort brackets an IPv6 literal, so strip any brackets
 	// the stored value already carries rather than nesting them.
 	host := hostvalidation.BareHost(conn.Host)
 
-	// Collect query parameters so per-connection SSL settings flow
+	// The query parameters also carry the per-connection SSL settings
 	// through to the pgx driver (e.g., verify-full with a custom CA).
-	params := url.Values{}
 
 	// As in libpq, hostaddr is the address connected to whilst host
-	// stays the name TLS verifies the certificate against (and pgx's
-	// .pgpass lookup key). pgx has no hostaddr keyword, so the dial
+	// stays the name TLS verifies the certificate against. pgx has no hostaddr keyword, so the dial
 	// guard (GuardConnConfig) takes it out of the parsed runtime
 	// parameters and pins the dial to it. With no host, the address
 	// stands in for one, as libpq does. CheckStoredTarget has already
@@ -1047,6 +1064,13 @@ func (d *Datastore) BuildConnectionString(conn *MonitoredConnection, password st
 	addParam("sslrootcert", conn.SSLRootCert)
 	addParam("sslcert", conn.SSLCert)
 	addParam("sslkey", conn.SSLKey)
+	// Without this pgx would complete a missing sslcert or sslkey from
+	// the service account's ~/.postgresql or PGSSLCERT/PGSSLKEY and send
+	// that certificate to the user-chosen host; see
+	// connstring.NeedsSSLCertModeDisable.
+	if connstring.NeedsSSLCertModeDisable(params.Get("sslcert"), params.Get("sslkey")) {
+		params.Set(connstring.SSLCertModeKey, connstring.SSLCertModeDisable)
+	}
 
 	// pgx v5.12.0 (pgconn/parse_url.go) strips exactly one leading '/'
 	// from the URL path, as libpq does, so "//name" would already reach
@@ -1209,4 +1233,12 @@ func isDatabaseDroppedError(err error) bool {
 // GetPool returns the underlying connection pool (for future metrics access)
 func (d *Datastore) GetPool() *pgxpool.Pool {
 	return d.pool
+}
+
+// validString returns the value of v, or "" when it is NULL.
+func validString(v sql.NullString) string {
+	if v.Valid {
+		return v.String
+	}
+	return ""
 }

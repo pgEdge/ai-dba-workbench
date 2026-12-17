@@ -12,6 +12,7 @@ package database
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -714,9 +715,10 @@ func describeParseConfigError(err error) string {
 // parseMonitoredConnString parses a monitored connection string into a
 // pool configuration, refusing any key the builder does not emit before
 // pgx acts on it. pgx honors servicefile and service (whose entries
-// supply host, port and sslmode wherever the string omits them) and
-// reads passfile from disk, so a key slipped in by an escaping bug or a
-// future caller must not get that far. pgxpool (v5.12.0) has no
+// supply host, port and sslmode wherever the string omits them), so a
+// key slipped in by an escaping bug or a future caller must not get
+// that far. passfile is allowed because the builder always names an
+// empty one (connstring.EmptyPassfile). pgxpool (v5.12.0) has no
 // ParseConfigWithOptions, so pgconn checks the keys first, which it does
 // before touching the filesystem; every key pgx or pgxpool handle beyond
 // pgconn's is outside the allow-list, so the second parse fails only
@@ -924,10 +926,12 @@ var monitoredConnStringKeys = []string{
 	"dbname",
 	"user",
 	"password",
+	"passfile",
 	"sslmode",
 	"sslcert",
 	"sslkey",
 	"sslrootcert",
+	"sslcertmode",
 	"application_name",
 	"connect_timeout",
 }
@@ -1003,17 +1007,31 @@ func buildMonitoredConnectionParams(conn MonitoredConnection, databaseName strin
 
 	params["user"] = conn.Username
 
-	// Decrypt password if encrypted
+	// The password is always set, empty when none is stored, and the
+	// password file is pinned to an empty one, so that pgx never takes a
+	// password from PGPASSWORD, PGSERVICE or the collector's ~/.pgpass
+	// (keyed on host, whilst the dial goes to hostaddr); see
+	// connstring.EmptyPassfile.
+	params[connstring.PasswordKey] = ""
+	params[connstring.PassfileKey] = connstring.EmptyPassfile
 	if conn.PasswordEncrypted.Valid && conn.PasswordEncrypted.String != "" {
 		decryptedPassword, err := crypto.DecryptPassword(conn.PasswordEncrypted.String, serverSecret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decrypt password for connection %d: %w", conn.ID, err)
 		}
-		params["password"] = decryptedPassword
+		params[connstring.PasswordKey] = decryptedPassword
 	}
 
 	if err := checkMonitoredSSLPaths(conn, sslCertDir); err != nil {
 		return nil, err
+	}
+	// A half pair would connect with no client certificate at all,
+	// because addMonitoredSSLParams then sets sslcertmode=disable, so it
+	// is refused rather than silently dropping the one the user chose.
+	// The error names the fields but no path.
+	if err := connstring.CheckClientCertPair(nullString(conn.SSLCert), nullString(conn.SSLKey)); err != nil {
+		logger.Errorf("Connection %d: refusing a client certificate without its key, or a key without its certificate", conn.ID)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMonitoredConnString, err)
 	}
 	addMonitoredSSLParams(params, conn)
 
@@ -1070,7 +1088,8 @@ func checkMonitoredSSLPaths(conn MonitoredConnection, sslCertDir string) error {
 }
 
 // addMonitoredSSLParams adds a monitored connection's TLS settings to
-// params, defaulting sslmode to prefer when none is configured.
+// params, defaulting sslmode to prefer when none is configured and
+// disabling the client certificate unless the connection names its own.
 func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if conn.SSLMode.Valid && conn.SSLMode.String != "" {
 		params["sslmode"] = conn.SSLMode.String
@@ -1089,4 +1108,20 @@ func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if conn.SSLRootCert.Valid && conn.SSLRootCert.String != "" {
 		params["sslrootcert"] = conn.SSLRootCert.String
 	}
+
+	// Without this pgx would complete a missing sslcert or sslkey from
+	// the service account's ~/.postgresql or PGSSLCERT/PGSSLKEY and send
+	// that certificate to the user-chosen host; see
+	// connstring.NeedsSSLCertModeDisable.
+	if connstring.NeedsSSLCertModeDisable(params["sslcert"], params["sslkey"]) {
+		params[connstring.SSLCertModeKey] = connstring.SSLCertModeDisable
+	}
+}
+
+// nullString returns the value of v, or "" when it is NULL.
+func nullString(v sql.NullString) string {
+	if v.Valid {
+		return v.String
+	}
+	return ""
 }

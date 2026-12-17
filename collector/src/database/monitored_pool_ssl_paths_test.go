@@ -30,6 +30,7 @@ func TestBuildMonitoredConnectionParams_SSLPaths(t *testing.T) {
 	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	insideKey := filepath.Join(certDir, "client.key")
 	outside := filepath.Join(t.TempDir(), "secret.pem")
 	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -51,7 +52,7 @@ func TestBuildMonitoredConnectionParams_SSLPaths(t *testing.T) {
 		{name: "no files, no directory"},
 		{name: "system root, no directory", root: ns("system")},
 		{name: "cert, no directory", cert: ns(inside), wantErr: true},
-		{name: "cert inside", dir: certDir, cert: ns(inside)},
+		{name: "cert and key inside", dir: certDir, cert: ns(inside), key: ns(insideKey)},
 		{name: "key outside", dir: certDir, key: ns(outside), wantErr: true},
 		{name: "root via escaping link", dir: certDir, root: ns(escape), wantErr: true},
 		{name: "relative cert", dir: certDir, cert: ns("client.crt"), wantErr: true},

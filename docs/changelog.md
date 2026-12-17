@@ -914,6 +914,30 @@ project adheres to
   look in the collector log, or the server log for the server's own
   connections, for the reason a connection fails.
 
+- Breaking: [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
+  (High): stop the server and the collector authenticating to
+  monitored hosts with the service account's default PostgreSQL
+  client certificate and password. A connection that did not set its
+  own `ssl_cert_path` and `ssl_key_path` fell back to
+  `~/.postgresql/postgresql.crt` and `postgresql.key` (or `PGSSLCERT`,
+  `PGSSLKEY` and a `PGSERVICE` entry), and one with no stored password
+  fell back to `PGPASSWORD`, a `PGSERVICE` entry or the service
+  account's `~/.pgpass`, which is looked up by the connection's host
+  whilst the connection dials its `hostaddr`. A user who can manage
+  connections could therefore have the Workbench send that
+  certificate, or a password meant for another server, to a host of
+  their choosing. A monitored connection now presents a client
+  certificate only when it names both files itself, and the server
+  refuses a connection that names only one of them; it sends the
+  password stored on the connection, or an empty password when none
+  is stored. Existing connections may break: a monitored connection
+  that relied on `.pgpass`, `PGPASSFILE`, `PGPASSWORD` or `PGSERVICE`
+  for its password stops authenticating, and no configuration option
+  restores the old behaviour. Store the password on each such
+  connection before upgrading, as
+  [Connection Management](admin-guide/connections.md) describes. The
+  datastore connection is unchanged.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

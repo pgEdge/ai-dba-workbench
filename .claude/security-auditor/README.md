@@ -230,6 +230,30 @@ moved.
   directory and its contents are writable only by root or the service
   account: the path is resolved and then opened separately by pgx, so
   a writer there could swap a link in between (no `os.OpenRoot`).
+- Every path that builds a connection string for a monitored host must
+  set `sslcertmode=disable` unless the connection names both `sslcert`
+  and `sslkey` (`connstring.NeedsSSLCertModeDisable`). Otherwise pgx
+  completes the pair from `PGSSLCERT`/`PGSSLKEY`, a `PGSERVICE` service
+  file or `~/.postgresql/postgresql.{crt,key}` of the service account
+  and presents that certificate to a user-chosen host. The two
+  builders are `Datastore.BuildConnectionString` and the collector's
+  `addMonitoredSSLParams`; a new one must do the same, and
+  `monitoredConnStringKeys` must keep `sslcertmode`. A half pair is
+  refused (`connstring.CheckClientCertPair`): 400 from the REST create
+  and update handlers, judged on the values stored after the update,
+  and `ErrIncompleteClientCert` from both builders for older rows.
+  `~/.postgresql/root.crt` and `PGSSLROOTCERT` deliberately still
+  apply: they only tighten server verification and send nothing. The
+  datastore connection is operator-configured and keeps the defaults.
+- The same builders must always set `password` (empty when none is
+  stored) and `passfile` to `connstring.EmptyPassfile` (`/dev/null`).
+  Otherwise pgx fills the password from `PGPASSWORD`, a `PGSERVICE`
+  entry or the service account's `~/.pgpass`, which it looks up by
+  `host` whilst the dial goes to `hostaddr`, so a user-chosen
+  `hostaddr` receives another server's password. The server sends the
+  empty password as the `password=` query parameter, because pgx's
+  URL parser drops an empty `user:@` password; `monitoredConnStringKeys`
+  must keep `passfile`.
 - pgx `ParseConfig` errors must never reach a response: they quote the
   connection string with the password redacted only on a best-effort
   basis, and name SSL file paths. `Client.ConnectTo` returns

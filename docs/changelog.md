@@ -267,6 +267,21 @@ project adheres to
   Previously Ellie could blame a missing index on pool exhaustion and report a
   13.9 s to 0.608 ms improvement as 23 times faster. (#959)
 
+- Give a SQL code block run from Ask Ellie or an AI report up to four
+  minutes, rather than 30 seconds, when it contains a maintenance
+  statement such as `CREATE INDEX`, `REINDEX` or `VACUUM`; the nginx
+  configurations that ship with the Workbench now allow `/api/` requests
+  300 seconds to match. When a `CREATE INDEX CONCURRENTLY` or
+  `REINDEX CONCURRENTLY` fails or times out, the error now names each
+  index left `INVALID` while it ran, with the `DROP INDEX CONCURRENTLY`
+  statement that removes it, and asks you to confirm that the index
+  belongs to this operation before dropping it, since another session
+  could have created one concurrently. While another index build on the
+  same table, or one your role cannot see, is still running, the error
+  gives a general warning rather than naming indexes. The catalog reads
+  behind this report carry the Workbench's marker, so the "Hide
+  monitoring queries" toggle on the Top Queries panel hides them. (#955)
+
 - Stop recording a probe run as collected when its query fails or its
   metrics fail to store. Every probe is affected: one that keeps
   failing after it has collected once now raises `metric_staleness`

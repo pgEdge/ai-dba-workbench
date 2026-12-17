@@ -164,8 +164,12 @@ The server also tags `DISCARD ALL` (`discardAllSQL` in
 pool takes a connection back), `listDatabasesQuery` in
 `connection_queries.go`, `metadataQuery` in `connection.go` (run by
 `LoadMetadataForContext` each time `ClientManager` creates a client),
-and `systemInfoQuery` in
-`server/src/internal/resources/pg_system_info.go`.
+`systemInfoQuery` in
+`server/src/internal/resources/pg_system_info.go`, and the INVALID
+index catalog reads (`invalidIndexesQuery` in
+`server/src/internal/api/query_maintenance.go`) that run before and
+after a `CREATE INDEX CONCURRENTLY` or `REINDEX ... CONCURRENTLY`
+from the query tool (issue #955).
 
 The filter matches on text: any statement containing `Marker` anywhere
 is hidden, a user's included. The user guide says so.

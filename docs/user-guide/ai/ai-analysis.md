@@ -165,6 +165,37 @@ that a rollback cannot reach, such as a sequence advanced with `nextval`, a
 backend signalled with `pg_terminate_backend`, or an action outside the
 database.
 
+### Time Limits
+
+A code block has 30 seconds to run. A block that contains a maintenance
+statement (`CREATE INDEX`, `REINDEX`, `VACUUM`, `ANALYZE`, `CLUSTER` or
+`REFRESH MATERIALIZED VIEW`) has four minutes, because these statements can
+take minutes on a large table. When the limit passes, the system cancels the
+running statement and reports that the query timed out; run longer maintenance
+from `psql` instead. A reverse proxy in front of the server must allow
+`/api/` requests at least as long; the nginx configurations that ship with the
+Workbench set `proxy_read_timeout` to 300 seconds.
+
+A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` statement that fails or
+is cancelled leaves its new index behind, marked `INVALID`; queries do not use
+the index, but every write to the table still maintains it. When this happens,
+the error names each index left `INVALID` while the statement ran and gives the
+`DROP INDEX CONCURRENTLY` statement that removes it. Another session could
+have created one of those indexes concurrently, so confirm that an index
+belongs to this operation, for example with `\d` on the table, before you
+drop it.
+
+The error names only indexes that were not already `INVALID` before the
+statement started and that no other session is still building, so it does not
+list an older leftover index. The error gives a general warning in place of
+index names and `DROP INDEX` statements when the system cannot read the
+catalog before or after the statement, and when another concurrent index build
+that the system cannot tell apart from this one is still running: one on the
+same table, such as another session's `REINDEX CONCURRENTLY`, or one by a role
+whose builds your role cannot see without `pg_read_all_stats`. In either case,
+inspect the table with `\d` to find any `INVALID` index yourself, and wait for
+the other build to finish before you drop one.
+
 ### SQL Extraction
 
 The system extracts only executable SQL from code blocks. The extraction

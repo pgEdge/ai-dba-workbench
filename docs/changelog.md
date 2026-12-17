@@ -10,6 +10,8 @@ project adheres to
 
 ## [Unreleased]
 
+## [2.0.0-beta2] - 2026-12-17
+
 ### Added
 
 - Add three built-in `connections` alert rules at info severity that
@@ -35,13 +37,6 @@ project adheres to
   up to five offending sessions, and clears when the count returns to
   0. PostgreSQL does not report the negotiated key-exchange group, so a
   TLS 1.3 session cannot be confirmed as hybrid post-quantum. (#985)
-
-- Add a top-level `make test-changed` target that runs `test-all` only
-  in the sub-projects a branch changes, including those that depend on
-  a changed shared package, collector schema, or example
-  configuration; set `BASE` to choose the comparison reference and
-  `DRY_RUN=1` to preview the selection.
-  (#846)
 
 - Return active alert counts by severity from `GET /api/v1/alerts/counts`
   in a `by_severity` object, which always holds `critical`, `warning`
@@ -100,40 +95,6 @@ project adheres to
   before it connects, rather than leaving both to the database. A
   trailing semicolon is still accepted, and each refusal states the
   form the tool accepts.
-
-- Reorganise the documentation by task. Configuration reference pages
-  for the server, collector, alerter and web client moved from
-  `getting-started/configuration/` to a new top-level Configuration
-  section (`configuration/`), with separate pages for configuration file
-  properties, command-line options and environment variables.
-  Troubleshooting moved to a new `troubleshooting/` section with one
-  page per problem. The probe, alert rule and notification channel
-  pages in the Administrator's Guide are now split into one page per
-  topic or channel type.
-
-- Run the server and alerter test packages in parallel; each package
-  that uses the database now creates its own `<database>_pkg_<package>`
-  database, and the alerter's test database check accepts those names.
-  (#846)
-
-- Run the client tests once in `make test-all`, which now runs the
-  coverage gate, the type checker, and the linter. The client imports
-  Material UI icons and components by path, and an ESLint rule rejects
-  imports from the package barrels. (#846)
-
-- Speed up the server tests, which no longer hash passwords at the
-  production cost. (#846)
-
-- Run two Go and PostgreSQL combinations for the collector, server, and
-  alerter on pull requests, and the full matrix on pushes to `main`, on
-  a nightly schedule, and on manual runs. The client tests and ESLint
-  run on Node.js 22 only; Node.js 24 and 26 type-check and build the
-  client. (#846)
-
-- Cancel superseded pull request runs in CI, keep the Go build cache
-  current, install a prebuilt `golangci-lint`, build pull request
-  Docker images for `linux/amd64` only, and skip the Docker and E2E
-  workflows for changes that touch only test files. (#846)
 
 - Default the server's `llm.prompt_caching` option to `auto`. With
   Anthropic, each step of an Ask Ellie conversation and of the web
@@ -345,8 +306,8 @@ project adheres to
   Both listed every resource to every authenticated user and token,
   while reading one was refused without the matching privilege.
 
-- Hide the collector's capability checks with the `Hide monitoring
-  queries` toggle on the `Top Queries` pane. Statements such as
+- Hide the collector's capability checks with the "Hide monitoring
+  queries" toggle on the Top Queries panel. Statements such as
   `SELECT pg_is_in_recovery()`, the server version, extension, view and
   column checks, the connectivity check and the node role counts of
   publications, subscriptions and replication slots carried no
@@ -369,12 +330,12 @@ project adheres to
   `1.48897792e+08` and `1.048576e+08`; both now print as exact integers,
   and fractional values keep their own digits without an exponent.
 
-- Connection info now reflects the caller's current access to the
-  selected connection. When the caller can no longer access it, the
-  `pg://connection_info` MCP resource, read directly or through the
-  `read_resource` tool, reports that the connection is no longer
-  accessible, clears the selection and records the refusal in the audit
-  log.
+- Re-check the caller's access to the selected connection when
+  returning connection info. When the caller can no longer access the
+  connection, the `pg://connection_info` MCP resource, read directly or
+  through the `read_resource` tool, reports that the connection is no
+  longer accessible, clears the selection and records the refusal in
+  the audit log.
 
 - Stop the alert, server and query analyses in the web client from
   showing a report that the output token limit (`llm.max_tokens`) cut
@@ -433,11 +394,10 @@ project adheres to
   seconds for that hour), as do the `query_datastore` tool's `buckets`.
   A sample taken exactly at the window's end now belongs to the next
   window. When the width does not divide the window, the buckets are
-  counted back from its end, so every bucket is full and the last no
-  longer ends in a sliver of a few seconds that holds no sample and
-  ends a rate chart on a gap; the first bucket starts up to one width
-  before the requested start, includes the samples in those seconds,
-  and `time_start` and the tool's header report that earlier start.
+  counted back from its end, so every bucket is full; the first bucket
+  starts up to one width before the requested start, includes the
+  samples in those seconds, and `time_start` and the tool's header
+  report that earlier start.
 
 - Keep `query_metrics` MCP tool results small enough for an assistant
   to read. Seven days of `pg_stat_database` at the default 150 buckets
@@ -601,6 +561,7 @@ project adheres to
   except a superuser, including members of a group granted the tool by
   name or through `All MCP Privileges`, and Ellie did not offer it to
   them. Groups can now be granted the tool like the other alert tools.
+
 - Make the `get_alert_history` MCP tool say when more alerts matched
   than it returned. A summary line under the header now gives the
   number of matching alerts and the `offset` for the next page, or says
@@ -618,11 +579,13 @@ project adheres to
   does not; otherwise the panel reports its own error and keeps
   retrying. A session that has expired still shows the dialog at
   once. (#872)
+
 - Show an error in the Event Timeline when its events cannot be loaded.
   A failed request previously displayed `No events in this time range`,
   so a failure looked like a range with no events; the pane now reads
   `Failed to load timeline events` with the error, or `Reconnecting…`
   while an automatic retry is pending. (#874)
+
 - Compute the dead tuple ratio in the server dashboard's Database
   Summaries pane over each database's user tables only, as
   `pg_stat_user_tables` does, excluding the `pg_catalog`,
@@ -631,6 +594,7 @@ project adheres to
   same counts in every database, so databases with little data of
   their own showed the same ratio. A database with no user tuples now
   shows `0.0%`. (#868)
+
 - Apply the documented datastore defaults to a `database` section in
   the server configuration file. A section that omitted `host`, `port`,
   `database`, or `sslmode` previously left that field empty, so an
@@ -638,12 +602,14 @@ project adheres to
   failed to start; the omitted fields now default to `localhost`,
   `5432`, `postgres`, and `prefer`, as they already did when the
   datastore was configured only through the `-db-*` flags. (#860)
+
 - Make the server's user, group, token, privilege, and audit commands,
   such as `-add-user`, exit with `configuration file not found` when
   `-config` names a file that does not exist, as start-up does. They
   previously ran with the default data directory and server secret,
   so a command could write to an `auth.db` the configured server never
   reads. (#861)
+
 - Deliver a new alert to every notification channel when one channel
   is slow. The alerter sent to the channels in turn within one shared
   30-second limit, so a channel that used up the limit left the
@@ -652,6 +618,7 @@ project adheres to
   time, each attempt with its own 30-second limit, and records an
   attempt that runs out of time as a failed attempt for the retry
   worker. (#836)
+
 - Stop the alerter from sending the same notification twice. The
   retry worker sent every pending notification that was due without
   claiming it first, so it could send a reminder that the reminder
@@ -663,28 +630,34 @@ project adheres to
   late outcome no longer overwrites the retry's. A notification whose
   alert or channel has been deleted is now marked failed rather than
   retried indefinitely. (#866)
+
 - Show the number of client connections across the estate in the
   estate dashboard's Total Connections tile, which showed the number
   of servers. (#833)
+
 - Count only active alerts on the estate's servers in the estate
   dashboard's Active Alerts tile, which stopped at 200 and included
   acknowledged alerts, system alerts and alerts on other servers. (#834)
+
 - Stop the web client's page scrolling behind the dashboard. A chart
   tooltip left near the edge of the window could make the whole page
   scrollable, so scrolling to the end of a dashboard scrolled the
   header and cluster navigator out of view; chart tooltips now also
   close when the dashboard scrolls rather than staying on screen at
   their old position. (#882)
+
 - List the cards in the server dashboard's Database Summaries section
   in database name order. The `/api/v1/metrics/database-summaries`
   endpoint returned the databases in a random order, so the cards
   could move each time the dashboard loaded; it now sorts them by
   name. (#875)
+
 - Correct the server's `-data-dir` help text and the `data_dir`
   comments in the example configuration and installation guides, which
   said the data directory holds conversation history. The directory
   holds the authentication database (`auth.db`); the server stores
   conversations in the PostgreSQL datastore. (#876)
+
 - Make the Database Dashboard's `Dead Tuple Ratio` tile and sparkline
   report the database's ratio from the live and dead tuples totalled
   across its user tables at each sample. The tile previously read the
@@ -695,16 +668,19 @@ project adheres to
   `exclude_system_schemas` to leave out `pg_catalog`,
   `information_schema`, and `pg_toast*` relations, as
   `GET /api/v1/metrics/latest` does. (#869)
+
 - Show estate totals in the Transactions and Checkpoints graphs when
   several servers are selected, rather than one line that jumped
   between the servers' values. Commits per second and checkpoint write
   and sync times are summed for each point in time, and the rollback
   percentage is weighted by each server's commit rate. (#837)
+
 - Include active alerts on offline servers in the alert count on the
   estate dashboard's cluster cards, and count a server whose collected
   data is stale as a warning rather than online on the cluster cards,
   the server status chart, the status panel and in the AI overview.
   (#835)
+
 - Refuse unspecified, link-local and cloud metadata addresses when a
   connection or notification channel is saved, as the server, collector
   and alerter already did when connecting, so that a target that could
@@ -716,6 +692,7 @@ project adheres to
   the server connects. An update checks a connection's host and
   hostaddr only when they change, so an existing connection can still
   be edited. (#842)
+
 - Make the server verify a monitored connection that has both a `host`
   and a `hostaddr` against the host name, as the collector already
   does. The server connected to the `hostaddr` as though it were the
@@ -723,12 +700,14 @@ project adheres to
   against the IP address and sent no TLS server name, and the query
   tools and the MCP tools failed against a certificate that names only
   the host. (#840)
+
 - Make the collector and alerter connect to their datastore when a
   datastore `hostaddr` is configured; previously PostgreSQL refused the
   connection with `unrecognized configuration parameter "hostaddr"`, so
   neither service could start. Both now connect to the `hostaddr`
   address and use `host` for SSL certificate verification, as libpq
   does. (#841)
+
 - Show top queries, and connections grouped by client, on a ColdFront
   datastore whose DuckDB cannot install extensions. Both read the
   client address through a cast to `inet`, which needs DuckDB's `inet`
@@ -736,6 +715,7 @@ project adheres to
   that extension was not already installed and
   `duckdb.autoinstall_known_extensions` was off. The server now reads
   the address as text, without needing the extension. (#889)
+
 - Count only the active alerts on the estate's servers in the estate
   dashboard's Alert Distribution chart, which stopped at 200 alerts,
   included acknowledged alerts, system alerts and alerts on other
@@ -778,7 +758,11 @@ project adheres to
 
 ### Security
 
-- Cookie-authenticated write requests (any method other than `GET`,
+- [GHSA-8qvf-gm7c-2rg8](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8qvf-gm7c-2rg8)
+  (High): protect the REST API and the MCP endpoint against cross-site
+  request forgery, through which another site could have a signed-in
+  user's browser make changes such as creating a superuser account.
+  Cookie-authenticated write requests (any method other than `GET`,
   `HEAD` or `OPTIONS`) to the REST API and the MCP endpoint, and every
   request to `POST /api/v1/auth/login`, now require the browser to
   mark them as coming from the web client's own origin or the
@@ -793,6 +777,63 @@ project adheres to
   `X-Forwarded-Host`; a login script that posts without
   `Content-Type: application/json` must add it.
 
+- [GHSA-xr2f-26wx-pwqv](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-xr2f-26wx-pwqv)
+  (High): refuse more functions that run SQL given to them as text in
+  the read-only checks that the server applies to the query endpoint
+  and the MCP query tools, starting with the `tablefunc` extension's
+  `crosstab` and `connectby` functions, which the checks let through.
+  The documentation now describes these checks as guardrails against
+  accidental writes rather than a security boundary, and recommends
+  restricting the privileges of the database role that each monitored
+  connection uses; see
+  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+  `SECURITY.md` now explains that a way round the read-only checks is
+  fixed as hardening, without a security advisory, unless it also gets
+  past correctly configured database privileges. Because PostgreSQL can
+  read `name.function` as a call to `function`, the checks also count as
+  a write any query that names a qualified table or column whose name
+  matches, or starts like, one of these functions; the `query_database`
+  tool refuses such a query.
+
+- Breaking: [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
+  (High): stop the server and the collector authenticating to
+  monitored hosts with the service account's default PostgreSQL
+  client certificate and password. A connection that did not set its
+  own `ssl_cert_path` and `ssl_key_path` fell back to
+  `~/.postgresql/postgresql.crt` and `postgresql.key` (or `PGSSLCERT`,
+  `PGSSLKEY` and a `PGSERVICE` entry), and one with no stored password
+  fell back to `PGPASSWORD`, a `PGSERVICE` entry or the service
+  account's `~/.pgpass`, which is looked up by the connection's host
+  whilst the connection dials its `hostaddr`. A user who can manage
+  connections could therefore have the Workbench send that
+  certificate, or a password meant for another server, to a host of
+  their choosing. A monitored connection now presents a client
+  certificate only when it names both files itself, and the server
+  refuses a connection that names only one of them; it sends the
+  password stored on the connection, or an empty password when none
+  is stored. Existing connections may break: a monitored connection
+  that relied on `.pgpass`, `PGPASSFILE`, `PGPASSWORD` or `PGSERVICE`
+  for its password stops authenticating, and no configuration option
+  restores the old behaviour. Store the password on each such
+  connection before upgrading, as
+  [Connection Management](admin-guide/connections.md) describes. The
+  datastore connection is unchanged.
+
+- [GHSA-hp5h-3xwq-cj77](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-hp5h-3xwq-cj77)
+  (Medium): stop `POST /api/v1/connections/{id}/query` reading a whole
+  result into server memory. The 500-row limit was a `LIMIT` appended
+  on the same line as the statement, which a trailing `--` comment
+  swallowed, which was skipped whenever the word `LIMIT` appeared
+  anywhere (such as in a subquery, when every row was also returned),
+  and which `TABLE` and `VALUES` statements never received; every row
+  was read before the result was cut. The endpoint now stops reading
+  after 501 rows for every statement that returns rows and stops the
+  statement there, and places any appended `LIMIT` on its own line. A
+  statement still sending rows when it is stopped loses its
+  connection, so the statements after it in the same request are
+  reported as not run. The query plan viewer adds a closing line to a
+  text plan that was cut short at that limit.
+
 - [GHSA-3q79-mhp9-2pq2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-3q79-mhp9-2pq2)
   (Medium): stop a successful password login clearing the client
   address's count of failed login attempts. Anyone holding a valid
@@ -803,48 +844,6 @@ project adheres to
   Behind a reverse proxy, `http.trusted_proxies` must be set so that
   clients do not share one failure count; the server now warns at
   start-up when password login is enabled and the list is empty.
-
-- [GHSA-8r4m-xjrg-xgc5](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8r4m-xjrg-xgc5)
-  (Low): stop login attempts stalling authenticated requests. The
-  server held its authentication store's lock whilst bcrypt checked
-  each submitted password, including for unknown usernames, so a
-  stream of unauthenticated login attempts made every authenticated
-  request wait and processed logins one at a time. The password is
-  now checked with the lock released, and the lock is taken again
-  only to record a failed attempt, apply lockout, or confirm that the
-  account is unchanged before creating the session; creating a user,
-  changing a password, and provisioning or unlinking a federated
-  account also hash before taking the lock.
-
-- [GHSA-j8cf-xq32-w83c](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-j8cf-xq32-w83c):
-  make an email channel's Use TLS setting require encryption on every
-  port. On a port other than 465, the alerter and the server's test
-  send used STARTTLS only when the SMTP server offered it, and
-  otherwise sent the message unencrypted, along with the credentials
-  when the server was on a loopback address. They now fail the
-  delivery when the server does not offer STARTTLS or the upgrade
-  fails, including to a relay on a loopback address. With Use TLS off,
-  STARTTLS is still used when offered. Before upgrading, check email
-  channels
-  against the upgrade note in
-  [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
-  because a channel that delivered before may now fail by design
-  rather than through an alerter fault.
-
-- Refuse more functions that run SQL given to them as text in the
-  read-only checks that the server applies to the query endpoint and the
-  MCP query tools. The documentation now describes these checks as
-  guardrails against accidental writes rather than a security boundary,
-  and recommends restricting the privileges of the database role that
-  each monitored connection uses; see
-  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
-  `SECURITY.md` now explains that a way round the read-only checks is
-  fixed as hardening, without a security advisory, unless it also gets
-  past correctly configured database privileges. Because PostgreSQL can
-  read `name.function` as a call to `function`, the checks also count as
-  a write any query that names a qualified table or column whose name
-  matches, or starts like, one of these functions; the `query_database`
-  tool refuses such a query.
 
 - [GHSA-c876-6f62-6xxp](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-c876-6f62-6xxp)
   (Medium): stop the `count_rows` MCP tool's `where` argument reading
@@ -867,61 +866,10 @@ project adheres to
   a filter that uses field selection such as `(x).field` or a function
   outside the allow-list is refused.
 
-- [GHSA-hp5h-3xwq-cj77](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-hp5h-3xwq-cj77)
-  (Medium): stop `POST /api/v1/connections/{id}/query` reading a whole
-  result into server memory. The 500-row limit was a `LIMIT` appended
-  on the same line as the statement, which a trailing `--` comment
-  swallowed, which was skipped whenever the word `LIMIT` appeared
-  anywhere (such as in a subquery, when every row was also returned),
-  and which `TABLE` and `VALUES` statements never received; every row
-  was read before the result was cut. The endpoint now stops reading
-  after 501 rows for every statement that returns rows and stops the
-  statement there, and places any appended `LIMIT` on its own line. A
-  statement still sending rows when it is stopped loses its
-  connection, so the statements after it in the same request are
-  reported as not run. The query plan viewer adds a closing line to a
-  text plan that was cut short at that limit.
-- Send SMTP credentials without TLS only when the address the alerter
-  or the server's test send actually connected to is a loopback
-  address, rather than whenever the SMTP host is named `localhost`,
-  `127.0.0.1` or `::1`; a host named `localhost` that resolves
-  elsewhere no longer receives the credentials in the clear, whilst a
-  local relay reached on any loopback address still works without
-  TLS. (#843)
-
-- Check the supplied password against the stored hash on a failed
-  login for a disabled account, including one locked out after too
-  many failed attempts, rather than returning before any comparison;
-  this removes the large timing difference that showed the account
-  existed but was disabled. (#851)
-- Bound the connect to a monitored server at 10 seconds on the query,
-  query validation and database list endpoints and in the MCP tools,
-  and hold any failed connect until the 10 seconds have passed, so
-  that a refused port and a filtered port take the same time to
-  report and the reply time no longer serves as a port scan. The MCP
-  tools and resources now report every failed connect to the selected
-  connection with the same fixed message, which no longer names the
-  cause. A wrong host or port therefore takes 10 seconds to report.
-  (#850)
-
-- Run alert analysis only with its offered tools and declared
-  arguments, pinned to the alerted connection, and to the alerted
-  database for tools that take a database name, so an analysis saved
-  from now on cannot carry another connection's data to users who can
-  see the alert. (#988)
-
-- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
-  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
-  target for monitored connections, notification deliveries and test
-  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
-  The address is public, so it passed the internal network check; it
-  now joins the always-refused cloud metadata addresses, together with
-  the IPv6 forms that embed it.
-
-- [GHSA-gj3p-3mhc-8gr4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-gj3p-3mhc-8gr4):
-  stop connection errors revealing which hosts and ports the collector
-  and server can reach. When the collector could not connect to a
-  monitored server it stored the driver's full error, which the
+- [GHSA-gj3p-3mhc-8gr4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-gj3p-3mhc-8gr4)
+  (Medium): stop connection errors revealing which hosts and ports the
+  collector and server can reach. When the collector could not connect
+  to a monitored server it stored the driver's full error, which the
   cluster and topology views, `list_connections` and connection alerts
   returned, and an MCP session on a selected connection, the query
   endpoints and the MCP query tools could report similar detail; that
@@ -950,29 +898,82 @@ project adheres to
   look in the collector log, or the server log for the server's own
   connections, for the reason a connection fails.
 
-- Breaking: [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
-  (High): stop the server and the collector authenticating to
-  monitored hosts with the service account's default PostgreSQL
-  client certificate and password. A connection that did not set its
-  own `ssl_cert_path` and `ssl_key_path` fell back to
-  `~/.postgresql/postgresql.crt` and `postgresql.key` (or `PGSSLCERT`,
-  `PGSSLKEY` and a `PGSERVICE` entry), and one with no stored password
-  fell back to `PGPASSWORD`, a `PGSERVICE` entry or the service
-  account's `~/.pgpass`, which is looked up by the connection's host
-  whilst the connection dials its `hostaddr`. A user who can manage
-  connections could therefore have the Workbench send that
-  certificate, or a password meant for another server, to a host of
-  their choosing. A monitored connection now presents a client
-  certificate only when it names both files itself, and the server
-  refuses a connection that names only one of them; it sends the
-  password stored on the connection, or an empty password when none
-  is stored. Existing connections may break: a monitored connection
-  that relied on `.pgpass`, `PGPASSFILE`, `PGPASSWORD` or `PGSERVICE`
-  for its password stops authenticating, and no configuration option
-  restores the old behaviour. Store the password on each such
-  connection before upgrading, as
-  [Connection Management](admin-guide/connections.md) describes. The
-  datastore connection is unchanged.
+- [GHSA-j8cf-xq32-w83c](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-j8cf-xq32-w83c)
+  (Medium): make an email channel's Use TLS setting require encryption
+  on every port. On a port other than 465, the alerter and the server's
+  test send used STARTTLS only when the SMTP server offered it, and
+  otherwise sent the message unencrypted, along with the credentials
+  when the server was on a loopback address. They now fail the
+  delivery when the server does not offer STARTTLS or the upgrade
+  fails, including to a relay on a loopback address. With Use TLS off,
+  STARTTLS is still used when offered. Before upgrading, check email
+  channels against the upgrade note in
+  [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
+  because a channel that delivered before may now fail by design
+  rather than through an alerter fault.
+
+- [GHSA-8r4m-xjrg-xgc5](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8r4m-xjrg-xgc5)
+  (Low): stop login attempts stalling authenticated requests. The
+  server held its authentication store's lock whilst bcrypt checked
+  each submitted password, including for unknown usernames, so a
+  stream of unauthenticated login attempts made every authenticated
+  request wait and processed logins one at a time. The password is
+  now checked with the lock released, and the lock is taken again
+  only to record a failed attempt, apply lockout, or confirm that the
+  account is unchanged before creating the session; creating a user,
+  changing a password, and provisioning or unlinking a federated
+  account also hash before taking the lock.
+
+- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
+  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
+  target for monitored connections, notification deliveries and test
+  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
+  The address is public, so it passed the internal network check; it
+  now joins the always-refused cloud metadata addresses, together with
+  the IPv6 forms that embed it.
+
+- Build with, and require, Go 1.26.12 in place of Go 1.26.11, picking
+  up the security fixes in that release to the `mime`,
+  `mime/multipart` and `net/http` packages, and update
+  `github.com/jackc/pgx/v5` from 5.12.0 to 5.13.0, which fixes a panic
+  in `Rows.Values` when a server sends a row with fewer values than it
+  declared fields
+  ([GHSA-w9rp-vfrh-q8vv](https://github.com/jackc/pgx/security/advisories/GHSA-w9rp-vfrh-q8vv));
+  the server and collector read results from monitored servers with
+  that function. The other Go modules, including `golang.org/x/crypto`
+  v0.62.0 and `github.com/coreos/go-oidc/v3` v3.22.0, and the web
+  client's Node.js dependencies also take minor and patch updates.
+  (#992)
+
+- Send SMTP credentials without TLS only when the address the alerter
+  or the server's test send actually connected to is a loopback
+  address, rather than whenever the SMTP host is named `localhost`,
+  `127.0.0.1` or `::1`; a host named `localhost` that resolves
+  elsewhere no longer receives the credentials in the clear, whilst a
+  local relay reached on any loopback address still works without
+  TLS. (#843)
+
+- Check the supplied password against the stored hash on a failed
+  login for a disabled account, including one locked out after too
+  many failed attempts, rather than returning before any comparison;
+  this removes the large timing difference that showed the account
+  existed but was disabled. (#851)
+
+- Bound the connect to a monitored server at 10 seconds on the query,
+  query validation and database list endpoints and in the MCP tools,
+  and hold any failed connect until the 10 seconds have passed, so
+  that a refused port and a filtered port take the same time to
+  report and the reply time no longer serves as a port scan. The MCP
+  tools and resources now report every failed connect to the selected
+  connection with the same fixed message, which no longer names the
+  cause. A wrong host or port therefore takes 10 seconds to report.
+  (#850)
+
+- Run alert analysis only with its offered tools and declared
+  arguments, pinned to the alerted connection, and to the alerted
+  database for tools that take a database name, so an analysis saved
+  from now on cannot carry another connection's data to users who can
+  see the alert. (#988)
 
 ## [2.0.0-beta1] - 2026-11-12
 

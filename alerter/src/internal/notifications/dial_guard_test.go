@@ -339,7 +339,10 @@ func TestEmailNotifier_RebindingRefusedAtDial(t *testing.T) {
 	t.Run("allow_internal_networks delivers", func(t *testing.T) {
 		relaxed := newEmailNotifierWithDialer("secret", &mockTemplateRenderer{},
 			deliveryDialer(deliveryPolicy(true), resolve))
-		if err := relaxed.Send(context.Background(), channel(server.port(), true), createTestPayload()); err != nil {
+		// TLS is off because the fake server offers no STARTTLS, which
+		// a channel with TLS on would refuse; this test is about the
+		// address policy, not TLS.
+		if err := relaxed.Send(context.Background(), channel(server.port(), false), createTestPayload()); err != nil {
 			t.Fatalf("Send() = %v", err)
 		}
 		server.mu.Lock()

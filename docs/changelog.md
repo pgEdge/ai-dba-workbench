@@ -815,6 +815,21 @@ project adheres to
   account is unchanged before creating the session; creating a user,
   changing a password, and provisioning or unlinking a federated
   account also hash before taking the lock.
+
+- [GHSA-j8cf-xq32-w83c](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-j8cf-xq32-w83c):
+  make an email channel's Use TLS setting require encryption on every
+  port. On a port other than 465, the alerter and the server's test
+  send used STARTTLS only when the SMTP server offered it, and
+  otherwise sent the message unencrypted, along with the credentials
+  when the server was on a loopback address. They now fail the
+  delivery when the server does not offer STARTTLS or the upgrade
+  fails, including to a relay on a loopback address. With Use TLS off,
+  STARTTLS is still used when offered. Before upgrading, check email
+  channels
+  against the upgrade note in
+  [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
+  because a channel that delivered before may now fail by design
+  rather than through an alerter fault.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

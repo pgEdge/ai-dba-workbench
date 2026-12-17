@@ -21,6 +21,7 @@ import {
     type AgenticLoopOptions,
 } from '../agenticLoop';
 import type { LLMContentBlock, ToolResult } from '../../types/llm';
+import { pinToolConnection } from '../pinToolConnection';
 
 // Mock dependencies
 vi.mock('../apiClient', () => ({
@@ -334,6 +335,138 @@ describe('runAgenticLoop', () => {
 
             expect(result).toBe('No data was returned.');
         });
+
+        const runOneToolCall = async (
+            options: AgenticLoopOptions,
+            executes = true,
+        ) => {
+            const input = { connection_id: 99, query: 'SELECT 1' };
+            mockApiFetch.mockResolvedValueOnce(createMockResponse({
+                content: [{
+                    type: 'tool_use',
+                    tool_use: { id: 't1', name: 'query_database', input },
+                }],
+            }));
+            if (executes) {
+                mockApiFetch.mockResolvedValueOnce(createMockResponse({
+                    content: [{ text: 'ok' }],
+                }));
+            }
+            mockApiFetch.mockResolvedValueOnce(createMockResponse({
+                content: [{ type: 'text', text: 'Done.' }],
+            }));
+            const messages: AgenticLoopOptions['messages'] = [
+                { role: 'user', content: 'Test query' },
+            ];
+            await runAgenticLoop({ ...options, messages });
+            const call = mockApiFetch.mock.calls.find(
+                ([path]) => path === '/api/v1/mcp/tools/call',
+            );
+            return {
+                sent: call
+                    ? JSON.parse((call[1] as { body: string }).body)
+                    : undefined,
+                replayed: messages[1].content as LLMContentBlock[],
+                result: (messages[2].content as ToolResult[])[0],
+            };
+        };
+
+        it('sends the arguments prepareToolInput returns', async () => {
+            const prepareToolInput = vi.fn(
+                (_name: string, input?: Record<string, unknown>) =>
+                    ({ ...input, connection_id: 7 }),
+            );
+            const { sent, replayed, result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput,
+            });
+
+            expect(prepareToolInput).toHaveBeenCalledWith(
+                'query_database',
+                { connection_id: 99, query: 'SELECT 1' },
+            );
+            expect(sent).toEqual({
+                name: 'query_database',
+                arguments: { connection_id: 7, query: 'SELECT 1' },
+            });
+            // The model's own block is replayed unaltered.
+            expect(replayed[0].tool_use?.input)
+                .toEqual({ connection_id: 99, query: 'SELECT 1' });
+            expect(result.text)
+                .toBe('Note: this call ran with connection_id=7.\n\nok');
+        });
+
+        it('notes an argument prepareToolInput removed', async () => {
+            const { sent, result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput: (_name, input) => {
+                    const { query, ...rest } = input ?? {};
+                    return { ...rest, connection_id: 7, other: query };
+                },
+            });
+
+            expect(sent.arguments)
+                .toEqual({ connection_id: 7, other: 'SELECT 1' });
+            expect(result.text).toBe('Note: this call ran with '
+                + 'connection_id=7, other="SELECT 1", query removed.\n\nok');
+        });
+
+        it('notes an argument pinToolConnection drops', async () => {
+            const { sent, result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput: pinToolConnection([{
+                    name: 'query_database',
+                    description: 'Run a query',
+                    inputSchema: {
+                        type: 'object',
+                        properties: { connection_id: { type: 'integer' } },
+                        required: [],
+                    },
+                }], 7),
+            });
+
+            expect(sent.arguments).toEqual({ connection_id: 7 });
+            expect(result.text).toBe('Note: this call ran with '
+                + 'connection_id=7, query removed.\n\nok');
+        });
+
+        it('adds no note when prepareToolInput changes nothing', async () => {
+            const { result } = await runOneToolCall({
+                ...baseOptions,
+                prepareToolInput: (_name, input) => input,
+            });
+
+            expect(result.text).toBe('ok');
+        });
+
+        it('refuses a tool that was not offered with onlyOfferedTools',
+            async () => {
+                const { sent, result } = await runOneToolCall({
+                    ...baseOptions,
+                    tools: [{
+                        name: 'get_schema_info',
+                        description: '',
+                        inputSchema: {
+                            type: 'object', properties: {}, required: [],
+                        },
+                    }],
+                    onlyOfferedTools: true,
+                }, false);
+
+                expect(sent).toBeUndefined();
+                expect(result.is_error).toBe(true);
+                expect(result.text).toContain('not available');
+            });
+
+        it('sends the model arguments unchanged without prepareToolInput',
+            async () => {
+                const { sent } = await runOneToolCall(baseOptions);
+
+                expect(sent).toEqual({
+                    name: 'query_database',
+                    arguments: { connection_id: 99, query: 'SELECT 1' },
+                });
+            });
     });
 
     describe('iteration limit', () => {

@@ -72,14 +72,17 @@ vi.mock('../../utils/mcpTools', () => ({
     getKnowledgebaseTool: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('../../utils/analysisTools', () => ({
-    ALERT_ANALYSIS_TOOLS: [],
-}));
 
 const mockRunAgenticLoop = vi.fn();
 
 vi.mock('../../utils/agenticLoop', () => ({
     runAgenticLoop: (...args: unknown[]) => mockRunAgenticLoop(...args),
+}));
+
+const mockCreateSqlValidator = vi.fn();
+
+vi.mock('../../utils/sqlValidation', () => ({
+    createSqlValidator: (...args: unknown[]) => mockCreateSqlValidator(...args),
 }));
 
 vi.mock('../../utils/timelineEvents', () => ({
@@ -424,6 +427,79 @@ describe('useAlertAnalysis', () => {
         expect(userMessage).toContain('Current Value: N/A');
         expect(userMessage).not.toContain('Database:');
     });
+
+    it.each([
+        ['get_schema_info', { connection_id: 99 }, { connection_id: 7 }],
+        ['query_datastore', { source: 's', connection_ids: [99, 7] },
+            { source: 's', connection_ids: [7] }],
+    ])('pins %s tool calls to the alert connection', async (name, input, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(makeAlertInput({ connectionId: 7 }));
+        });
+
+        const { prepareToolInput, onlyOfferedTools } =
+            mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput(name, input)).toEqual(expected);
+        expect(onlyOfferedTools).toBe(true);
+    });
+
+    it.each([
+        ['ecommerce', { database_name: 'ecommerce', connection_id: 7 }],
+        [undefined, { connection_id: 7 }],
+    ])('pins database_name to alert database %s', async (databaseName, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(
+                makeAlertInput({ connectionId: 7, databaseName }));
+        });
+
+        const { prepareToolInput, systemPrompt } =
+            mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput('get_schema_info', { database_name: 'other' }))
+            .toEqual(expected);
+        expect(prepareToolInput('query_metrics',
+            { probe_name: 'p', database_name: 'other' }))
+            .toEqual({ probe_name: 'p', connection_id: 7 });
+        expect(systemPrompt).toContain(
+            'arguments a tool does not declare are removed');
+        expect(systemPrompt).toContain(
+            "database_name, where a tool takes one, is fixed to the alert's database");
+    });
+
+    it.each([['ecommerce'], [undefined]])(
+        'validates SQL against alert database %s',
+        async (databaseName) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(
+                    makeAlertInput({ connectionId: 7, databaseName }));
+            });
+
+            expect(mockCreateSqlValidator)
+                .toHaveBeenCalledWith(7, databaseName);
+        });
+
+    it.each([0, -1, 1.5, Number.NaN, null, undefined])(
+        'refuses to analyze an alert with connection id %s',
+        async (connectionId) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(makeAlertInput({
+                    connectionId: connectionId as unknown as number,
+                }));
+            });
+
+            expect(mockRunAgenticLoop).not.toHaveBeenCalled();
+            expect(mockSetError).toHaveBeenCalledWith(
+                'This alert has no valid connection to analyze.');
+            expect(mockSetLoading).toHaveBeenLastCalledWith(false);
+        },
+    );
 
     it('fetches connection context', async () => {
         const { result } = renderHook(() => useAlertAnalysis());

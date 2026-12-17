@@ -40,10 +40,10 @@ export default defineConfig({
             // vary by a hundredth of a point, so the gate holds the
             // line today and is raised towards 90 as coverage grows.
             thresholds: {
-                lines: 94.9,
+                lines: 95.0,
                 statements: 94.1,
-                functions: 93.0,
-                branches: 85.9,
+                functions: 93.1,
+                branches: 86.1,
             },
         },
     },

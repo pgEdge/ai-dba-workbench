@@ -83,7 +83,7 @@ func serveChain(t *testing.T, chain http.Handler, session string, tt chainReques
 		req.Header.Set(k, v)
 	}
 	if tt.cookie {
-		req.AddCookie(&http.Cookie{Name: api.SessionCookieName, Value: session})
+		req.AddCookie(&http.Cookie{Name: api.SessionCookieName, Value: session, Secure: true, HttpOnly: true})
 	}
 	rec := httptest.NewRecorder()
 	chain.ServeHTTP(rec, req)

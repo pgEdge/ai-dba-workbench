@@ -980,8 +980,10 @@ func TestAuthMiddleware_SessionCookie(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/mcp/v1", nil)
 	req.AddCookie(&http.Cookie{
-		Name:  "session_token",
-		Value: sessionToken,
+		Name:     "session_token",
+		Value:    sessionToken,
+		Secure:   true,
+		HttpOnly: true,
 	})
 	rr := httptest.NewRecorder()
 
@@ -1015,8 +1017,10 @@ func TestAuthMiddleware_EmptySessionCookie(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/mcp/v1", nil)
 	req.AddCookie(&http.Cookie{
-		Name:  "session_token",
-		Value: "",
+		Name:     "session_token",
+		Value:    "",
+		Secure:   true,
+		HttpOnly: true,
 	})
 	rr := httptest.NewRecorder()
 
@@ -1356,11 +1360,11 @@ func TestCredentialFromCookie(t *testing.T) {
 		cookie *http.Cookie
 		want   bool
 	}{
-		{"cookie only", "", &http.Cookie{Name: "session_token", Value: "s"}, true},
-		{"empty cookie", "", &http.Cookie{Name: "session_token", Value: ""}, false},
-		{"other cookie", "", &http.Cookie{Name: "other", Value: "s"}, false},
-		{"bearer and cookie", "Bearer t", &http.Cookie{Name: "session_token", Value: "s"}, false},
-		{"malformed header and cookie", "Basic t", &http.Cookie{Name: "session_token", Value: "s"}, false},
+		{"cookie only", "", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, true},
+		{"empty cookie", "", &http.Cookie{Name: "session_token", Value: "", Secure: true, HttpOnly: true}, false},
+		{"other cookie", "", &http.Cookie{Name: "other", Value: "s", Secure: true, HttpOnly: true}, false},
+		{"bearer and cookie", "Bearer t", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, false},
+		{"malformed header and cookie", "Basic t", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, false},
 		{"nothing", "", nil, false},
 	}
 	for _, tt := range tests {

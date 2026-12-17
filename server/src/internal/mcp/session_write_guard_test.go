@@ -164,7 +164,7 @@ func newGuardRequest(tt guardCase) *http.Request {
 		req.TLS = nil
 	}
 	if tt.cookie {
-		req.AddCookie(&http.Cookie{Name: "session_token", Value: "session"})
+		req.AddCookie(&http.Cookie{Name: "session_token", Value: "session", Secure: true, HttpOnly: true})
 	}
 	if tt.bearer {
 		req.Header.Set("Authorization", "Bearer token")
@@ -196,7 +196,7 @@ func TestSessionWriteGuardRefusesRepeatedHeaders(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/memories", strings.NewReader(tt.body))
 			req.Host = "example.com"
-			req.AddCookie(&http.Cookie{Name: "session_token", Value: "session"})
+			req.AddCookie(&http.Cookie{Name: "session_token", Value: "session", Secure: true, HttpOnly: true})
 			req.Header[tt.header] = tt.values
 			rec := httptest.NewRecorder()
 			sessionWriteGuard("")(http.NotFoundHandler()).ServeHTTP(rec, req)
@@ -276,7 +276,7 @@ func TestBuildHTTPHandlerSkipsSessionGuardWithoutAuth(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/rbac/users", strings.NewReader("{}"))
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
-	req.AddCookie(&http.Cookie{Name: "session_token", Value: "session"})
+	req.AddCookie(&http.Cookie{Name: "session_token", Value: "session", Secure: true, HttpOnly: true})
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {

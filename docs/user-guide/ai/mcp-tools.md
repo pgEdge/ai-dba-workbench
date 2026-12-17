@@ -42,7 +42,7 @@ rather than ignoring it.
 
 | Tool | Description |
 |------|-------------|
-| `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
+| `query_database` | Executes SQL queries against a monitored database in a read-only transaction and refuses statements it recognises as writes. |
 | `get_schema_info` | Retrieves table and column information from a database; see the note below. |
 | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | `similarity_search` | Performs vector similarity search using pgvector. |
@@ -86,6 +86,16 @@ holds on the connection. The `execute_explain` tool refuses to run
 false. The `test_query` tool refuses such a query when an `ANALYZE` or other
 `EXPLAIN` option precedes it, and the `count_rows` tool refuses such a call in
 its `where` clause in every case.
+
+!!! warning
+
+    These read-only checks are guardrails against accidental writes, not a
+    security boundary. The checks inspect the statement text, so they
+    cannot see SQL that the database builds at runtime, such as a
+    user-defined function that uses PL/pgSQL `EXECUTE`. The privileges of
+    the database role that the connection uses are what prevent writes; see
+    [Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails)
+    for the recommended role setup.
 
 The `query_database` tool returns at most 100 rows by default (`limit`
 accepts up to 1000) as tab-separated values, and bounds the size of

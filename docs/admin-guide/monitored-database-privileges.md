@@ -344,7 +344,7 @@ data:
 
 | Tool | Access to user data |
 |------|---------------------|
-| query_database | Executes read-only SQL supplied by the user, refusing write statements |
+| query_database | Executes SQL supplied by the user in a read-only transaction, refusing statements it recognises as writes |
 | execute_explain | Runs EXPLAIN ANALYZE, which executes the query |
 | test_query | Runs EXPLAIN only, without executing the query |
 | count_rows | Runs SELECT COUNT(*) against a table |
@@ -355,10 +355,173 @@ If you want these features to work, the monitoring role additionally
 needs `USAGE` on the relevant user schemas and `SELECT` on the tables
 you are willing to expose. The collector alone needs neither.
 
-Grant this access deliberately, because the read_write setting on a
-Workbench connection is an application-level gate rather than a
+Grant this access deliberately, because the `read_write` access level on
+a Workbench connection is an application-level gate rather than a
 database one. The privileges of the PostgreSQL role are the real
-backstop: a read_write grant in the Workbench achieves nothing unless
+backstop: a `read_write` grant in the Workbench achieves nothing unless
 the underlying role also holds write privileges, and granting the role
 write privileges widens what the AI features can do regardless of the
 Workbench setting. Treat the two as one security decision.
+
+### Read-Only Checks Are Guardrails
+
+The Workbench applies read-only checks to the SQL that a user with `read`
+access runs on a connection, and to the SQL that the `query_database`,
+`execute_explain`, `test_query`, and `count_rows` tools run for any caller.
+The server runs such statements in a read-only transaction and
+inspects the statement text before running it. The `query_database` tool
+refuses a statement that the server recognises as a write, and the web
+client runs one only for a user with `read_write` access, after a
+confirmation prompt. A statement that calls a function with side effects,
+such as a `dblink` function, a large-object or server-file function, or
+`pg_terminate_backend`, counts as a write.
+
+These checks are guardrails that stop accidental writes and obvious misuse
+by the AI assistant or by a user with `read` access; they are not a
+security boundary. A check of the statement text can refuse only the
+constructs that the check recognises, and PostgreSQL offers many routes to
+a write. SQL that the database builds at runtime, such as the statement
+that a user-defined PL/pgSQL function runs with `EXECUTE`, never appears in
+the statement text, so no check of that text can catch it. Expect ways
+round the checks to exist that nobody has yet found; the project fixes
+each reported one as hardening in a normal release, as described in the
+[security policy](https://github.com/pgEdge/ai-dba-workbench/blob/main/SECURITY.md).
+
+The security boundary is the PostgreSQL role that the connection uses.
+PostgreSQL enforces the role's privileges whatever SQL reaches the
+database, so a write that the role is not permitted to make fails however
+the statement got there. In the same way, an RBAC `read` grant on a
+connection limits what the Workbench will attempt on a user's behalf; the
+grant does not limit what the database role can do.
+
+### Restricting What the Monitoring Role Can Do
+
+Configure the monitoring role so that the role cannot change the database,
+whatever SQL the role receives. A correctly configured role has the
+following properties:
+
+- The role holds `SELECT` on the tables it exposes to the AI features, and
+  no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege on any table.
+- The role holds no `CREATE` privilege on any database or schema, and owns
+  none of the objects it reads.
+- The role cannot execute any extension function that runs SQL given to
+  it as text or that acts outside the current transaction, such as the
+  functions of the `dblink` and `tablefunc` extensions, the `xpath_table`
+  function of the `xml2` extension, the test functions of pgTAP, the
+  `pgr_*` functions of pgRouting, the `run_command_on_*` functions of
+  Citus, the `repack_apply` and `copy_data` functions of `pg_repack`, or
+  the `_add_raster_constraint` function of PostGIS raster.
+- The role is not a superuser, and is not a member of
+  `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`,
+  `pg_execute_server_program`, or `pg_signal_backend`.
+
+The `pg_monitor` role that the collector needs confers none of these
+privileges. A role created as described in
+[Creating a Monitoring Role](#creating-a-monitoring-role) therefore meets
+these requirements, apart from the extension functions described below,
+until you grant the role more.
+
+In the following example, the statements let the `workbench_monitor` role
+read the tables in the `public` schema and remove any write privileges the
+role already holds there; repeat them for every schema that the role can
+reach:
+
+```sql
+GRANT USAGE ON SCHEMA public TO workbench_monitor;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO workbench_monitor;
+
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE
+    ON ALL TABLES IN SCHEMA public FROM workbench_monitor;
+REVOKE CREATE ON SCHEMA public FROM workbench_monitor;
+```
+
+A `REVOKE` from `workbench_monitor` does not remove a privilege that the
+role receives through `PUBLIC` or through membership of another role, so
+check those grants as well. Before PostgreSQL 15, `PUBLIC` holds `CREATE`
+on the `public` schema by default.
+
+PostgreSQL grants `EXECUTE` on a new function to `PUBLIC` by default, and the
+`dblink`, `tablefunc`, `xml2`, `pgtap`, and `pgrouting` extensions install
+their functions that way. Revoking `EXECUTE` from the monitoring role alone
+therefore has no effect; revoke the privilege from `PUBLIC`, and grant the
+privilege back only to the roles that need it. Do not install these extensions
+on a monitored database that does not need them. The `tablefunc` extension is a
+trusted extension, so any role with `CREATE` on a database can install it; this
+is one reason the monitoring role must not hold `CREATE` on any database.
+
+In the following example, a `DO` block revokes `EXECUTE` from `PUBLIC` on every
+function that belongs to the `dblink`, `tablefunc`, `xml2`, `pgtap`,
+`pgrouting`, or `adminpack` extension in the current database. Run the block as
+a superuser; when a role that is not a superuser installs a trusted extension,
+the bootstrap superuser owns the extension's functions, so a `REVOKE` run by
+the installing role changes nothing and only raises a warning. Run the block in
+every database where any of these extensions is installed, and again after
+`ALTER EXTENSION ... UPDATE` or after you install one of them in another
+database:
+
+```sql
+DO $$
+DECLARE
+    fn regprocedure;
+BEGIN
+    FOR fn IN
+        SELECT d.objid::regprocedure
+        FROM pg_depend d
+        JOIN pg_extension e ON e.oid = d.refobjid
+        WHERE d.classid = 'pg_proc'::regclass
+          AND d.refclassid = 'pg_extension'::regclass
+          AND d.deptype = 'e'
+          AND e.extname IN ('dblink', 'tablefunc', 'xml2', 'pgtap',
+                            'pgrouting', 'adminpack')
+    LOOP
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn);
+    END LOOP;
+END
+$$;
+```
+
+The `adminpack` extension, which provides `pg_file_write` and other
+functions that change files on the server, exists only before PostgreSQL
+17. The core server-side file functions, such as `pg_read_file`, and the
+server-side `lo_import` and `lo_export` functions are executable only by
+superusers until someone grants `EXECUTE` on them; do not grant that
+privilege to the monitoring role. The collector calls none of the
+functions that this section describes, so revoking them does not affect
+collection.
+
+In the following example, the query lists every function of these
+extensions in the current database that the `workbench_monitor` role can
+still execute; the query returns no rows once the revoke has taken effect,
+and works whether or not the extensions are installed:
+
+```sql
+SELECT d.objid::regprocedure
+FROM pg_depend d
+JOIN pg_extension e ON e.oid = d.refobjid
+WHERE d.classid = 'pg_proc'::regclass
+  AND d.deptype = 'e'
+  AND e.extname IN ('dblink', 'tablefunc', 'xml2', 'pgtap',
+                    'pgrouting', 'adminpack')
+  AND has_function_privilege('workbench_monitor', d.objid, 'EXECUTE');
+```
+
+The `postgis_raster` extension also grants `EXECUTE` to `PUBLIC` on its
+functions, but revoking all of them would break any role that uses rasters,
+so the previous examples do not cover PostGIS. Of its functions, only
+`_add_raster_constraint` runs SQL given to it as text. In the following
+example, a superuser revokes `EXECUTE` on that function from `PUBLIC` and
+checks that the `workbench_monitor` role can no longer execute it; the example
+assumes the extension is installed in the `public` schema. A role that runs
+`AddRasterConstraints` needs `EXECUTE` on the function, so grant the privilege
+back to any such role. Run the statements in every database where the
+extension is installed, and again after `ALTER EXTENSION ... UPDATE`:
+
+```sql
+REVOKE EXECUTE ON FUNCTION public._add_raster_constraint(name, text)
+    FROM PUBLIC;
+
+SELECT has_function_privilege('workbench_monitor',
+    'public._add_raster_constraint(name, text)', 'EXECUTE');
+```
+
+The query returns `false` once the revoke has taken effect.

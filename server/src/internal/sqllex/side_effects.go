@@ -30,7 +30,11 @@ import (
 // module pages), from the PostgreSQL 9.6 and 14 documentation for the
 // names older servers still use, and from the Spock 3.3, 4.0, 4.1, 5.0
 // and 6.0 install scripts, the pg_cron README, the pglogical 2
-// documentation and the pg_background README. The match errs towards
+// documentation and the pg_background README, with later additions from
+// the tablefunc, xml2, pgTAP, pg_repack, PostGIS, pg_ivm, oracle_fdw
+// and pgactive install scripts, the pgRouting, aws_s3, orafce,
+// pg_stat_monitor, pg_qualstats, pg_stat_kcache and pg_wait_sampling
+// documentation, and the Citus install scripts. The match errs towards
 // calling a query a write: a false positive costs one confirmation
 // click, whereas a false negative runs the function without one.
 //
@@ -38,6 +42,13 @@ import (
 // that calls one of these functions internally. Those are reached
 // through a name that is not on any list, and only the database knows
 // what they do.
+//
+// These checks are guardrails, not a security boundary. SQL built at
+// runtime, such as a user-defined function that runs its argument with
+// PL/pgSQL EXECUTE, cannot be caught by any check on the statement
+// text. The real control is the monitored connection's role: one with
+// no write privileges, and with EXECUTE revoked on dblink, tablefunc
+// and the server-side file functions.
 
 // sideEffectingFunctionFamilies holds the exact names, lower case, of
 // the functions that make a query a write, grouped by the family each
@@ -102,6 +113,83 @@ var sideEffectingFunctionFamilies = []struct {
 	{"functions that run a query given as text", true, []string{
 		"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
 		"cursor_to_xml", "cursor_to_xmlschema", "ts_stat", "ts_rewrite",
+	}},
+	// tablefunc's crosstab functions run the query passed to them, and
+	// connectby pastes its table and column arguments into a query it
+	// runs, so either can call dblink_exec from inside a string. The
+	// extension has shipped these names unchanged as version 1.0 since
+	// PostgreSQL 9.1. See also the crosstab and connectby prefixes.
+	{"tablefunc, which runs a query given as text", false, []string{
+		"crosstab", "crosstab2", "crosstab3", "crosstab4", "connectby",
+	}},
+	// xml2's xpath_table pastes its relation and criteria arguments into
+	// a query it runs, as connectby does.
+	{"xml2, which runs a query built from text", false, []string{
+		"xpath_table",
+	}},
+	// pgTAP's test functions run the query, or call the test functions,
+	// given to them as text, and cmp_ok pastes its operator argument into
+	// a query it runs. The underscore helpers are installed in the same
+	// schema, are callable directly, and run text passed to them. Taken
+	// from the pgTAP 1.3.4 install script.
+	{"pgTAP, which runs a query given as text", false, []string{
+		"lives_ok", "throws_ok", "throws_like", "throws_ilike",
+		"throws_matching", "throws_imatching",
+		"results_eq", "results_ne", "set_eq", "set_ne", "set_has",
+		"set_hasnt", "bag_eq", "bag_ne", "bag_has", "bag_hasnt",
+		"is_empty", "isnt_empty", "row_eq", "performs_ok",
+		"performs_within", "cmp_ok", "runtests", "do_tap",
+		"_temptable", "_relcomp", "_relne", "_docomp", "_do_ne",
+		"_runem", "_runner", "_time_trials", "_def_is",
+	}},
+	// pg_repack's repack_apply runs the statements given to it as its
+	// first five arguments, and copy_data, which so far exists only on
+	// pg_repack's master branch, runs its second. Both live in the repack
+	// schema, which sideEffectingSchemas also lists; the names catch a
+	// call that relies on search_path. The other functions in the 1.5.3
+	// install script take no SQL text.
+	{"pg_repack, which runs a query given as text", false, []string{
+		"repack_apply", "copy_data",
+	}},
+	// PostGIS raster's _add_raster_constraint runs its second argument
+	// with PL/pgSQL EXECUTE, and PUBLIC can execute it. A scan of the
+	// PostGIS, raster and topology install scripts for EXECUTE of a
+	// parameter found no other such function: the rest quote the names
+	// they are given, or are upgrade helpers dropped after the upgrade.
+	{"PostGIS raster, which runs a query given as text", false, []string{
+		"_add_raster_constraint",
+	}},
+	// pg_ivm's create_immv and restore_immv run the view definition
+	// given to them as text; they are in the pgivm schema from 1.10 and
+	// in pg_catalog before it.
+	{"pg_ivm, which runs a query given as text", false, []string{
+		"create_immv", "restore_immv",
+	}},
+	// Citus functions in pg_catalog that run a command or query given to
+	// them as text, besides the run_command_on_ prefix, taken from the
+	// Citus install and upgrade scripts; some exist only in older
+	// releases. The citus_internal schema is in sideEffectingSchemas.
+	{"Citus, which runs a command given as text", false, []string{
+		"master_run_on_worker", "citus_run_local_command",
+		"worker_apply_shard_ddl_command",
+		"worker_apply_inter_shard_ddl_command",
+		"worker_apply_sequence_command", "worker_create_or_replace_object",
+		"worker_create_or_alter_role", "alter_role_if_exists",
+		"worker_partition_query_result",
+		"worker_save_query_explain_analyze",
+		"create_intermediate_result", "broadcast_intermediate_result",
+		"worker_execute_sql_task", "worker_hash_partition_table",
+		"worker_range_partition_table", "master_modify_multiple_shards",
+	}},
+	// oracle_fdw's oracle_execute runs a statement on the Oracle server,
+	// and pgactive's DDL replication function runs its argument locally
+	// before replicating it.
+	{"other extensions that run a statement given as text", false, []string{
+		"oracle_execute", "pgactive_replicate_ddl_command",
+	}},
+	{"third-party statistics resets", false, []string{
+		"pg_stat_monitor_reset", "pg_qualstats_reset",
+		"pg_stat_kcache_reset", "pg_wait_sampling_reset_profile",
 	}},
 	{"contrib modules", false, []string{
 		"pg_stat_statements_reset",
@@ -174,17 +262,42 @@ var sideEffectingFunctionPrefixes = []string{
 	"pg_stat_reset",          // statistics resets
 	"dblink",                 // dblink, which can run SQL anywhere
 	"pg_background_",         // pg_background, which runs SQL in a worker
+	// tablefunc: the documentation has users declare their own C
+	// wrappers around crosstab, such as crosstab_float_3_cols, which
+	// run the query given to them just as crosstab does.
+	"crosstab",
+	"connectby",
+	"pgr_",            // pgRouting, whose functions run an edges_sql query
+	"run_command_on_", // Citus, which runs a command on other nodes
 }
+
+// The prefixes apply after a dot too (see CallsSideEffectingFunction),
+// so a qualified table or column such as public.crosstab_report or
+// r.pgr_id is taken for a call. That is deliberate: a one-argument
+// crosstab wrapper, or a pgRouting function such as
+// pgr_connectedComponents(edges_sql), runs its argument when called in
+// field-selection notation, and exact names would miss both.
 
 // sideEffectingSchemas are the schemas in which every function call is
 // taken as a write: those of the replication and job-scheduling
 // extensions, whose functions mostly reconfigure the cluster or run SQL
-// later. A call qualified with one of these schemas is a write whatever
-// the function is called.
+// later, aws_s3, whose query_export_to_s3 runs a query given as text
+// and table_import_from_s3 writes, orafce's dbms_sql, which runs
+// dynamic SQL, pg_repack's repack, whose functions rebuild tables and
+// run the statements given to them, Citus's citus_internal, which holds
+// its metadata functions and database_command, which runs a command
+// given as text, and pgactive, a replication extension. A call
+// qualified with one of these schemas is a write whatever the function
+// is called.
 var sideEffectingSchemas = map[string]bool{
-	"spock":     true,
-	"pglogical": true,
-	"cron":      true,
+	"spock":          true,
+	"pglogical":      true,
+	"cron":           true,
+	"aws_s3":         true,
+	"dbms_sql":       true,
+	"repack":         true,
+	"citus_internal": true,
+	"pgactive":       true,
 }
 
 // sideEffectingFunctions is the union of the family lists, built once.
@@ -215,12 +328,14 @@ func isSideEffectingFunctionName(name string) bool {
 // notFieldSelectable holds the names the lists above match that
 // field-selection notation can never call, but that a query reads as a
 // column or relation after a dot: pg_cron's cron.job table has a
-// schedule column, whilst cron.schedule takes two arguments, and
+// schedule column, whilst cron.schedule takes two arguments,
 // pg_replication_origin_status is a catalog view that the
-// pg_replication_origin_ prefix matches.
+// pg_replication_origin_ prefix matches, and copy_data, a likely column
+// name, is pg_repack's function of two arguments.
 var notFieldSelectable = map[string]bool{
 	"schedule":                     true,
 	"pg_replication_origin_status": true,
+	"copy_data":                    true,
 }
 
 // isFieldSelectedFunctionName reports whether name, already folded to
@@ -310,6 +425,10 @@ func CallsSideEffectingFunctionUnderAnyReading(sql string) bool {
 // It fails closed, reporting a call, when it cannot decode a U&"..."
 // identifier or when the statement uses UESCAPE, which changes the
 // escape character of such an identifier.
+//
+// A false result is not proof that sql only reads: this is a guardrail,
+// and the monitored role's privileges are the security boundary (see
+// the note at the top of this file).
 func CallsSideEffectingFunction(sql string, reading StringReading) bool {
 	tokens, ok := tokenizeForCalls(sql, reading)
 	if !ok {

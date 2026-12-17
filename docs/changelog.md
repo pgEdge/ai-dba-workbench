@@ -830,6 +830,21 @@ project adheres to
   [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
   because a channel that delivered before may now fail by design
   rather than through an alerter fault.
+
+- Refuse more functions that run SQL given to them as text in the
+  read-only checks that the server applies to the query endpoint and the
+  MCP query tools. The documentation now describes these checks as
+  guardrails against accidental writes rather than a security boundary,
+  and recommends restricting the privileges of the database role that
+  each monitored connection uses; see
+  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+  `SECURITY.md` now explains that a way round the read-only checks is
+  fixed as hardening, without a security advisory, unless it also gets
+  past correctly configured database privileges. Because PostgreSQL can
+  read `name.function` as a call to `function`, the checks also count as
+  a write any query that names a qualified table or column whose name
+  matches, or starts like, one of these functions; the `query_database`
+  tool refuses such a query.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

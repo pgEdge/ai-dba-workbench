@@ -304,10 +304,10 @@ that no setting lifts also covers an address in `::/96`,
 those IPv4 addresses. For the local-use NAT64 prefix `64:ff9b:1::/48`,
 the refusal reads the IPv4 address at every RFC 6052 offset within the
 prefix, and refuses the address only if a reading is in `169.254.0.0/16`
-or is `100.100.100.200`. The server treats the rest of the /48 as
-internal under `allow_internal_networks` and `allowed_hosts`; the
-collector applies only the refusal, so the collector connects to any
-other address in the prefix.
+or is `100.100.100.200` or `168.63.129.16`. The server treats the rest
+of the /48 as internal under `allow_internal_networks` and
+`allowed_hosts`; the collector applies only the refusal, so the
+collector connects to any other address in the prefix.
 
 The alerter also refuses the NAT64 prefixes by default, and has no
 `allowed_hosts` option. On an IPv6-only alerter host that reaches

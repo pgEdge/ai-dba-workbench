@@ -145,7 +145,8 @@ moved.
   `allow_internal_networks` on. The floor's IPv6 metadata addresses are
   `fd00:ec2::254` (AWS), `fd00:ec2::23` (AWS EKS Pod Identity Agent)
   and `fd20:ce::254` (GCP, IPv6-only instances); its IPv4 ones are
-  `169.254.0.0/16` and `100.100.100.200` (Alibaba). The embedded forms
+  `169.254.0.0/16`, `100.100.100.200` (Alibaba) and `168.63.129.16`
+  (Azure WireServer, a public address). The embedded forms
   are decoded by `embeddedIPv4` in `pkg/hostvalidation/dial_guard.go`
   (IPv4-compatible, SIIT, the NAT64 well-known `64:ff9b::/96` and
   6to4), and the whole embedded address is judged against the floor; a
@@ -154,13 +155,15 @@ moved.
   separately by `isLocalUseNAT64Metadata`, because the operator chooses
   the sub-prefix length: it reads the IPv4 address at every RFC 6052
   offset (/48: bytes 6,7,9,10; /56: 7,9,10,11; /64: 9-12; /96: 12-15)
-  and refuses the address when any reading is in `169.254.0.0/16` or
-  is `100.100.100.200`. It deliberately does not refuse `0.0.0.0/8` or
-  private readings, which would refuse ordinary servers under a /96
-  (`64:ff9b:1::c633:6407`); the accepted false positive is
-  `x.169.254.y` under the /48 or /56 layout and `x.y.169.254` under the
-  /48 layout. The whole /48 stays in `internalNetworks`, so only the
-  collector, or a policy that permits internal addresses
+  and refuses the address when any reading is in `169.254.0.0/16`,
+  `100.100.100.200` or `168.63.129.16` (`metadataIPv4Networks`, which
+  must list every IPv4 entry of the floor except `0.0.0.0/8`). It
+  deliberately does not refuse `0.0.0.0/8` or private readings, which
+  would refuse ordinary servers under a /96 (`64:ff9b:1::c633:6407`);
+  the accepted false positive is `x.169.254.y` under the /48 or /56
+  layout and `x.y.169.254` under the /48 layout. The whole /48 stays in
+  `internalNetworks`, so only the collector, or a policy that permits
+  internal addresses
   (`allow_internal_networks`, or a server `allowed_hosts` match), can
   reach the rest of it.
 - A failed connect to a monitored server must not show why it failed

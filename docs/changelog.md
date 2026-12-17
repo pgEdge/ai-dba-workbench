@@ -874,6 +874,14 @@ project adheres to
   from now on cannot carry another connection's data to users who can
   see the alert. (#988)
 
+- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
+  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
+  target for monitored connections, notification deliveries and test
+  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
+  The address is public, so it passed the internal network check; it
+  now joins the always-refused cloud metadata addresses, together with
+  the IPv6 forms that embed it.
+
 ## [2.0.0-beta1] - 2026-11-12
 
 !!! warning "Breaking changes"

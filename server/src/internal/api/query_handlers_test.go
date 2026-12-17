@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -1011,6 +1012,25 @@ func TestHasOnlyComments(t *testing.T) {
 	}
 }
 
+// timedOutConnectError returns the *pgconn.ConnectError pgx reports when
+// the dial for a connect fails because its context deadline expired.
+func timedOutConnectError(t *testing.T) error {
+	t.Helper()
+	cfg, err := pgconn.ParseConfig("postgres://u@192.0.2.1:5432/x?sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+	conn, err := pgconn.ConnectConfig(context.Background(), cfg)
+	if err == nil {
+		_ = conn.Close(context.Background())
+		t.Fatal("connect succeeded, want it to fail")
+	}
+	return err
+}
+
 func TestSafeQueryError(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1034,6 +1054,44 @@ func TestSafeQueryError(t *testing.T) {
 				Message: "syntax error at or near SELECT",
 			},
 			"Query error: syntax error at or near SELECT",
+		},
+		{
+			"FATAL PgError is replaced",
+			"Query error",
+			&pgconn.PgError{
+				Severity: "FATAL",
+				Code:     "XX000",
+				Message:  "terminating connection on host 192.0.2.10",
+			},
+			"Query error: connection error; the database may be unreachable",
+		},
+		{
+			"class 28 PgError is replaced",
+			"Query error",
+			fmt.Errorf("failed to connect: %w", &pgconn.PgError{
+				Severity: "ERROR",
+				Code:     "28P01",
+				Message:  "password authentication failed for user \"secret\"",
+			}),
+			"Query error: connection error; the database may be unreachable",
+		},
+		{
+			"class 08 PgError is replaced",
+			"Query error",
+			&pgconn.PgError{Code: "08004", Message: "server rejected the connection"},
+			"Query error: connection error; the database may be unreachable",
+		},
+		{
+			"class 3D PgError is replaced",
+			"Query error",
+			&pgconn.PgError{Code: "3D000", Message: "database \"secret\" does not exist"},
+			"Query error: connection error; the database may be unreachable",
+		},
+		{
+			"timed-out connect is a connection error",
+			"Query error",
+			timedOutConnectError(t),
+			"Query error: connection error; the database may be unreachable",
 		},
 		{
 			"context.DeadlineExceeded",

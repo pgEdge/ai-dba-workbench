@@ -25,6 +25,7 @@ import (
 	"github.com/pgedge/ai-workbench/pkg/rollback"
 	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
+	"github.com/pgedge/ai-workbench/server/internal/rowcap"
 	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
@@ -46,7 +47,33 @@ type statementResult struct {
 	Truncated bool       `json:"truncated"`
 	Query     string     `json:"query"`
 	Error     string     `json:"error,omitempty"`
+
+	// connClosed is set on a successful result whose connection was
+	// closed whilst it ran, which happens when a statement still sending
+	// rows past the row cap is stopped (see rowcap.Stop). The batch
+	// cannot go on without the connection, so the caller stops there.
+	connClosed bool
+
+	// capCanceled is set on a successful result whose statement the row
+	// cap's cancellation ended with an error. The pool openQueryPool
+	// builds answers that cancellation with a cancel request (see
+	// queryContextWatcher), so the connection usually survives, but any
+	// transaction the statement ran in is aborted; the caller stops the
+	// batch there too, and ends that transaction.
+	capCanceled bool
 }
+
+// stopsBatch reports whether the batch must stop after result because
+// the row cap stopped its statement; see connClosed and capCanceled.
+func (r statementResult) stopsBatch() bool {
+	return r.connClosed || r.capCanceled
+}
+
+// stoppedAtCapError is the error reported for the statement after one
+// that had to be stopped at the row cap.
+const stoppedAtCapError = "Query error: the previous statement " +
+	"returned more rows than the limit and was stopped, so this " +
+	"statement and any after it were not run"
 
 // multiQueryResponse is the JSON response for query execution containing
 // results from one or more SQL statements
@@ -203,6 +230,9 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer pool.Close()
+	if h.queryPoolHook != nil {
+		h.queryPoolHook(pool)
+	}
 
 	limit := defaultRowLimit
 
@@ -270,7 +300,7 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 		defer poolConn.Release()
 		pgConn := poolConn.Conn().PgConn()
 
-		for _, stmt := range statements {
+		for i, stmt := range statements {
 			result := reportInvalidIndexes(ctx, stmt,
 				listInvalidIndexes(pgConn), func() statementResult {
 					return describeTimeout(ctx,
@@ -278,8 +308,13 @@ func (h *ConnectionHandler) executeQuery(w http.ResponseWriter, r *http.Request,
 							connectionID), budget)
 				}, connectionID)
 			result = requireUTF8(pgConn, result, connectionID)
+			result = noteClosedConn(pgConn, result)
 			results = append(results, result)
 			if result.Error != "" {
+				break
+			}
+			if result.stopsBatch() {
+				results = reportNotRun(results, statements[i+1:])
 				break
 			}
 		}
@@ -339,17 +374,27 @@ func runReadOnlyStatements(
 	}
 
 	results := make([]statementResult, 0, len(statements))
+	pgConn := tx.Conn().PgConn()
 	hasError := false
-	for _, stmt := range statements {
+	for i, stmt := range statements {
 		result := runStatement(ctx, tx, stmt, limit, connectionID)
 		result = describeTimeout(ctx, result, budget)
-		result = requireUTF8(tx.Conn().PgConn(), result, connectionID)
+		result = requireUTF8(pgConn, result, connectionID)
+		result = noteClosedConn(pgConn, result)
 		results = append(results, result)
 
 		// Stop on first error
 		if result.Error != "" {
 			hasError = true
 			break
+		}
+		if result.stopsBatch() {
+			// A closed connection or an aborted transaction has
+			// nothing to commit, and the transaction was read-only, so
+			// nothing is lost by skipping it; the deferred cleanup
+			// still ends the transaction, which returns the connection
+			// to the pool.
+			return reportNotRun(results, statements[i+1:]), nil
 		}
 	}
 
@@ -440,6 +485,11 @@ const maxExplainDepth = 8
 // classified under both readings, and split into statements under each
 // so that a semicolon only one reading treats as code is respected too;
 // it is read-only only when every statement is read-only under both.
+//
+// This classification is a guardrail, not a security boundary: SQL
+// built at runtime, such as a user-defined function using PL/pgSQL
+// EXECUTE, cannot be caught from the statement text, so the monitored
+// role's privileges are the real control (see package sqllex).
 func isReadOnlyStatement(sql string) bool {
 	for _, reading := range sqllex.StringReadings {
 		pieces := splitStatementsAs(sql, reading)
@@ -877,10 +927,17 @@ func containsBindPlaceholder(s string) bool {
 }
 
 // safeQueryError extracts a user-facing error message from a query error.
-// For PostgreSQL errors it returns only the database message; for known
-// safe error types it returns a descriptive message; for other errors it
+// For PostgreSQL errors it returns only the database message, except for
+// errors raised whilst connecting, which describe whatever host the pool
+// dialed and so are logged and replaced with generic text; for known safe
+// error types it returns a descriptive message; for other errors it
 // returns a generic message to avoid leaking Go internals.
 func safeQueryError(prefix string, err error) string {
+	if database.IsConnectFailure(err) {
+		log.Printf("Query connection error: %v", err)
+		return fmt.Sprintf("%s: connection error; the database may be unreachable", prefix)
+	}
+
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if pgErr.Detail != "" {
@@ -958,23 +1015,69 @@ type queryable interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// runStatement executes a single SQL statement against a queryable target
-// and returns the result. It injects a LIMIT clause for SELECT and
-// WITH queries that do not already contain one.
-func runStatement(ctx context.Context, q queryable, stmt string, limit int, connectionID int) statementResult {
-	// Only inject LIMIT on SELECT/WITH queries
-	sqlQuery := stmt
-	stmtBody := stripLeadingComments(sqlQuery)
-	upperBody := strings.ToUpper(stmtBody)
-	isSelect := strings.HasPrefix(upperBody, "SELECT") ||
-		strings.HasPrefix(upperBody, "WITH")
-	hasExistingLimit := hasLimitClause(sqlQuery)
-	if isSelect && !hasExistingLimit {
-		sqlQuery = fmt.Sprintf("%s LIMIT %d", sqlQuery, limit+1)
+// withRowLimit returns stmt with a LIMIT of limit+1 appended when stmt
+// is a SELECT, WITH, TABLE or VALUES statement with no LIMIT or FETCH
+// of its own, so that the server stops producing rows one past the cap.
+// The LIMIT goes on a line of its own, so a trailing -- comment cannot
+// swallow it. It is only an optimisation: runStatement enforces the cap
+// while reading whether or not the LIMIT was added, because the keyword
+// check also matches a LIMIT in a subquery, and other statements such
+// as SHOW and EXPLAIN cannot take one.
+func withRowLimit(stmt string, limit int) string {
+	switch sqllex.FirstKeyword(stmt) {
+	case "SELECT", "WITH", "TABLE", "VALUES":
+	default:
+		return stmt
 	}
+	upper := strings.ToUpper(stmt)
+	if hasLimitClause(stmt) || containsSQLKeyword(upper, "FETCH") {
+		return stmt
+	}
+	return rowcap.AppendLimit(stmt, limit+1)
+}
 
-	// Execute the statement
-	rows, err := q.Query(ctx, sqlQuery)
+// noteClosedConn marks a successful result whose connection is now
+// closed, so the caller stops the batch there; see
+// statementResult.connClosed.
+func noteClosedConn(pgConn *pgconn.PgConn, result statementResult) statementResult {
+	if result.Error == "" && pgConn.IsClosed() {
+		result.connClosed = true
+	}
+	return result
+}
+
+// reportNotRun appends a result reporting the first of the remaining
+// statements as not run, because the statement before it was stopped
+// at the row cap. Nothing is appended when no statements remain.
+func reportNotRun(results []statementResult, remaining []string) []statementResult {
+	if len(remaining) == 0 {
+		return results
+	}
+	return append(results, statementResult{
+		Query: remaining[0],
+		Error: stoppedAtCapError,
+	})
+}
+
+// runStatement executes a single SQL statement against a queryable target
+// and returns at most limit rows. The cap is enforced while reading,
+// whatever the statement: reading stops at the first row past the cap,
+// which marks the result truncated, and rowcap.Stop then stops the
+// statement rather than reading the rest of its rows. When the
+// statement is still sending rows after rowcap.DrainGrace, stopping it
+// closes the connection, which the caller detects with noteClosedConn,
+// or, on a pool with queryContextWatcher, cancels it, which the result
+// reports as capCanceled. withRowLimit adds a LIMIT where one is valid, so most statements end
+// on the server and keep the connection.
+func runStatement(ctx context.Context, q queryable, stmt string, limit int, connectionID int) statementResult {
+	sqlQuery := withRowLimit(stmt, limit)
+
+	// The statement runs under its own context so that it can be
+	// stopped once the row cap is reached.
+	queryCtx, cancelQuery := context.WithCancel(ctx)
+	defer cancelQuery()
+
+	rows, err := q.Query(queryCtx, sqlQuery)
 	if err != nil {
 		log.Printf("[ERROR] Query execution failed (connection=%d): %v", connectionID, err)
 		return statementResult{
@@ -982,7 +1085,9 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 			Error: safeQueryError("Query error", err),
 		}
 	}
-	defer rows.Close()
+	// An early return, such as a row that fails to decode, stops the
+	// statement in the same way rather than reading the rest of it.
+	defer rowcap.Stop(rows.Close, cancelQuery)
 
 	// Extract column names
 	fieldDescriptions := rows.FieldDescriptions()
@@ -991,9 +1096,15 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 		columns[i] = string(fd.Name)
 	}
 
-	// Collect rows
+	// Collect rows, stopping once a row beyond limit shows that more
+	// exist.
 	var resultRows [][]string
+	truncated := false
 	for rows.Next() {
+		if len(resultRows) >= limit {
+			truncated = true
+			break
+		}
 		values, err := rows.Values()
 		if err != nil {
 			log.Printf("[ERROR] Failed to read row: %v", err)
@@ -1010,19 +1121,19 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 		resultRows = append(resultRows, row)
 	}
 
-	if err := rows.Err(); err != nil {
-		log.Printf("[ERROR] Error iterating query rows: %v", err)
+	rowcap.Stop(rows.Close, cancelQuery)
+
+	// stoppedAtCap is true when the cap's cancellation, rather than the
+	// caller's context, ended the statement: the rows already read are
+	// the result.
+	stoppedAtCap := truncated && queryCtx.Err() != nil && ctx.Err() == nil
+	rowsErr := rows.Err()
+	if rowsErr != nil && !stoppedAtCap {
+		log.Printf("[ERROR] Error iterating query rows: %v", rowsErr)
 		return statementResult{
 			Query: stmt,
-			Error: safeQueryError("Failed to read query results", err),
+			Error: safeQueryError("Failed to read query results", rowsErr),
 		}
-	}
-
-	// Detect truncation (only when LIMIT was injected)
-	truncated := false
-	if isSelect && !hasExistingLimit && len(resultRows) > limit {
-		truncated = true
-		resultRows = resultRows[:limit]
 	}
 
 	// Ensure rows is not nil in JSON output
@@ -1031,11 +1142,12 @@ func runStatement(ctx context.Context, q queryable, stmt string, limit int, conn
 	}
 
 	return statementResult{
-		Columns:   columns,
-		Rows:      resultRows,
-		RowCount:  len(resultRows),
-		Truncated: truncated,
-		Query:     stmt,
+		Columns:     columns,
+		Rows:        resultRows,
+		RowCount:    len(resultRows),
+		Truncated:   truncated,
+		Query:       stmt,
+		capCanceled: rowsErr != nil,
 	}
 }
 
@@ -1143,7 +1255,7 @@ func runSimpleStatements(
 					runSimpleStatement(runCtx, pgConn, stmt, limit,
 						connectionID), budget)
 			}, connectionID)
-		return requireUTF8(pgConn, result, connectionID)
+		return noteClosedConn(pgConn, requireUTF8(pgConn, result, connectionID))
 	}
 	return runSimpleStatementsWith(ctx, exec, run, statements, connectionID,
 		readOnly)
@@ -1179,16 +1291,27 @@ func runSimpleStatementsWith(
 
 	results := make([]statementResult, 0, len(statements))
 	failed := false
-	for _, stmt := range statements {
+	connLost := false
+	for i, stmt := range statements {
 		result := run(ctx, stmt)
 		results = append(results, result)
 		if result.Error != "" {
 			failed = true
 			break
 		}
+		if result.stopsBatch() {
+			// A canceled statement leaves the transaction aborted on a
+			// connection that is still open, so it is rolled back.
+			connLost = result.connClosed
+			failed = !connLost
+			results = reportNotRun(results, statements[i+1:])
+			break
+		}
 	}
 
-	if readOnly {
+	// A closed connection takes its transaction with it, and the
+	// control statements could only fail on it.
+	if readOnly && !connLost {
 		if failed {
 			rollbackSimple(ctx, exec, connectionID)
 		} else if err := exec(ctx, database.TaggedCommit); err != nil {
@@ -1235,15 +1358,26 @@ func rollbackSimple(
 // queries that contain parameter placeholders from pg_stat_statements.
 //
 // No LIMIT can be injected here, because the statement text is sent
-// unaltered, so the result set is bounded on this side instead: rows
-// past limit are counted but not retained, and Truncated reports that
-// the caller is seeing a shortened result, as it does on the pgx path.
-// The reader is drained rather than abandoned, so the result reader
-// closes cleanly and the connection stays usable for the rest of the
-// batch and for the transaction control around it.
+// unaltered, so the result set is bounded on this side instead, as on
+// the pgx path: reading stops at the first row past limit, Truncated
+// reports that the caller is seeing a shortened result, and rowcap.Stop
+// stops the statement rather than reading the rest of its rows. A
+// statement that finishes within rowcap.DrainGrace keeps the connection
+// usable for the rest of the batch and for the transaction control
+// around it; one still sending rows is stopped by closing the
+// connection, which the caller detects with noteClosedConn, or, on a
+// pool with queryContextWatcher, by canceling it, which the result
+// reports as capCanceled.
 func runSimpleStatement(ctx context.Context, pgConn *pgconn.PgConn, stmt string, limit int, connectionID int) statementResult {
+	queryCtx, cancelQuery := context.WithCancel(ctx)
+	defer cancelQuery()
+
 	set := &simpleResultSet{limit: limit}
-	if err := set.read(pgConn.Exec(ctx, stmt), connectionID); err != nil {
+	err := set.read(pgConn.Exec(queryCtx, stmt), cancelQuery, connectionID)
+	// The rows already read are the result when the cap's cancellation,
+	// rather than the caller's context, ended the statement.
+	stoppedAtCap := set.truncated && queryCtx.Err() != nil && ctx.Err() == nil
+	if err != nil && !stoppedAtCap {
 		return statementResult{
 			Query: stmt,
 			Error: safeQueryError("Query error", err),
@@ -1255,11 +1389,12 @@ func runSimpleStatement(ctx context.Context, pgConn *pgconn.PgConn, stmt string,
 	}
 
 	return statementResult{
-		Columns:   set.columns,
-		Rows:      set.rows,
-		RowCount:  len(set.rows),
-		Truncated: set.truncated,
-		Query:     stmt,
+		Columns:     set.columns,
+		Rows:        set.rows,
+		RowCount:    len(set.rows),
+		Truncated:   set.truncated,
+		Query:       stmt,
+		capCanceled: err != nil,
 	}
 }
 
@@ -1272,12 +1407,16 @@ type simpleResultSet struct {
 	truncated bool
 }
 
-// read drains every result of mrr into the set, closing both the
+// read reads the results of mrr into the set, closing both the
 // individual result readers and mrr itself, and returns the first error
 // either close reported. Reading stops at the first failing result,
-// whose error is the one the caller reports.
+// whose error is the one the caller reports, and at the row cap, where
+// rowcap.Stop closes the readers and calls cancelQuery if the statement
+// is still sending rows; the caller decides whether an error from that
+// close is the cap's own cancellation.
 func (rs *simpleResultSet) read(
 	mrr *pgconn.MultiResultReader,
+	cancelQuery context.CancelFunc,
 	connectionID int,
 ) error {
 	var failure error
@@ -1285,6 +1424,16 @@ func (rs *simpleResultSet) read(
 	for mrr.NextResult() {
 		rr := mrr.ResultReader()
 		rs.readResult(rr)
+
+		if rs.truncated {
+			rowcap.Stop(func() {
+				_, failure = rr.Close()
+				if err := mrr.Close(); err != nil && failure == nil {
+					failure = err
+				}
+			}, cancelQuery)
+			return failure
+		}
 
 		if _, err := rr.Close(); err != nil {
 			log.Printf("[ERROR] Simple query close failed (connection=%d): %v",
@@ -1307,9 +1456,9 @@ func (rs *simpleResultSet) read(
 }
 
 // readResult appends one result's rows to the set, taking the column
-// names from the first result that carries any. Every row is read so
-// that the reader closes cleanly, but rows past the limit are counted
-// rather than retained.
+// names from the first result that carries any. It stops at the first
+// row past the limit and marks the set truncated, leaving the reader
+// for the caller to close.
 func (rs *simpleResultSet) readResult(rr *pgconn.ResultReader) {
 	// Extract column names from field descriptions
 	if rs.columns == nil {
@@ -1322,11 +1471,8 @@ func (rs *simpleResultSet) readResult(rr *pgconn.ResultReader) {
 
 	for rr.NextRow() {
 		if len(rs.rows) >= rs.limit {
-			// Keep reading so the reader closes cleanly, but stop
-			// buffering: an unbounded EXPLAIN or SELECT would
-			// otherwise hold the whole result set in memory.
 			rs.truncated = true
-			continue
+			return
 		}
 		rs.rows = append(rs.rows, simpleRowValues(rr.Values()))
 	}

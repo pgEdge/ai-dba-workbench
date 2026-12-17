@@ -180,6 +180,7 @@ func TestBuildConnectionStringHostileSSLValues(t *testing.T) {
 				"sslcert":     {certPath},
 				"sslkey":      {keyPath},
 				"sslrootcert": {certPath},
+				"passfile":    {os.DevNull},
 			}
 			if len(q) != len(want) {
 				t.Fatalf("query = %v, want exactly %v", q, want)
@@ -222,7 +223,13 @@ func TestBuildConnectionStringHostileSSLValues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sslmode %q: url.ParseQuery: %v", h, err)
 		}
-		if len(q) != 1 || q.Get("sslmode") != conn.SSLMode.String {
+		// The only other keys are sslcertmode=disable, since the
+		// connection names no client certificate, and the pinned empty
+		// password and passfile, since it stores no password.
+		if len(q) != 4 || q.Get("sslmode") != conn.SSLMode.String ||
+			q.Get("sslcertmode") != "disable" ||
+			!q.Has("password") || q.Get("password") != "" ||
+			q.Get("passfile") != os.DevNull {
 			t.Errorf("sslmode %q: query = %v", h, q)
 		}
 		if _, err := pgconn.ParseConfig(dsn); err == nil ||

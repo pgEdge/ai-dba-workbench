@@ -15,8 +15,6 @@ import (
 	"fmt"
 	"log"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 )
 
@@ -108,15 +106,15 @@ func (s *AuthStore) createUser(actor Actor, username, password, annotation,
 		return invalidInput(err)
 	}
 
+	hashed := s.prepareHash(password)
 	return s.insertUserAudited(actor, "user.create", username,
 		func(tx *sql.Tx) error {
-			hash, err := bcrypt.GenerateFromPassword([]byte(password), s.bcryptCost)
-			if err != nil {
-				return fmt.Errorf("failed to hash password: %w", err)
+			if hashed.err != nil {
+				return fmt.Errorf("failed to hash password: %w", hashed.err)
 			}
 			if _, err := tx.Exec(
 				"INSERT INTO users (username, password_hash, annotation, display_name, email) VALUES (?, ?, ?, ?, ?)",
-				username, string(hash), annotation, displayName, email,
+				username, string(hashed.hash), annotation, displayName, email,
 			); err != nil {
 				return fmt.Errorf("failed to create user: %w", err)
 			}
@@ -234,10 +232,12 @@ func (a *ActorStore) UpdateUser(username, newPassword, newAnnotation,
 func (s *AuthStore) updateUser(actor Actor, username, newPassword,
 	newAnnotation, newDisplayName, newEmail string) (err error) {
 
+	var hashed preparedHash
 	if newPassword != "" {
 		if valErr := ValidatePassword(newPassword); valErr != nil {
 			return invalidInput(valErr)
 		}
+		hashed = s.prepareHash(newPassword)
 	}
 
 	s.mu.Lock()
@@ -266,14 +266,13 @@ func (s *AuthStore) updateUser(actor Actor, username, newPassword,
 	target.targetID = &before.ID
 
 	if newPassword != "" {
-		hash, hashErr := bcrypt.GenerateFromPassword([]byte(newPassword), s.bcryptCost)
-		if hashErr != nil {
-			err = fmt.Errorf("failed to hash password: %w", hashErr)
+		if hashed.err != nil {
+			err = fmt.Errorf("failed to hash password: %w", hashed.err)
 			return err
 		}
 		// writePasswordHashLocked refuses the write to a federated
 		// account, whose password is not managed by this store.
-		if writeErr := s.writePasswordHashLocked(tx, username, hash); writeErr != nil {
+		if writeErr := s.writePasswordHashLocked(tx, username, hashed.hash); writeErr != nil {
 			err = writeErr
 			return err
 		}
@@ -404,6 +403,15 @@ func (a *ActorStore) UpdateUserAtomic(username string, update UserUpdate,
 func (s *AuthStore) updateUserAtomic(actor Actor, username string,
 	update UserUpdate, callerIsSuperuser bool) (err error) {
 
+	// Hash a valid new password before taking the lock. An invalid one is
+	// still refused inside the transaction, by applyUserPasswordTx, so its
+	// failure is audited as before.
+	var hashed preparedHash
+	if update.Password != nil && *update.Password != "" &&
+		ValidatePassword(*update.Password) == nil {
+		hashed = s.prepareHash(*update.Password)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -436,7 +444,7 @@ func (s *AuthStore) updateUserAtomic(actor Actor, username string,
 
 	passwordChanged := update.Password != nil && *update.Password != ""
 	if applyErr := s.applyUserUpdatesTx(tx, username, update,
-		&after); applyErr != nil {
+		hashed, &after); applyErr != nil {
 		err = applyErr
 		return err
 	}
@@ -469,9 +477,9 @@ func (s *AuthStore) updateUserAtomic(actor Actor, username string,
 // user row, in password, profile, then flags order, and mutates after
 // to match the state the row will hold once the transaction commits.
 func (s *AuthStore) applyUserUpdatesTx(tx *sql.Tx, username string,
-	update UserUpdate, after *userSnapshot) error {
+	update UserUpdate, hashed preparedHash, after *userSnapshot) error {
 
-	if err := s.applyUserPasswordTx(tx, username, update); err != nil {
+	if err := s.applyUserPasswordTx(tx, username, update, hashed); err != nil {
 		return err
 	}
 	if err := applyUserProfileTx(tx, username, update, after); err != nil {
@@ -483,9 +491,11 @@ func (s *AuthStore) applyUserUpdatesTx(tx *sql.Tx, username string,
 
 // applyUserPasswordTx validates and stores a new password hash when the
 // update carries a non-empty password, and does nothing otherwise. The
-// after snapshot is untouched, because it never carries the hash.
+// hash was computed by the caller before it took s.mu, so that bcrypt does
+// not run under the store lock. The after snapshot is untouched, because
+// it never carries the hash.
 func (s *AuthStore) applyUserPasswordTx(tx *sql.Tx, username string,
-	update UserUpdate) error {
+	update UserUpdate, hashed preparedHash) error {
 
 	if update.Password == nil || *update.Password == "" {
 		return nil
@@ -494,13 +504,12 @@ func (s *AuthStore) applyUserPasswordTx(tx *sql.Tx, username string,
 	if valErr := ValidatePassword(*update.Password); valErr != nil {
 		return invalidInput(valErr)
 	}
-	hash, hashErr := bcrypt.GenerateFromPassword([]byte(*update.Password), s.bcryptCost)
-	if hashErr != nil {
-		return fmt.Errorf("failed to hash password: %w", hashErr)
+	if hashed.err != nil {
+		return fmt.Errorf("failed to hash password: %w", hashed.err)
 	}
 	// writePasswordHashLocked refuses the write to a federated account,
 	// whose password is not managed by this store.
-	return s.writePasswordHashLocked(tx, username, hash)
+	return s.writePasswordHashLocked(tx, username, hashed.hash)
 }
 
 // applyUserProfileTx updates annotation, display name and email if any

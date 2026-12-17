@@ -337,13 +337,16 @@ func TestExecuteProbeOnDatabase_ConnectionFailures(t *testing.T) {
 // probe path and the database-scoped preparation step when the first
 // connection request fails, either because the context ended whilst
 // waiting for a slot (after the entry check had passed) or because the
-// connection cannot be built. Both are reported as connection errors.
+// connection cannot be built. Only the second is a connection error: a
+// slot is only waited for whilst other probes hold every connection the
+// server allows, which says nothing about whether it can be reached.
 func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 	tests := []struct {
-		name     string
-		maxConns int
-		ctx      func() context.Context
-		conn     database.MonitoredConnection
+		name        string
+		maxConns    int
+		ctx         func() context.Context
+		conn        database.MonitoredConnection
+		wantConnErr bool
 	}{
 		{
 			name:     "context ends whilst waiting for a slot",
@@ -352,11 +355,18 @@ func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 			conn:     waitingConn(),
 		},
 		{
-			name:     "connection cannot be built",
-			maxConns: 1,
-			ctx:      context.Background,
-			conn:     unbuildableConn(),
+			name:        "connection cannot be built",
+			maxConns:    1,
+			ctx:         context.Background,
+			conn:        unbuildableConn(),
+			wantConnErr: true,
 		},
+	}
+	wantMsg := func(connErr bool) string {
+		if connErr {
+			return database.StoredConnectionError
+		}
+		return ""
 	}
 
 	for _, tc := range tests {
@@ -369,11 +379,11 @@ func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 			if executed {
 				t.Error("executed = true, want false for a failed connection")
 			}
-			if !connErr {
-				t.Error("expected a connection error")
+			if connErr != tc.wantConnErr {
+				t.Errorf("connection error: got %v, want %v", connErr, tc.wantConnErr)
 			}
-			if !strings.HasPrefix(msg, "connection error: ") {
-				t.Errorf("unexpected error message: %q", msg)
+			if want := wantMsg(tc.wantConnErr); msg != want {
+				t.Errorf("error message: got %q, want %q", msg, want)
 			}
 			if metrics != nil {
 				t.Errorf("expected no metrics, got %v", metrics)
@@ -392,11 +402,11 @@ func TestExecuteProbe_ConnectionRequestFailures(t *testing.T) {
 			if executed {
 				t.Error("executed = true, want false for a failed connection")
 			}
-			if !connErr {
-				t.Error("expected a connection error")
+			if connErr != tc.wantConnErr {
+				t.Errorf("connection error: got %v, want %v", connErr, tc.wantConnErr)
 			}
-			if !strings.HasPrefix(msg, "connection error: ") {
-				t.Errorf("unexpected error message: %q", msg)
+			if want := wantMsg(tc.wantConnErr); msg != want {
+				t.Errorf("error message: got %q, want %q", msg, want)
 			}
 			if metrics != nil || databases != nil {
 				t.Errorf("expected no metrics or databases, got %v and %v", metrics, databases)

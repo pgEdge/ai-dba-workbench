@@ -117,7 +117,10 @@ The play button is unavailable whilst a check is still in flight.
 
 The system displays query results in a table directly below the code block.
 Each result shows the column headers, data rows, and a row count. The system
-truncates large result sets and displays a notice.
+returns at most 500 rows for each statement and displays a notice when a
+result is truncated. When a statement is still producing rows at that point,
+the system stops it by closing the database connection, so any statements that
+follow it in the same code block are not run and are reported as such.
 
 ### Write Statement Confirmation
 
@@ -154,6 +157,11 @@ runs as `pg_terminate_backend(pid)`; a column that shares one of these names,
 such as `t.nextval`, also counts as a write. A view or a user-defined function
 that calls one of these functions is not detected, so review queries against
 unfamiliar views and functions before running them.
+
+These checks are guardrails against accidental writes, not a security
+boundary. The privileges of the database role that the connection uses are
+what prevent a user with `read` access from writing, as described in
+[Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails).
 
 Confirmed statements run in order on a single database connection. The
 [SQL extraction](#sql-extraction) step removes `BEGIN`, `COMMIT`, and

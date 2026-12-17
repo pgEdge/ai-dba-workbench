@@ -12,7 +12,10 @@ collector logs an error that contains one of the following messages:
 
 The same `pool.monitored_max_wait_seconds` value also bounds the whole run of a
 probe; a probe that runs out of time logs
-`Probe NAME execution timed out for connection SERVER`. Use the following
+`Probe NAME execution timed out for connection SERVER`. A probe that waits
+`pool.monitored_max_wait_seconds` for one of the connection's
+`pool.max_connections_per_server` slots logs `no connection slot became free`
+and skips that run without marking the server offline. Use the following
 checks to resolve the error:
 
 - Increase the `pool.monitored_max_wait_seconds` or

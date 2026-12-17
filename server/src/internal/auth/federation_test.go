@@ -1314,8 +1314,9 @@ func TestProvisioningAdoptsAConcurrentlyCreatedAccount(t *testing.T) {
 		t.Fatalf("seed the winning account: %v", err)
 	}
 
+	unusable := store.unusablePasswordHash()
 	store.mu.Lock()
-	adopted, err := store.provisionFederatedUserLocked(identity, key)
+	adopted, err := store.provisionFederatedUserLocked(identity, key, string(unusable.hash))
 	store.mu.Unlock()
 	if err != nil {
 		t.Fatalf("provisionFederatedUserLocked: %v", err)

@@ -54,6 +54,20 @@ monitored server;
 [Preparing Monitored Servers](monitored-database-privileges.md)
 describes those privileges.
 
+Store the password for a monitored server on the connection itself.
+The server and collector authenticate to a monitored server with the
+password stored on the connection, or with an empty password when
+none is stored, and never take one from the service account's
+`~/.pgpass` file, a password file named by `PGPASSFILE`, the
+`PGPASSWORD` environment variable, or a service entry chosen by
+`PGSERVICE` (from `PGSERVICEFILE` or `~/.pg_service.conf`). A
+connection that relied on one of those sources fails to authenticate
+until you add the password to it. A monitored server that trusts the
+connection's role, or authenticates it with a client certificate,
+needs no stored password. The datastore connection keeps the
+standard PostgreSQL defaults, so the `.pgpass` file and `PGPASSWORD`
+still work for it.
+
 ## Connection Targets and SSL Files
 
 The server checks the target and the SSL file settings of a connection
@@ -127,6 +141,28 @@ names the refused field and the broken rule, or the option to set when
 the option is unset, but never quotes the path. The collector does not
 monitor a connection that its own check refuses, and records an error
 ending in `invalid connection parameters` against the connection.
+
+A monitored connection presents a client certificate only when it sets
+both `ssl_cert_path` and `ssl_key_path`. Neither component falls back
+to the `~/.postgresql/postgresql.crt` and `postgresql.key` files of the
+service account, to the `PGSSLCERT` and `PGSSLKEY` environment
+variables, or to a service entry chosen by `PGSERVICE` (from
+`PGSERVICEFILE` or `~/.pg_service.conf`), for a connection to a
+monitored server. The two fields must be set together:
+the server refuses a create or update request that would leave a
+connection with only one of them, and a connection stored that way
+before this rule fails to connect, with an error naming both fields,
+until you set the other field or clear both. The datastore connection
+keeps the standard PostgreSQL defaults.
+
+The client certificate rule does not affect the server certificate
+check. When a monitored connection sets no `ssl_root_cert_path`, both
+components still use the `~/.postgresql/root.crt` file of the service
+account or the `PGSSLROOTCERT` environment variable, as PostgreSQL
+clients do; when one of those exists, a connection with `ssl_mode` set
+to `require` also verifies the server certificate against it. The
+setting only makes the check stricter and sends nothing to the
+monitored server.
 
 Set the option on both components, keep the files at the same paths on
 the server and collector hosts, and make each directory, its contents

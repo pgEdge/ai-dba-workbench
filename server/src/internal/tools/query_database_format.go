@@ -31,6 +31,11 @@ const (
 	queryDatabaseResultBudget = 20000
 )
 
+// queryDatabaseTotalHint ends a partial result's Result line. count_rows
+// refuses system catalogs and extension relations, so those need a
+// count(*) query instead.
+const queryDatabaseTotalHint = "Use count_rows for a user table's total, or SELECT count(*) for a system catalog or extension relation."
+
 // queryDatabasePage is the part of a result query_database shows.
 type queryDatabasePage struct {
 	TSV        string
@@ -131,9 +136,9 @@ func queryDatabaseSummary(page queryDatabasePage, offset int, rowCapHit, ownOffs
 				queryDatabaseResultBudget)
 		}
 		if ownOffset {
-			sb.WriteString(". The query sets its own OFFSET; change it to page. Use count_rows for the total.")
+			sb.WriteString(". The query sets its own OFFSET; change it to page. " + queryDatabaseTotalHint)
 		} else {
-			fmt.Fprintf(&sb, ". Next page: offset=%d. Use count_rows for the total.", offset+page.Shown)
+			fmt.Fprintf(&sb, ". Next page: offset=%d. %s", offset+page.Shown, queryDatabaseTotalHint)
 		}
 	}
 	if page.CutValues > 0 {

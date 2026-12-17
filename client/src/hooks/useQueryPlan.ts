@@ -117,6 +117,13 @@ export const NON_EXPLAINABLE_PLAN_MESSAGE =
     + 'utility commands such as VACUUM, ANALYZE, or REINDEX.';
 
 /**
+ * Line appended to a text plan when the server returned only the
+ * first rows of it, because the query endpoint caps every result.
+ */
+export const TRUNCATED_PLAN_NOTICE =
+    '... (plan truncated: the server returns at most 500 lines)';
+
+/**
  * Message shown when PostgreSQL's EXPLAIN accepts the statement
  * but reports no plan structure for it.
  */
@@ -388,7 +395,11 @@ async function fetchExplain(
         throw new Error(result.results[0].error);
     }
 
-    return result.results[0].rows.map(r => r[0]).join('\n');
+    const lines = result.results[0].rows.map(r => r[0]);
+    if (format === 'text' && result.results[0].truncated) {
+        lines.push(TRUNCATED_PLAN_NOTICE);
+    }
+    return lines.join('\n');
 }
 
 /**

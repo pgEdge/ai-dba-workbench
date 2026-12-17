@@ -4397,6 +4397,52 @@ func (sm *SchemaManager) registerMigrations() {
 			return nil
 		},
 	})
+
+	// Migration #35: the scheduler now stores StoredConnectionError, a
+	// fixed message, in connections.connection_error instead of pgx's
+	// error text, which named the dialed address and told a refused
+	// connection from a timeout, a TLS failure or the target's own error.
+	// Replace any text an earlier collector stored, which the server
+	// would otherwise go on returning until the connection next fails or
+	// recovers. updated_at is left alone, because the collector rebuilds
+	// a connection's pool when that changes.
+	//
+	// The alerter copies connection_error into the description of each
+	// connection alert, and those alerts outlive the error: the server
+	// goes on returning a cleared or acknowledged alert's description
+	// through the alerts API, the timeline and query_datastore. Every
+	// connection alert, whatever its status, gets the same fixed text,
+	// and its cached AI analysis, which the client generated from a
+	// prompt that quoted the description, is discarded so the client
+	// generates a new one from the fixed text.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     35,
+		Description: "Replace stored connection error text, in connections and connection alerts, with a generic message",
+		Up: func(tx pgx.Tx) error {
+			if _, err := tx.Exec(context.Background(), `
+				COMMENT ON COLUMN connections.connection_error IS
+					'Set to a fixed message while the collector cannot connect, NULL when the connection is healthy; the cause is in the collector log'`); err != nil {
+				return fmt.Errorf("failed to comment on connections.connection_error: %w", err)
+			}
+			if _, err := tx.Exec(context.Background(), `
+				UPDATE connections
+				SET connection_error = $1
+				WHERE connection_error IS NOT NULL
+				  AND connection_error <> $1`, StoredConnectionError); err != nil {
+				return fmt.Errorf("failed to replace stored connection errors: %w", err)
+			}
+			if _, err := tx.Exec(context.Background(), `
+				UPDATE alerts
+				SET description = $1,
+				    ai_analysis = NULL,
+				    ai_analysis_metric_value = NULL
+				WHERE alert_type = 'connection'
+				  AND (description <> $1 OR ai_analysis IS NOT NULL)`, StoredConnectionError); err != nil {
+				return fmt.Errorf("failed to replace connection alert descriptions: %w", err)
+			}
+			return nil
+		},
+	})
 }
 
 // statementTextUpdates holds, for each column that stores statement text,

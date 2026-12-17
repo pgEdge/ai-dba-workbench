@@ -778,6 +778,109 @@ project adheres to
 
 ### Security
 
+- Cookie-authenticated write requests (any method other than `GET`,
+  `HEAD` or `OPTIONS`) to the REST API and the MCP endpoint, and every
+  request to `POST /api/v1/auth/login`, now require the browser to
+  mark them as coming from the web client's own origin or the
+  configured `http.cors_origin` (HTTP 403 otherwise), and refuse a
+  request body whose `Content-Type` is not `application/json` with
+  HTTP 415. Requests that authenticate with an `Authorization: Bearer`
+  token are unaffected. Upgrade note: a reverse proxy in front of the
+  server must forward the host the browser requested, including any
+  port, in `X-Forwarded-Host` or `Host`, and the scheme in
+  `X-Forwarded-Proto`; otherwise browser writes over plain HTTP are
+  refused with HTTP 403. The bundled Nginx configurations now send
+  `X-Forwarded-Host`; a login script that posts without
+  `Content-Type: application/json` must add it.
+
+- [GHSA-3q79-mhp9-2pq2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-3q79-mhp9-2pq2)
+  (Medium): stop a successful password login clearing the client
+  address's count of failed login attempts. Anyone holding a valid
+  account could interleave their own logins with password guesses
+  against other accounts, so the per-address failure limit (by default
+  10 failures in 15 minutes) never tripped; failures now expire only
+  when the rate-limit window passes. OIDC logins were not affected.
+  Behind a reverse proxy, `http.trusted_proxies` must be set so that
+  clients do not share one failure count; the server now warns at
+  start-up when password login is enabled and the list is empty.
+
+- [GHSA-8r4m-xjrg-xgc5](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8r4m-xjrg-xgc5)
+  (Low): stop login attempts stalling authenticated requests. The
+  server held its authentication store's lock whilst bcrypt checked
+  each submitted password, including for unknown usernames, so a
+  stream of unauthenticated login attempts made every authenticated
+  request wait and processed logins one at a time. The password is
+  now checked with the lock released, and the lock is taken again
+  only to record a failed attempt, apply lockout, or confirm that the
+  account is unchanged before creating the session; creating a user,
+  changing a password, and provisioning or unlinking a federated
+  account also hash before taking the lock.
+
+- [GHSA-j8cf-xq32-w83c](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-j8cf-xq32-w83c):
+  make an email channel's Use TLS setting require encryption on every
+  port. On a port other than 465, the alerter and the server's test
+  send used STARTTLS only when the SMTP server offered it, and
+  otherwise sent the message unencrypted, along with the credentials
+  when the server was on a loopback address. They now fail the
+  delivery when the server does not offer STARTTLS or the upgrade
+  fails, including to a relay on a loopback address. With Use TLS off,
+  STARTTLS is still used when offered. Before upgrading, check email
+  channels
+  against the upgrade note in
+  [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
+  because a channel that delivered before may now fail by design
+  rather than through an alerter fault.
+
+- Refuse more functions that run SQL given to them as text in the
+  read-only checks that the server applies to the query endpoint and the
+  MCP query tools. The documentation now describes these checks as
+  guardrails against accidental writes rather than a security boundary,
+  and recommends restricting the privileges of the database role that
+  each monitored connection uses; see
+  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+  `SECURITY.md` now explains that a way round the read-only checks is
+  fixed as hardening, without a security advisory, unless it also gets
+  past correctly configured database privileges. Because PostgreSQL can
+  read `name.function` as a call to `function`, the checks also count as
+  a write any query that names a qualified table or column whose name
+  matches, or starts like, one of these functions; the `query_database`
+  tool refuses such a query.
+
+- [GHSA-c876-6f62-6xxp](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-c876-6f62-6xxp)
+  (Medium): stop the `count_rows` MCP tool's `where` argument reading
+  other tables. The argument accepted subqueries, set operations such as
+  `UNION`, and functions that read a table or run a query given as text,
+  for example `table_to_xml()` and `query_to_xml()`, so a user granted
+  `count_rows` but not `query_database` could read any other table that
+  the connection's role can read. The argument now accepts only a simple
+  predicate over the named table, rejecting `SELECT`, `TABLE`,
+  `EXISTS`, set operations and trailing clauses such as `ORDER BY` and
+  `LIMIT`; it may call only an allow-list of plain string, numeric,
+  date and time, array, JSON, text search, range and network
+  functions, cast only to an allow-list of built-in base types, and
+  qualify a name only when it is one of the table's own columns;
+  anything more needs `query_database`. The tool also refuses
+  relations in `pg_catalog`, `information_schema`, other `pg_` schemas
+  and those that belong to an extension, and returns only the SQLSTATE
+  of a database error, since the message can quote a row's value. An
+  unquoted column named `fetch` must now be written as `"fetch"`, and
+  a filter that uses field selection such as `(x).field` or a function
+  outside the allow-list is refused.
+
+- [GHSA-hp5h-3xwq-cj77](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-hp5h-3xwq-cj77)
+  (Medium): stop `POST /api/v1/connections/{id}/query` reading a whole
+  result into server memory. The 500-row limit was a `LIMIT` appended
+  on the same line as the statement, which a trailing `--` comment
+  swallowed, which was skipped whenever the word `LIMIT` appeared
+  anywhere (such as in a subquery, when every row was also returned),
+  and which `TABLE` and `VALUES` statements never received; every row
+  was read before the result was cut. The endpoint now stops reading
+  after 501 rows for every statement that returns rows and stops the
+  statement there, and places any appended `LIMIT` on its own line. A
+  statement still sending rows when it is stopped loses its
+  connection, so the statements after it in the same request are
+  reported as not run. The query plan viewer adds a closing line to a
+  text plan that was cut short at that limit.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,
@@ -806,6 +909,70 @@ project adheres to
   database for tools that take a database name, so an analysis saved
   from now on cannot carry another connection's data to users who can
   see the alert. (#988)
+
+- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
+  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
+  target for monitored connections, notification deliveries and test
+  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
+  The address is public, so it passed the internal network check; it
+  now joins the always-refused cloud metadata addresses, together with
+  the IPv6 forms that embed it.
+
+- [GHSA-gj3p-3mhc-8gr4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-gj3p-3mhc-8gr4):
+  stop connection errors revealing which hosts and ports the collector
+  and server can reach. When the collector could not connect to a
+  monitored server it stored the driver's full error, which the
+  cluster and topology views, `list_connections` and connection alerts
+  returned, and an MCP session on a selected connection, the query
+  endpoints and the MCP query tools could report similar detail; that
+  error names the address and tells a refused connection from a
+  timeout, a TLS failure or a failed password, so a user who could
+  save a connection could use it to probe the network. Each now
+  reports only a generic message such as `unable to connect to the
+  database server` or `Failed to establish database connection`,
+  including when a probe runs out of time before it connects, and a
+  connect that times out during a query is reported as a connection
+  error rather than as a query timeout. The collector records a failed
+  connection no sooner than sixteen seconds after the probe started, so
+  the time at which the message appears no longer shows whether the
+  port refused the connection or did not answer; the collector abandons
+  a host name lookup after five seconds, so set the connection's
+  `hostaddr` for a name whose DNS server answers more slowly; when a
+  host name resolves to more than one address, the collector now
+  connects to the first address only, so set the connection's
+  `hostaddr` where another address should be used. A collector schema
+  migration replaces the error text already stored for connections and
+  in the description of every connection alert, whether active,
+  acknowledged or cleared, and discards any AI analysis cached for those
+  alerts. The collector no longer changes a connection's `updated_at`
+  time when it records or clears a connection error. This removes the
+  cause from the web client and from alerts, so administrators should
+  look in the collector log, or the server log for the server's own
+  connections, for the reason a connection fails.
+
+- Breaking: [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
+  (High): stop the server and the collector authenticating to
+  monitored hosts with the service account's default PostgreSQL
+  client certificate and password. A connection that did not set its
+  own `ssl_cert_path` and `ssl_key_path` fell back to
+  `~/.postgresql/postgresql.crt` and `postgresql.key` (or `PGSSLCERT`,
+  `PGSSLKEY` and a `PGSERVICE` entry), and one with no stored password
+  fell back to `PGPASSWORD`, a `PGSERVICE` entry or the service
+  account's `~/.pgpass`, which is looked up by the connection's host
+  whilst the connection dials its `hostaddr`. A user who can manage
+  connections could therefore have the Workbench send that
+  certificate, or a password meant for another server, to a host of
+  their choosing. A monitored connection now presents a client
+  certificate only when it names both files itself, and the server
+  refuses a connection that names only one of them; it sends the
+  password stored on the connection, or an empty password when none
+  is stored. Existing connections may break: a monitored connection
+  that relied on `.pgpass`, `PGPASSFILE`, `PGPASSWORD` or `PGSERVICE`
+  for its password stops authenticating, and no configuration option
+  restores the old behaviour. Store the password on each such
+  connection before upgrading, as
+  [Connection Management](admin-guide/connections.md) describes. The
+  datastore connection is unchanged.
 
 ## [2.0.0-beta1] - 2026-11-12
 

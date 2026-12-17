@@ -73,6 +73,13 @@ the operator must also configure the proxy correctly.
 - The proxy must forward the `X-Forwarded-For` and
   `X-Forwarded-Proto` headers so the server records
   the original client IP and scheme.
+- The proxy must forward the host the browser
+  requested, including any port, in `X-Forwarded-Host`
+  (with Nginx, `$http_host`) or in `Host`. Without it,
+  a browser that sends no `Sec-Fetch-Site` header,
+  which includes every browser on a plain-HTTP origin
+  other than loopback, has its state-changing requests
+  refused with HTTP 403.
 - The proxy must restrict access to the server's
   plain-HTTP listener; bind the listener to
   `127.0.0.1` or to a private interface that the proxy

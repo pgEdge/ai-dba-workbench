@@ -980,8 +980,10 @@ func TestAuthMiddleware_SessionCookie(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/mcp/v1", nil)
 	req.AddCookie(&http.Cookie{
-		Name:  "session_token",
-		Value: sessionToken,
+		Name:     "session_token",
+		Value:    sessionToken,
+		Secure:   true,
+		HttpOnly: true,
 	})
 	rr := httptest.NewRecorder()
 
@@ -1015,8 +1017,10 @@ func TestAuthMiddleware_EmptySessionCookie(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/mcp/v1", nil)
 	req.AddCookie(&http.Cookie{
-		Name:  "session_token",
-		Value: "",
+		Name:     "session_token",
+		Value:    "",
+		Secure:   true,
+		HttpOnly: true,
 	})
 	rr := httptest.NewRecorder()
 
@@ -1344,5 +1348,42 @@ func TestAuthMiddlewareSetsUsernameForAPITokens(t *testing.T) {
 	}
 	if !IsAPITokenFromContext(seen) {
 		t.Error("IsAPITokenFromContext = false, want true")
+	}
+}
+
+// TestCredentialFromCookie checks that the cookie is reported as the
+// credential exactly when ExtractBearerToken would take it from there.
+func TestCredentialFromCookie(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		cookie *http.Cookie
+		want   bool
+	}{
+		{"cookie only", "", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, true},
+		{"empty cookie", "", &http.Cookie{Name: "session_token", Value: "", Secure: true, HttpOnly: true}, false},
+		{"other cookie", "", &http.Cookie{Name: "other", Value: "s", Secure: true, HttpOnly: true}, false},
+		{"bearer and cookie", "Bearer t", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, false},
+		{"malformed header and cookie", "Basic t", &http.Cookie{Name: "session_token", Value: "s", Secure: true, HttpOnly: true}, false},
+		{"nothing", "", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/memories", nil)
+			if tt.header != "" {
+				req.Header.Set("Authorization", tt.header)
+			}
+			if tt.cookie != nil {
+				req.AddCookie(tt.cookie)
+			}
+			if got := CredentialFromCookie(req); got != tt.want {
+				t.Errorf("CredentialFromCookie = %v, want %v", got, tt.want)
+			}
+			fromCookie := tt.cookie != nil && tt.cookie.Name == "session_token" &&
+				ExtractBearerToken(req) == tt.cookie.Value && tt.cookie.Value != ""
+			if fromCookie != tt.want {
+				t.Errorf("ExtractBearerToken disagrees: took the cookie = %v", fromCookie)
+			}
+		})
 	}
 }

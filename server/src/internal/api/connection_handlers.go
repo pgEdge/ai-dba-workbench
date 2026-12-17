@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/connstring"
 	"github.com/pgedge/ai-workbench/pkg/sslpaths"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/database"
@@ -49,6 +51,12 @@ type ConnectionHandler struct {
 	// purgeNudge starts the background purge of a deleted connection's
 	// metrics; see SetPurgeNudge. It may be nil.
 	purgeNudge func()
+
+	// queryPoolHook, when set, receives the temporary pool executeQuery
+	// opens, after it has connected and before any statement runs. Tests
+	// use it to close the pool and reach the handler's acquire and begin
+	// failure branches; it is nil in production.
+	queryPoolHook func(*pgxpool.Pool)
 }
 
 // SetDenialRecorder installs the function used to audit refused
@@ -142,6 +150,34 @@ func (h *ConnectionHandler) validateSSLFilePaths(w http.ResponseWriter, sslCert,
 	log.Printf("[ERROR] Invalid SSL file path: %v", err)
 	RespondError(w, http.StatusBadRequest, err.Error())
 	return false
+}
+
+// validateClientCertPair responds 400 and returns false when a
+// connection would name only one of its client certificate and key.
+// The values are the ones the connection will hold once the request is
+// applied, "" meaning unset. A monitored connection that does not name
+// both sends no client certificate (connstring.NeedsSSLCertModeDisable),
+// so a half pair would silently drop the certificate the user chose;
+// before that rule it failed when pgx parsed it.
+func validateClientCertPair(w http.ResponseWriter, sslCert, sslKey string) bool {
+	if err := connstring.CheckClientCertPair(sslCert, sslKey); err != nil {
+		RespondError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
+// effectiveSSLPath returns the value an SSL path field will hold once an
+// update request is applied: the requested value when the request sets
+// one, and the stored value otherwise.
+func effectiveSSLPath(requested *string, stored sql.NullString) string {
+	if requested != nil {
+		return *requested
+	}
+	if stored.Valid {
+		return stored.String
+	}
+	return ""
 }
 
 // changedValue returns the value an update request supplies for a
@@ -381,6 +417,9 @@ func (h *ConnectionHandler) createConnection(w http.ResponseWriter, r *http.Requ
 	if !h.validateSSLFilePaths(w, req.SSLCert, req.SSLKey, req.SSLRootCert) {
 		return
 	}
+	if !validateClientCertPair(w, derefString(req.SSLCert), derefString(req.SSLKey)) {
+		return
+	}
 
 	// Validate port
 	if err := h.hostValidator.ValidatePort(req.Port); err != nil {
@@ -613,6 +652,13 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 		changedValue(req.SSLCert, conn.SSLCert),
 		changedValue(req.SSLKey, conn.SSLKey),
 		changedValue(req.SSLRootCert, conn.SSLRootCert)) {
+		return
+	}
+	// The pair is checked as it will be stored, so an update cannot
+	// leave a connection, new or legacy, holding only one of the two.
+	if !validateClientCertPair(w,
+		effectiveSSLPath(req.SSLCert, conn.SSLCert),
+		effectiveSSLPath(req.SSLKey, conn.SSLKey)) {
 		return
 	}
 

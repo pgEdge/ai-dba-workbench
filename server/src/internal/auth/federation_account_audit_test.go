@@ -177,9 +177,10 @@ func TestProvisioningAdoptionRecordsNoSecondEvent(t *testing.T) {
 		t.Fatalf("seed the winning account: %v", err)
 	}
 
+	unusable := store.unusablePasswordHash()
 	store.mu.Lock()
 	_, err := store.provisionFederatedUserLocked(identity,
-		ExternalSubjectKey(identity.Issuer, identity.Subject))
+		ExternalSubjectKey(identity.Issuer, identity.Subject), string(unusable.hash))
 	store.mu.Unlock()
 	if err != nil {
 		t.Fatalf("provisionFederatedUserLocked: %v", err)
@@ -454,7 +455,7 @@ func TestUnlinkFederatedIdentityRecordsRefusals(t *testing.T) {
 		state.externalSubject = sql.NullString{String: "stale", Valid: true}
 
 		store.mu.Lock()
-		err = store.applyUnlinkLocked(testCLIActor(), "alice", state, true)
+		err = store.applyUnlinkLocked(testCLIActor(), "alice", state, true, preparedHash{})
 		store.mu.Unlock()
 		if err == nil {
 			t.Fatal("an unlink pinned to a stale subject succeeded")
@@ -478,7 +479,7 @@ func TestApplyUnlinkLockedReportsAClosedStore(t *testing.T) {
 	}
 
 	store.mu.Lock()
-	err = store.applyUnlinkLocked(testCLIActor(), "alice", state, true)
+	err = store.applyUnlinkLocked(testCLIActor(), "alice", state, true, preparedHash{})
 	store.mu.Unlock()
 	if err == nil {
 		t.Fatal("an unlink through a closed store succeeded")
@@ -598,9 +599,11 @@ func TestApplyUnlinkLockedReportsAHashFailure(t *testing.T) {
 		t.Fatalf("readFederatedLinkState: %v", err)
 	}
 
-	store.mu.Lock()
 	store.bcryptCost = 99
-	err = store.applyUnlinkLocked(testCLIActor(), "alice", state, false)
+	unusable := store.unusablePasswordHash()
+
+	store.mu.Lock()
+	err = store.applyUnlinkLocked(testCLIActor(), "alice", state, false, unusable)
 	store.mu.Unlock()
 	if err == nil {
 		t.Fatal("an unlink that could not hash its password succeeded")

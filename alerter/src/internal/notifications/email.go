@@ -23,6 +23,7 @@ import (
 	"github.com/pgedge/ai-workbench/pkg/crypto"
 	"github.com/pgedge/ai-workbench/pkg/hostvalidation"
 	"github.com/pgedge/ai-workbench/pkg/smtpauth"
+	"github.com/pgedge/ai-workbench/pkg/smtptls"
 )
 
 // sanitizeHeader strips carriage-return and newline characters from a
@@ -214,13 +215,13 @@ func (n *emailNotifier) sendEmail(
 
 	msgBytes := []byte(msg.String())
 
-	// Port 465 uses implicit TLS (SMTPS). All other ports use STARTTLS,
-	// which opportunistically upgrades the connection to TLS if the server
-	// supports it.
+	// With TLS on, port 465 uses implicit TLS (SMTPS) and every other
+	// port must upgrade with STARTTLS. With TLS off, the connection is
+	// upgraded with STARTTLS only if the server offers it.
 	if useTLS && smtpPort == 465 {
 		return n.sendWithTLS(ctx, addr, newAuth, from, to, msgBytes, smtpHost)
 	}
-	return n.sendWithStartTLS(ctx, addr, newAuth, from, to, msgBytes, smtpHost)
+	return n.sendWithStartTLS(ctx, addr, newAuth, from, to, msgBytes, smtpHost, useTLS)
 }
 
 // dialSMTP connects to addr through the guarded dialer and ties the
@@ -296,7 +297,10 @@ func (n *emailNotifier) sendWithTLS(
 	return n.sendViaSMTPClient(client, from, to, msg)
 }
 
-// sendWithStartTLS sends email using STARTTLS (port 587 or 25)
+// sendWithStartTLS sends email over a connection that is upgraded with
+// STARTTLS (typically port 587 or 25). When requireTLS is true, a
+// server that does not offer STARTTLS fails the send instead of
+// receiving the message unencrypted.
 func (n *emailNotifier) sendWithStartTLS(
 	ctx context.Context,
 	addr string,
@@ -305,6 +309,7 @@ func (n *emailNotifier) sendWithStartTLS(
 	to []string,
 	msg []byte,
 	smtpHost string,
+	requireTLS bool,
 ) error {
 	// Connect to the SMTP server through the guarded dialer
 	rawConn, release, err := n.dialSMTP(ctx, addr)
@@ -324,25 +329,23 @@ func (n *emailNotifier) sendWithStartTLS(
 		return fmt.Errorf("SMTP HELLO failed: %w", err)
 	}
 
-	// Check if STARTTLS is supported and use it
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		tlsConfig := &tls.Config{
-			ServerName: smtpHost,
-			// The TLS 1.2 floor is deliberate, for compatibility with mail
-			// servers. Go negotiates TLS 1.3 when the server supports it, and
-			// offers X25519MLKEM768 by default, but the server may still pick
-			// a classical group.
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    n.rootCAs,
-		}
-		if err := client.StartTLS(tlsConfig); err != nil {
-			return fmt.Errorf("STARTTLS failed: %w", err)
-		}
+	tlsConfig := &tls.Config{
+		ServerName: smtpHost,
+		// The TLS 1.2 floor is deliberate, for compatibility with mail
+		// servers. Go negotiates TLS 1.3 when the server supports it, and
+		// offers X25519MLKEM768 by default, but the server may still pick
+		// a classical group.
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    n.rootCAs,
+	}
+	if err := smtptls.StartTLS(client, tlsConfig, requireTLS); err != nil {
+		return err
 	}
 
-	// Authenticate if credentials provided. Without STARTTLS the
-	// session is still plaintext, and smtpauth.PlainAuth refuses to
-	// send the credentials unless rawConn is to a loopback address.
+	// Authenticate if credentials provided. Without STARTTLS (only
+	// possible with TLS off) the session is still plaintext, and
+	// smtpauth.PlainAuth refuses to send the credentials unless rawConn
+	// is to a loopback address.
 	if err := authenticate(client, newAuth, rawConn); err != nil {
 		return err
 	}

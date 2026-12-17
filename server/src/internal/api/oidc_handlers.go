@@ -660,9 +660,10 @@ func (h *OIDCHandler) completeLogin(w http.ResponseWriter, r *http.Request,
 	// Without this, the budget is spent by success as readily as by
 	// abuse, and on a deployment with no trusted proxy list configured
 	// that budget is shared by everyone behind the reverse proxy. It is a
-	// refund of one unit, not a Reset, so that a user who can complete a
-	// login cannot use it to wipe the allowance clean and so lift the
-	// bound on calls to the provider's token endpoint.
+	// refund of one unit, not a reset of the address's count, so that a
+	// user who can complete a login cannot use it to wipe the allowance
+	// clean and so lift the bound on calls to the provider's token
+	// endpoint.
 	if ipAddress != "" {
 		if h.rateLimiter != nil {
 			h.rateLimiter.Refund(ipAddress)

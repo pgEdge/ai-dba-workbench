@@ -165,6 +165,9 @@ func (s *Server) buildHTTPHandler(config *HTTPConfig) (http.Handler, error) {
 	// Outside auth, so an invalid Origin gets 403 before credentials
 	// are examined.
 	handler = mcpOriginMiddleware(config.CORSOrigin)(handler)
+	if config.AuthStore != nil {
+		handler = sessionWriteGuard(config.CORSOrigin)(handler)
+	}
 
 	// Apply request body size limit middleware to prevent memory exhaustion attacks
 	handler = MaxBytesMiddleware(apiconst.MaxRequestBodySize)(handler)
@@ -178,6 +181,13 @@ func (s *Server) buildHTTPHandler(config *HTTPConfig) (http.Handler, error) {
 	handler = SecurityHeadersMiddleware(config.HSTSEnabled)(handler)
 
 	return handler, nil
+}
+
+// HTTPHandlerForTesting returns the handler chain RunHTTP would serve for
+// config, so that tests in other packages can drive it without a
+// listener.
+func (s *Server) HTTPHandlerForTesting(config *HTTPConfig) (http.Handler, error) {
+	return s.buildHTTPHandler(config)
 }
 
 // loadTLSConfig loads TLS certificates and creates a TLS configuration

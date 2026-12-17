@@ -361,9 +361,8 @@ func TestAuthHandler_RateLimiting(t *testing.T) {
 		}
 	}
 
-	// Reset rate limit and verify successful login works
-	rateLimiter.Reset("192.168.1.100:12345")
-
+	// Once the limit has tripped, even the correct password is refused
+	// from that address until the failures age out of the window.
 	body, _ := json.Marshal(LoginRequest{Username: "testuser", Password: "Testpass1234"})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -372,8 +371,64 @@ func TestAuthHandler_RateLimiting(t *testing.T) {
 
 	handler.handleLogin(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Errorf("After reset: expected status %d, got %d", http.StatusOK, w.Code)
+	if w.Code != http.StatusTooManyRequests {
+		t.Errorf("Correct password after limit: expected status %d, got %d", http.StatusTooManyRequests, w.Code)
+	}
+}
+
+// TestAuthHandler_SuccessDoesNotResetFailureLimit interleaves a valid
+// login between every guess from one address. A successful login must
+// not clear the address's failure count, or anyone holding one valid
+// account could guess other accounts' passwords without ever tripping
+// the per-address failure limit (GHSA-3q79-mhp9-2pq2).
+func TestAuthHandler_SuccessDoesNotResetFailureLimit(t *testing.T) {
+	authStore, err := auth.NewAuthStore(t.TempDir(), 30, 0, auth.AuditKeyForTesting())
+	if err != nil {
+		t.Fatalf("Failed to create auth store: %v", err)
+	}
+	defer authStore.Close()
+	authStore.SetBcryptCostForTesting(t, bcrypt.MinCost)
+
+	if err := authStore.CreateUser("attacker", "Testpass1234", "Own account", "", ""); err != nil {
+		t.Fatalf("Failed to create attacker user: %v", err)
+	}
+	if err := authStore.CreateUser("victim", "Victimpass1234", "Target account", "", ""); err != nil {
+		t.Fatalf("Failed to create victim user: %v", err)
+	}
+
+	const maxFailures = 3
+	rateLimiter := auth.NewRateLimiter(15, maxFailures)
+	defer rateLimiter.Stop()
+
+	handler := NewAuthHandler(authStore, rateLimiter, nil, false, true)
+	defer handler.Close()
+
+	login := func(username, password string) int {
+		body, _ := json.Marshal(LoginRequest{Username: username, Password: password})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "192.0.2.10:40000"
+		w := httptest.NewRecorder()
+		handler.handleLogin(w, req)
+		return w.Code
+	}
+
+	for i := 1; i <= maxFailures; i++ {
+		if code := login("attacker", "Testpass1234"); code != http.StatusOK {
+			t.Fatalf("Own login before guess %d: expected status %d, got %d", i, http.StatusOK, code)
+		}
+		if code := login("victim", "wrong-guess"); code != http.StatusUnauthorized {
+			t.Fatalf("Guess %d: expected status %d, got %d", i, http.StatusUnauthorized, code)
+		}
+	}
+
+	// The configured number of failures has been reached, so the next
+	// guess is refused, and so is the attacker's own valid login.
+	if code := login("victim", "wrong-guess"); code != http.StatusTooManyRequests {
+		t.Errorf("Guess after limit: expected status %d, got %d", http.StatusTooManyRequests, code)
+	}
+	if code := login("attacker", "Testpass1234"); code != http.StatusTooManyRequests {
+		t.Errorf("Own login after limit: expected status %d, got %d", http.StatusTooManyRequests, code)
 	}
 }
 

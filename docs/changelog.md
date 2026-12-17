@@ -793,6 +793,17 @@ project adheres to
   `X-Forwarded-Host`; a login script that posts without
   `Content-Type: application/json` must add it.
 
+- [GHSA-3q79-mhp9-2pq2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-3q79-mhp9-2pq2)
+  (Medium): stop a successful password login clearing the client
+  address's count of failed login attempts. Anyone holding a valid
+  account could interleave their own logins with password guesses
+  against other accounts, so the per-address failure limit (by default
+  10 failures in 15 minutes) never tripped; failures now expire only
+  when the rate-limit window passes. OIDC logins were not affected.
+  Behind a reverse proxy, `http.trusted_proxies` must be set so that
+  clients do not share one failure count; the server now warns at
+  start-up when password login is enabled and the list is empty.
+
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

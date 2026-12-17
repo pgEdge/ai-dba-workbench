@@ -218,10 +218,12 @@ func (h *AuthHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reset rate limit on successful authentication
-	if h.rateLimiter != nil && ipAddress != "" {
-		h.rateLimiter.Reset(ipAddress)
-	}
+	// A successful login deliberately leaves the address's failure count
+	// alone: the failures expire only when the window passes. Clearing it
+	// here would let anyone holding one valid account interleave their
+	// own logins with guesses against other accounts and never trip the
+	// limit. There is nothing to refund either, because this limiter is
+	// charged only for failures.
 
 	// Set httpOnly cookie for secure session management.
 	// This prevents XSS attacks from accessing the session token.

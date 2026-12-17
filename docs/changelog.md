@@ -845,6 +845,27 @@ project adheres to
   a write any query that names a qualified table or column whose name
   matches, or starts like, one of these functions; the `query_database`
   tool refuses such a query.
+
+- [GHSA-c876-6f62-6xxp](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-c876-6f62-6xxp)
+  (Medium): stop the `count_rows` MCP tool's `where` argument reading
+  other tables. The argument accepted subqueries, set operations such as
+  `UNION`, and functions that read a table or run a query given as text,
+  for example `table_to_xml()` and `query_to_xml()`, so a user granted
+  `count_rows` but not `query_database` could read any other table that
+  the connection's role can read. The argument now accepts only a simple
+  predicate over the named table, rejecting `SELECT`, `TABLE`,
+  `EXISTS`, set operations and trailing clauses such as `ORDER BY` and
+  `LIMIT`; it may call only an allow-list of plain string, numeric,
+  date and time, array, JSON, text search, range and network
+  functions, cast only to an allow-list of built-in base types, and
+  qualify a name only when it is one of the table's own columns;
+  anything more needs `query_database`. The tool also refuses
+  relations in `pg_catalog`, `information_schema`, other `pg_` schemas
+  and those that belong to an extension, and returns only the SQLSTATE
+  of a database error, since the message can quote a row's value. An
+  unquoted column named `fetch` must now be written as `"fetch"`, and
+  a filter that uses field selection such as `(x).field` or a function
+  outside the allow-list is refused.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

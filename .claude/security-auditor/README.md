@@ -15,7 +15,7 @@ moved.
 | `server/src/internal/oidc/` | OIDC discovery, the authorisation request, ID-token verification, claim extraction and the sealed login-state cookie |
 | `server/src/internal/api/` | HTTP handlers; every mutating handler carries an authorisation gate (see `../golang-expert/rbac-patterns.md`) |
 | `server/src/internal/tools/` | MCP tools, including ones that execute SQL against monitored databases |
-| `server/src/internal/sqllex/` | Shared SQL lexer and side-effecting-function classifier used by the query endpoint and the MCP query tools. `ClassifyReadStatement` is the single statement guard both MCP query tools apply: one statement, an allowed first keyword, and no modifying keyword in a WITH statement, under either `standard_conforming_strings` reading. The read-only transaction and this classifier are guardrails, not a security boundary: the classifier refuses known side-effecting functions such as `pg_terminate_backend` (which run inside a read-only transaction) and functions that run SQL given as text, but cannot see SQL built at runtime, such as PL/pgSQL `EXECUTE` in a user-defined function. The monitored role's privileges are the boundary (no write privileges, EXECUTE revoked on dblink, tablefunc and server-side file functions). `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
+| `server/src/internal/sqllex/` | Shared SQL lexer, side-effecting-function classifier and simple-predicate check (`predicate.go`, which keeps `count_rows`' `where` from reading other tables) used by the query endpoint and the MCP query tools. `ClassifyReadStatement` is the single statement guard both MCP query tools apply: one statement, an allowed first keyword, and no modifying keyword in a WITH statement, under either `standard_conforming_strings` reading. The read-only transaction and this classifier are guardrails, not a security boundary: the classifier refuses known side-effecting functions such as `pg_terminate_backend` (which run inside a read-only transaction) and functions that run SQL given as text, but cannot see SQL built at runtime, such as PL/pgSQL `EXECUTE` in a user-defined function. The monitored role's privileges are the boundary (no write privileges, EXECUTE revoked on dblink, tablefunc and server-side file functions). `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
 | `server/src/internal/database/` | Datastore queries; identifier interpolation is allow-listed and quoted |
 | `server/src/internal/llmproxy/` | Outbound proxy to LLM providers with its own `authorize` step and provider API keys |
 | `pkg/crypto/` | Encryption of stored monitored-database passwords (AES-GCM) |
@@ -66,6 +66,78 @@ moved.
   `count_rows`, `test_query`, `query_datastore`) run SQL through
   `tools.BeginReadOnlyTx`, which always rolls back and never commits,
   so nothing a statement creates in the transaction outlives the call.
+- `count_rows` is a separate MCP privilege from `query_database`
+  (`cmd/mcp-server/privileges.go`), so its interpolated `where` must
+  never read a table other than the one it names. `validateWhereClause`
+  (`internal/tools/count_rows.go`) calls
+  `sqllex.CheckPredicateUnderAnyReading` (`internal/sqllex/predicate.go`),
+  which rejects `SELECT`, `TABLE` and `EXISTS` (every subquery), set
+  operations and trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`,
+  `FOR` at depth 0 and so on). Every name followed by `(` must be on
+  `allowedPredicateFunctions` (string, numeric, date/time, network,
+  text search, range, array and JSON functions that read only their
+  arguments, plus grammar forms such as `coalesce` and `trim`), or be
+  a keyword that is not a call (`and (`, `in (`, `any (`), `LIKE`,
+  `ILIKE`, `SIMILAR` or `ESCAPE` after an operand, or a type's
+  modifier. Functions that multiply their input's length (`repeat`,
+  `lpad`, `rpad`, `replace`, `regexp_replace`) are left off, since
+  nested they exhaust server memory. Every type after `::`, after `AS`
+  inside `CAST`, or before a literal (`date '...'`) must be on
+  `allowedPredicateTypes`: built-in scalar types, bare, quoted or
+  `pg_catalog.`-qualified, and their `_name` and `name[]` arrays
+  (`typeAt`). So row types (`NULL::pg_authid`), domains, enums, `oid`,
+  `name`, `xml` and the array forms of the `reg*` types (`_regclass`)
+  are refused. A deny-list cannot work here, because field selection
+  calls any one-argument function (`(x).pg_read_file`,
+  `t.row_to_json` is `row_to_json(t)`) and the catalogue readers
+  (`pg_get_functiondef`, `obj_description`, `pg_stat_get_*`,
+  `version()`) are executable by every role. So a dot is allowed only
+  in a name chain that qualifies a column with the named table or
+  schema and table, or a type, collation or allowed function with
+  `pg_catalog`. The handler re-checks the clause with the table's
+  columns from `pg_attribute` (`relationColumns`,
+  `checkWhereClauseColumns`), so a qualified name must end in a real
+  column (bare names are left to the server). A quoted name matches
+  only as written (`"LOWER"` is refused). The OID alias types
+  (`regclass`, `regrole` and the other `reg*` types) and `aclitem`,
+  with any leading underscores, are refused anywhere as a second
+  guard, since their input functions read the catalogs. A number with
+  a letter, `_`, `$` or quote glued to it fails closed (`1x''`,
+  `1.e0union`), beyond PostgreSQL 16's digit separators (`1_000`) and
+  hexadecimal, octal and binary integers (`0x1F`, `radixIntegerEnd`),
+  except that a radix integer before `(` is refused, since older
+  releases read `0xab(` as `0` then a call to `xab`.
+  Implicit casts from integers to `regconfig` mean
+  `to_tsvector(99999, 'a')` says whether a text search configuration
+  OID exists; that is accepted. Errors never echo the caller's names.
+  Only `;` and comments are checked as characters, and only outside
+  literals. The side-effect check runs too, as a second guard. A new
+  SQL-taking tool that is not `query_database` needs the same
+  treatment. Further rules for `count_rows`:
+  - It refuses any relation in `pg_catalog`, `information_schema` or a
+    `pg_*` schema (`pg_toast`, `pg_temp_N`), and any relation that is,
+    or whose schema is, a member of an extension (`pg_depend` with
+    `deptype` `'e'`; `pg_stat_statements` and `pg_buffercache` show
+    server state), with or without `where`, via `to_regclass` in the
+    same read-only transaction (`lookupRelation`, every operator
+    written `OPERATOR(pg_catalog.=)`), with the same message as a
+    missing table.
+  - Filtering the named application table reveals that table's
+    contents one predicate at a time; that is by design, and bounded by
+    the connection role's grants on the table.
+  - Any server error can quote a row value: a failed cast (class 22)
+    and a value cast to `tsquery` or `jsonpath` (42601) both do. So
+    `countRowsQueryError` returns only the SQLSTATE and a fixed hint
+    from `countRowsErrorHints`, never `Message`, `Detail`, `Hint` or
+    `Where`; it must not be replaced by `safeToolQueryError`, which
+    returns `Message` and `Detail`. `TestCountRows_Database` locks this
+    in against the server's real text for a failed cast.
+  - Set-returning functions are inert in `WHERE` (PostgreSQL rejects
+    them there) only while `ORDER BY` and `GROUP BY` cannot be
+    smuggled in.
+  - A user-defined overload of an allowed name, or a user-defined
+    type, domain, operator or view that reads elsewhere, is not
+    detected; that is an accepted limitation.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.
   `ValidateDatabaseName` must still run on every override path: it is
@@ -178,7 +250,11 @@ moved.
   `LoadMonitoredMetadata` applies the same deadline to the metadata
   load. Failures match `database.ErrConnectFailed`; replies use fixed
   text (`database.FailedConnectText`, or the HTTP handlers' "Failed to
-  connect to database"), and the cause goes only to the log. Check that
+  connect to database"), and the cause goes only to the log; this
+  includes `tools.BeginReadOnlyTx`, whose `pool.Begin` may dial
+  (`beginTxErrorText`), and its `SET TRANSACTION READ ONLY` and
+  `SET LOCAL statement_timeout` failures, which log the error and
+  reply with fixed text. Check that
   a new monitored-connect path uses the helper, and that its reply text
   does not unwrap or print the error chain. `ClientManager` connects run
   outside `cm.mu`, with one connect shared per key and connection

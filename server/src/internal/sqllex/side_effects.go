@@ -361,6 +361,8 @@ const (
 	commaToken
 	// semicolonToken is ";".
 	semicolonToken
+	// typeCastToken is "::".
+	typeCastToken
 	// otherToken is any other operator, punctuation or literal.
 	otherToken
 )
@@ -377,10 +379,39 @@ type callToken struct {
 	text string
 	// quoted is set for a quoted identifier, which is never a keyword.
 	quoted bool
-	// numeric is set for a word that starts with a digit. PostgreSQL
-	// before 15 lexes 1pg_reload_conf as a number followed by an
-	// identifier, so every suffix of such a word is a candidate name.
+	// exact is the name as PostgreSQL resolves it: an unquoted word with
+	// only ASCII letters folded to lower case, as the server folds it in
+	// a multibyte encoding, and a quoted identifier exactly as written,
+	// after decoding. text folds every letter, which can only make a
+	// match against a list of names to refuse more likely, whilst exact
+	// is what a list of names to allow must match.
+	exact string
+	// numeric is set for a word glued to the number before it, as in
+	// 1pg_reload_conf, which PostgreSQL before 15 lexes as a number
+	// followed by an identifier. Numbers themselves are otherToken
+	// (see numberEnd), and every suffix of such a word is a candidate
+	// name.
 	numeric bool
+	// glued is set on a number that an identifier character, $ or quote
+	// follows directly, as in 1x'' or 1.e0union. PostgreSQL 15 and later
+	// reject that as trailing junk, whilst earlier releases read the two
+	// apart, in ways that differ between releases.
+	glued bool
+	// literal is set for a string constant in any of its forms, quoted
+	// or dollar-quoted, which a type name may come before to make a
+	// typed literal (date '2024-01-01').
+	literal bool
+	// number is set for a numeric constant.
+	number bool
+	// radix is set on a glued 0 that, with the word after it, makes a
+	// hexadecimal, octal or binary integer as PostgreSQL 16 lexes one
+	// (see radixIntegerEnd), that nothing else is glued to, and that no
+	// opening parenthesis follows. Releases that do not read radix
+	// integers lex 0xab( as 0 followed by the call xab(, so a radix
+	// integer before a parenthesis is left unmarked, and a caller that
+	// allows radix integers refuses it as a glued number whichever way
+	// the server splits it.
+	radix bool
 }
 
 // isKeyword reports whether tok is the unquoted word keyword, which is
@@ -456,7 +487,7 @@ func CallsSideEffectingFunction(sql string, reading StringReading) bool {
 // callsWithParenthesis reports whether the name at tokens[k], which an
 // opening parenthesis follows, calls a side-effecting function: it is
 // qualified with a schema in sideEffectingSchemas, it is listed, or it
-// is a word starting with a digit with a listed suffix.
+// is a word glued to a number with a listed suffix.
 func callsWithParenthesis(tokens []callToken, k int) bool {
 	tok := tokens[k]
 	if k >= 2 && tokens[k-1].kind == dotToken &&
@@ -708,38 +739,200 @@ func tokenizeForCalls(sql string, reading StringReading) (tokens []callToken, ok
 				return nil, false
 			case isIdent:
 				tokens = append(tokens, callToken{
-					kind: nameToken, text: name, quoted: true,
+					kind: nameToken, text: strings.ToLower(name),
+					exact: name, quoted: true,
 				})
 			case isCommentStart(sql, i):
 				// Comments are transparent, as whitespace is.
 			default:
-				tokens = append(tokens, callToken{kind: otherToken})
+				tokens = append(tokens, callToken{kind: otherToken, literal: true})
 			}
 			i = j
 			continue
 		}
 
+		if isDigit(ch) || (ch == '.' && i+1 < len(sql) && isDigit(sql[i+1])) {
+			// A number, then any identifier characters that follow it,
+			// which PostgreSQL before 15 lexes as a separate word: 1.e0union
+			// is the number 1.e0 followed by UNION, and .5union is .5
+			// followed by UNION. PostgreSQL 15 and later reject such
+			// trailing junk, so reading it as a word is safe for both.
+			numberStart := i
+			i = numberEnd(sql, i)
+			radixEnd := radixIntegerEnd(sql, numberStart)
+			tokens = append(tokens, callToken{
+				kind:   otherToken,
+				number: true,
+				glued:  i < len(sql) && gluesToNumber(sql[i]),
+				radix: i == numberStart+1 && radixEnd > i && wordEnd(sql, i) == radixEnd &&
+					(radixEnd == len(sql) || !gluesToNumber(sql[radixEnd])),
+			})
+			if i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
+				start := i
+				i = wordEnd(sql, i)
+				word := strings.ToLower(sql[start:i])
+				if word == "uescape" {
+					return nil, false
+				}
+				// numeric marks a word glued to a number, every suffix
+				// of which is a candidate name: a later release may lex
+				// more of it as the number (0x1F, 1_000), and reading
+				// too many candidates is the safe direction.
+				tokens = append(tokens, callToken{
+					kind: nameToken, text: word, exact: asciiLower(sql[start:i]),
+					numeric: true,
+				})
+			}
+			continue
+		}
+
 		if IsIdentChar(ch) {
 			start := i
-			for i < len(sql) && (IsIdentChar(sql[i]) || sql[i] == '$') {
-				i++
-			}
+			i = wordEnd(sql, i)
 			word := strings.ToLower(sql[start:i])
 			if word == "uescape" {
 				return nil, false
 			}
 			tokens = append(tokens, callToken{
-				kind:    nameToken,
-				text:    word,
-				numeric: ch >= '0' && ch <= '9',
+				kind: nameToken, text: word, exact: asciiLower(sql[start:i]),
 			})
 			continue
 		}
 
-		tokens = append(tokens, callToken{kind: punctuationKind(ch)})
+		if ch == ':' && i+1 < len(sql) && sql[i+1] == ':' {
+			tokens = append(tokens, callToken{kind: typeCastToken})
+			i += 2
+			continue
+		}
+
+		tokens = append(tokens, callToken{kind: punctuationKind(ch), text: string(ch)})
 		i++
 	}
+	// A radix integer's 0 is followed by its digits as a word, so the
+	// token after that word is the one that would make it a call.
+	for k := range tokens {
+		if tokens[k].radix && k+2 < len(tokens) && tokens[k+2].kind == openParenToken {
+			tokens[k].radix = false
+		}
+	}
 	return tokens, true
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// gluesToNumber reports whether b, directly after a number, makes
+// PostgreSQL 15 and later reject the number as trailing junk: an
+// identifier character, $, or the quote that starts a literal or a
+// quoted identifier.
+func gluesToNumber(b byte) bool {
+	return IsIdentChar(b) || b == '$' || b == '\'' || b == '"'
+}
+
+// asciiLower folds the ASCII letters of s to lower case and leaves every
+// other byte alone, as PostgreSQL folds an unquoted identifier in a
+// multibyte encoding.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// digitsEnd returns the index just past the run of digits starting at
+// s[i], a digit, allowing the single underscores between two digits
+// that PostgreSQL 16 accepts as digit separators (1_000). An underscore
+// that no digit follows ends the run, so 1_x is a number glued to a
+// word.
+func digitsEnd(s string, i int) int {
+	for i < len(s) {
+		switch {
+		case isDigit(s[i]):
+			i++
+		case s[i] == '_' && i > 0 && isDigit(s[i-1]) &&
+			i+1 < len(s) && isDigit(s[i+1]):
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// wordEnd returns the index just past the unquoted word starting at
+// s[i]: identifier characters and $, as in PostgreSQL's ident_cont.
+func wordEnd(s string, i int) int {
+	for i < len(s) && (IsIdentChar(s[i]) || s[i] == '$') {
+		i++
+	}
+	return i
+}
+
+// numberEnd returns the index just past the numeric literal starting at
+// s[i], a digit or a dot before a digit, following the integer, decimal
+// and real rules of PostgreSQL's lexer: digits, an optional dot and
+// digits (but not a dot that another dot follows, which is decimalfail
+// in scan.l), then an optional exponent of E, an optional sign and at
+// least one digit. An E that no digit follows is not part of the number
+// (realfail in scan.l). Each run of digits may hold PostgreSQL 16's
+// digit separators (see digitsEnd). Hexadecimal, octal and binary
+// integers (0x1F) are not modeled here: they read as 0 glued to a word,
+// which radixIntegerEnd recognizes for a caller that allows them.
+func numberEnd(s string, i int) int {
+	i = digitsEnd(s, i)
+	if i < len(s) && s[i] == '.' && (i+1 >= len(s) || s[i+1] != '.') {
+		i = digitsEnd(s, i+1)
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if j < len(s) && isDigit(s[j]) {
+			i = digitsEnd(s, j)
+		}
+	}
+	return i
+}
+
+// radixIntegerEnd returns the index just past the hexadecimal, octal or
+// binary integer starting at s[i], as PostgreSQL 16's lexer reads one
+// (hexinteger, octinteger and bininteger in scan.l): 0, then x, o or b
+// in either case, then digits of that base, each of which may follow a
+// single underscore (0x_1F). It returns i when none starts there, as
+// for 0x or 0b2. Releases before 16 read 0x1F as 0 followed by the word
+// x1F, which no predicate can hold, so the two readings differ only in
+// whether the server raises a syntax error.
+func radixIntegerEnd(s string, i int) int {
+	if i+1 >= len(s) || s[i] != '0' {
+		return i
+	}
+	var inBase func(byte) bool
+	switch s[i+1] {
+	case 'x', 'X':
+		inBase = func(b byte) bool {
+			return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		}
+	case 'o', 'O':
+		inBase = func(b byte) bool { return b >= '0' && b <= '7' }
+	case 'b', 'B':
+		inBase = func(b byte) bool { return b == '0' || b == '1' }
+	default:
+		return i
+	}
+	end := i
+	for j := i + 2; ; {
+		if j < len(s) && s[j] == '_' {
+			j++
+		}
+		if j >= len(s) || !inBase(s[j]) {
+			return end
+		}
+		j++
+		end = j
+	}
 }
 
 // punctuationKind is the token kind of the single character ch, which
@@ -769,10 +962,8 @@ func isCommentStart(s string, i int) bool {
 
 // quotedIdentifierAt reports whether the non-code region s[i:end] that
 // SkipNonCode found is a quoted identifier, "..." or U&"...", and if so
-// returns its name folded to lower case. decoded is false when a U&"..."
-// identifier holds an escape that cannot be decoded. Folding a quoted
-// name, which PostgreSQL keeps as written, can only make a match more
-// likely, which is the safe direction.
+// returns its name as written, after decoding. decoded is false when a
+// U&"..." identifier holds an escape that cannot be decoded.
 func quotedIdentifierAt(s string, i, end int) (name string, isIdent, decoded bool) {
 	unicode := false
 	switch {
@@ -798,7 +989,7 @@ func quotedIdentifierAt(s string, i, end int) (name string, isIdent, decoded boo
 			return "", true, false
 		}
 	}
-	return strings.ToLower(body), true, true
+	return body, true, true
 }
 
 // decodeUnicodeEscapes decodes the escapes of a U&"..." identifier body

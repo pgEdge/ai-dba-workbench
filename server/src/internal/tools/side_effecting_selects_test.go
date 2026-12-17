@@ -255,7 +255,7 @@ func TestValidateWhereClause_SideEffectingFunctions(t *testing.T) {
 		`id . "pg_reload_conf" IS NOT NULL`,
 	}
 	for _, clause := range refused {
-		err := validateWhereClause(clause)
+		err := validateWhereClause(clause, "public", "t")
 		if err == nil || !strings.Contains(err.Error(), "side effects") {
 			t.Errorf("validateWhereClause(%q) = %v, want the side-effects refusal",
 				clause, err)
@@ -268,7 +268,7 @@ func TestValidateWhereClause_SideEffectingFunctions(t *testing.T) {
 		"pg_reload_conf IS NULL",
 	}
 	for _, clause := range allowed {
-		if err := validateWhereClause(clause); err != nil {
+		if err := validateWhereClause(clause, "public", "t"); err != nil {
 			t.Errorf("validateWhereClause(%q) = %v, want nil", clause, err)
 		}
 	}

@@ -114,6 +114,15 @@ The read-only MCP tools (`query_database`, `execute_explain`, `count_rows`,
 `test_query` and `query_datastore`) always roll back their transaction, so
 nothing a statement creates in it outlives the call.
 
+The `count_rows` tool's `where` clause filters only the named table. The
+clause may use that table's columns, literals, operators and a fixed set of
+built-in functions and types; the tool refuses subqueries, set operations,
+qualified names that are not the table's columns, and any function or type
+outside that set. The tool also refuses system catalog tables and tables
+that belong to an extension, with or without a `where` clause. When the
+database rejects a clause, the reply gives only the error code and a short
+hint.
+
 ## Datastore Tools
 
 These tools query the metrics datastore for historical data collected by the

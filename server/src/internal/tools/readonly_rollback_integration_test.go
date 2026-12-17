@@ -12,8 +12,10 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -176,7 +178,7 @@ func TestQueryDatastoreRollsBackIntegration(t *testing.T) {
 // EXPLAIN ANALYZE SELECT still return their usual results now that the
 // transaction ends with a rollback.
 func TestReadOnlyToolsStillReadIntegration(t *testing.T) {
-	client, _ := newQueryDatabaseTestClient(t, true)
+	client, connStr := newQueryDatabaseTestClient(t, true)
 	ctx := context.Background()
 
 	run := func(t *testing.T, tool Tool, args map[string]any) string {
@@ -234,8 +236,27 @@ func TestReadOnlyToolsStillReadIntegration(t *testing.T) {
 	})
 
 	t.Run("count_rows", func(t *testing.T) {
+		// count_rows refuses system catalogs, so count a table of this
+		// test's own, in a schema unique to the run.
+		schema := fmt.Sprintf("zz_ro_count_%d", time.Now().UnixNano())
+		conn, err := pgx.Connect(ctx, connStr)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+		if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema+
+			"; CREATE TABLE "+schema+".methods (name text)"+
+			"; INSERT INTO "+schema+".methods VALUES ('btree'), ('hash')"); err != nil {
+			t.Fatalf("create fixture: %v", err)
+		}
+		defer func() {
+			if _, err := conn.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+				t.Errorf("drop fixture: %v", err)
+			}
+		}()
+
 		text := run(t, CountRowsTool(client, nil), map[string]any{
-			"schema": "pg_catalog", "table": "pg_am", "where": "amname = 'btree'",
+			"schema": schema, "table": "methods", "where": "name = 'btree'",
 		})
 		if !strings.HasSuffix(text, "Count: 1") {
 			t.Errorf("unexpected result: %q", text)

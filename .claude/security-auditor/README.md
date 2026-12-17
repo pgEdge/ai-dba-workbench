@@ -37,6 +37,17 @@ moved.
   small known timing difference (sub-millisecond to a few milliseconds
   against about 250 ms of bcrypt, capped by the 10-attempt lockout),
   pending a decision by the maintainer.
+- No bcrypt call runs with `AuthStore.mu` held (GHSA-8r4m-xjrg-xgc5):
+  `AuthenticateUser` reads the account under the read lock, compares
+  unlocked, then takes the write lock only to count a failure (an
+  atomic `failed_attempts + 1 ... RETURNING` on enabled accounts, so
+  concurrent failures lock out exactly once) or to re-check the
+  account (same id, username and hash, enabled, local, not a service
+  account) before creating the session. User create and password
+  updates hash before taking the lock via `prepareHash`, and federated
+  provisioning and unlinking hash their unusable password the same way
+  (`unusablePasswordHash`), provisioning then re-checking the subject
+  under the lock before it inserts.
 - Session and service tokens are 32 random bytes from `crypto/rand`
   and are stored as SHA-256 hashes; the raw token is shown once.
 - Clients authenticate with a bearer token in the `Authorization`

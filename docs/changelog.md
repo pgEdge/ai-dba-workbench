@@ -804,6 +804,17 @@ project adheres to
   clients do not share one failure count; the server now warns at
   start-up when password login is enabled and the list is empty.
 
+- [GHSA-8r4m-xjrg-xgc5](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8r4m-xjrg-xgc5)
+  (Low): stop login attempts stalling authenticated requests. The
+  server held its authentication store's lock whilst bcrypt checked
+  each submitted password, including for unknown usernames, so a
+  stream of unauthenticated login attempts made every authenticated
+  request wait and processed logins one at a time. The password is
+  now checked with the lock released, and the lock is taken again
+  only to record a failed attempt, apply lockout, or confirm that the
+  account is unchanged before creating the session; creating a user,
+  changing a password, and provisioning or unlinking a federated
+  account also hash before taking the lock.
 - Send SMTP credentials without TLS only when the address the alerter
   or the server's test send actually connected to is a loopback
   address, rather than whenever the SMTP host is named `localhost`,

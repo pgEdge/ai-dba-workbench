@@ -10,8 +10,8 @@ contributions.
 
 Before starting development, install the following tools:
 
-- [Go 1.26.11](https://go.dev/doc/install) or a later 1.26 release, or
-  Go 1.27.4 or later, for building server-side components.
+- [Go 1.26.12](https://go.dev/doc/install) or a later 1.26 release, or
+  Go 1.27.5 or later, for building server-side components.
 - [Node.js 22.12](https://nodejs.org/) or later for building the web
   client.
 - [PostgreSQL 15](https://www.postgresql.org/download/)
@@ -169,8 +169,8 @@ The GitHub Actions workflows run a reduced matrix on pull
 requests and the full matrix on `main`. In the workflows:
 
 - pull requests run the collector, server, and alerter test
-  suites on two combinations: Go 1.26.11 with PostgreSQL 18,
-  and Go 1.27.4 with PostgreSQL 15.
+  suites on two combinations: Go 1.26.12 with PostgreSQL 18,
+  and Go 1.27.5 with PostgreSQL 15.
 - pushes to `main`, a nightly schedule, and manual runs test
   both Go releases against PostgreSQL 15, 16, 17, and 18.
 - the shared `pkg` module needs no database, so every run

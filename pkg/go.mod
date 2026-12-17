@@ -1,10 +1,10 @@
 module github.com/pgedge/ai-workbench/pkg
 
-go 1.26.11
+go 1.26.12
 
 require (
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.62.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
-require github.com/pgEdge/pgedge-go-llm-lib v1.0.0
+require github.com/pgEdge/pgedge-go-llm-lib v1.0.1

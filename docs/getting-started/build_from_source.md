@@ -12,7 +12,7 @@ single host.
 Before building the Workbench, confirm that the following prerequisites
 are in place on a supported operating system and platform:
 
-- [Go 1.26.11](https://go.dev/dl/) or a later 1.26 release, or Go 1.27.4
+- [Go 1.26.12](https://go.dev/dl/) or a later 1.26 release, or Go 1.27.5
   or later, is required to build the server-side components.
 
 - [Node.js 22.12](https://nodejs.org/en/download) or later is required to

@@ -48,8 +48,8 @@ jobs:
             # manual dispatches run the full cross product.
             matrix: >-
                 ${{ fromJSON(github.event_name == 'pull_request'
-                && '{"include":[{"go-version":"1.26.11","postgres-version":"18"},{"go-version":"1.27.4","postgres-version":"15"}]}'
-                || '{"go-version":["1.26.11","1.27.4"],"postgres-version":["15","16","17","18"]}') }}
+                && '{"include":[{"go-version":"1.26.12","postgres-version":"18"},{"go-version":"1.27.5","postgres-version":"15"}]}'
+                || '{"go-version":["1.26.12","1.27.5"],"postgres-version":["15","16","17","18"]}') }}
             fail-fast: false
 
         services:
@@ -104,24 +104,24 @@ jobs:
             # tracks the latest golangci-lint, and //nolint placement
             # depends on matching it.
             - name: Install golangci-lint
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
               with:
                   version: latest
                   install-only: true
 
             - name: Lint server code
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               working-directory: server
               run: make lint
 
             - name: Run go vet
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               working-directory: server/src
               run: go vet ./...
 
             - name: Check formatting
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               working-directory: server
               run: |
                   gofmt -l ./src > /tmp/gofmt.out
@@ -154,7 +154,7 @@ jobs:
               run: make coverage
 
             - name: Generate coverage report
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               working-directory: server/src
               run: |
                   go tool cover -func=coverage.out
@@ -169,7 +169,7 @@ jobs:
             # we set working-directory there and use relative paths for
             # -infile/-outfile.
             - name: Convert coverage to lcov
-              if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               working-directory: server/src
               run: |
                   go install github.com/jandelgado/gcov2lcov@v1.1.1
@@ -179,7 +179,7 @@ jobs:
             # Finalization (the single `final` call) happens in the client
             # CI workflow after all language partials have been pushed.
             - name: Upload coverage to Codacy
-              if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               env:
                   CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
               run: |
@@ -190,7 +190,7 @@ jobs:
                     -r server/src/coverage.lcov
 
             - name: Upload build artifact
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: ai-dba-server-linux-amd64
@@ -198,7 +198,7 @@ jobs:
                   retention-days: 7
 
             - name: Upload coverage artifact
-              if: matrix.go-version == '1.26.11' && matrix.postgres-version == '18'
+              if: matrix.go-version == '1.26.12' && matrix.postgres-version == '18'
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: server-coverage

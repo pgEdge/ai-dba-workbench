@@ -15,6 +15,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -25,7 +26,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/connstring"
 )
 
@@ -50,9 +50,8 @@ func homeClientCert(t *testing.T) []byte {
 	if err != nil {
 		t.Fatalf("pgconn.ParseConfig: %v", err)
 	}
-	if len(control.TLSConfig.Certificates) != 1 ||
-		!bytes.Equal(control.TLSConfig.Certificates[0].Certificate[0], der) {
-		t.Fatal("pgx did not load the certificate from the temporary HOME; the test no longer shows the risk")
+	if !bytes.Equal(sentClientCert(t, control), der) {
+		t.Fatal("pgx did not present the certificate from the temporary HOME; the test no longer shows the risk")
 	}
 	return der
 }
@@ -78,19 +77,18 @@ func clientCertConnection(host string, port int, certPath, keyPath string) Monit
 	return conn
 }
 
-// presentedCerts returns the client certificates every TLS
-// configuration in cfg would offer.
-func presentedCerts(cfg *pgxpool.Config) []tls.Certificate {
-	var certs []tls.Certificate
-	if cfg.ConnConfig.TLSConfig != nil {
-		certs = append(certs, cfg.ConnConfig.TLSConfig.Certificates...)
+// certFileDER returns the DER bytes of the PEM certificate at path.
+func certFileDER(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read certificate: %v", err)
 	}
-	for _, fb := range cfg.ConnConfig.Fallbacks {
-		if fb.TLSConfig != nil {
-			certs = append(certs, fb.TLSConfig.Certificates...)
-		}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		t.Fatalf("%s holds no PEM block", path)
 	}
-	return certs
+	return block.Bytes
 }
 
 // useHomeCertService writes a connection service file that names the
@@ -115,7 +113,8 @@ func useHomeCertService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pgconn.ParseConfig: %v", err)
 	}
-	if control.SSLCertMode != "require" || len(control.TLSConfig.Certificates) != 1 {
+	homeDER := certFileDER(t, filepath.Join(home, ".postgresql", "postgresql.crt"))
+	if control.SSLCertMode != "require" || !bytes.Equal(sentClientCert(t, control), homeDER) {
 		t.Fatal("pgx did not apply the service file; the test no longer shows the risk")
 	}
 }
@@ -184,18 +183,22 @@ func TestMonitoredConnIgnoresDefaultClientCert(t *testing.T) {
 			if cfg.ConnConfig.SSLCertMode != tt.wantMode {
 				t.Errorf("SSLCertMode = %q, want %q", cfg.ConnConfig.SSLCertMode, tt.wantMode)
 			}
-			certs := presentedCerts(cfg)
-			for _, c := range certs {
-				if bytes.Equal(c.Certificate[0], homeDER) {
-					t.Fatal("the connection would present the certificate from ~/.postgresql")
-				}
+			// sslmode=require leaves a single TLS attempt, so the
+			// handshake below covers every certificate pgx could send.
+			if cfg.ConnConfig.TLSConfig == nil || len(cfg.ConnConfig.Fallbacks) != 0 {
+				t.Fatalf("want one TLS attempt, got TLSConfig %v and %d fallbacks",
+					cfg.ConnConfig.TLSConfig != nil, len(cfg.ConnConfig.Fallbacks))
+			}
+			sent := sentClientCert(t, &cfg.ConnConfig.Config)
+			if bytes.Equal(sent, homeDER) {
+				t.Fatal("the connection presented the certificate from ~/.postgresql")
 			}
 			if tt.wantOwn {
-				if len(certs) != 1 || !bytes.Equal(certs[0].Certificate[0], ownDER) {
-					t.Errorf("connection does not carry its own client certificate")
+				if !bytes.Equal(sent, ownDER) {
+					t.Errorf("connection does not present its own client certificate")
 				}
-			} else if len(certs) != 0 {
-				t.Errorf("connection carries %d client certificates, want none", len(certs))
+			} else if sent != nil {
+				t.Errorf("connection presented a client certificate, want none")
 			}
 		})
 	}

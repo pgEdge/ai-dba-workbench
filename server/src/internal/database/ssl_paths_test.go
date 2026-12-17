@@ -145,6 +145,9 @@ func writeTestCertPair(t *testing.T, certPath, keyPath string) []byte {
 // that accepts the SSLRequest and asks for a client certificate. Server
 // verification is switched off on the existing tls.Config, rather than
 // a replacement, because pgx keys its certificate loader to that value.
+// It returns nil when pgx presents no certificate, and fails the test
+// when no handshake completes, so that a nil result always means pgx
+// was asked for a certificate and sent none.
 func sentClientCert(t *testing.T, cfg *pgconn.Config) []byte {
 	t.Helper()
 	dir := t.TempDir()
@@ -162,34 +165,36 @@ func sentClientCert(t *testing.T, cfg *pgconn.Config) []byte {
 	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
 		return []string{host}, nil
 	}
-	got := make(chan []byte, 1)
+	// Room for a second dial, so that a retry cannot block the stub.
+	got := make(chan handshakeResult, 2)
 	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
 			defer server.Close()
 			var sslRequest [8]byte
 			if _, err := io.ReadFull(server, sslRequest[:]); err != nil {
-				got <- nil
+				got <- handshakeResult{}
 				return
 			}
 			if _, err := server.Write([]byte{'S'}); err != nil {
-				got <- nil
+				got <- handshakeResult{}
 				return
 			}
 			conn := tls.Server(server, &tls.Config{
 				Certificates:           []tls.Certificate{srvCert},
 				ClientAuth:             tls.RequestClientCert,
 				SessionTicketsDisabled: true,
+				MinVersion:             tls.VersionTLS12,
 			})
 			if err := conn.Handshake(); err != nil {
-				got <- nil
+				got <- handshakeResult{}
 				return
 			}
+			res := handshakeResult{done: true}
 			if peers := conn.ConnectionState().PeerCertificates; len(peers) > 0 {
-				got <- peers[0].Raw
-				return
+				res.der = peers[0].Raw
 			}
-			got <- nil
+			got <- res
 		}()
 		return client, nil
 	}
@@ -201,11 +206,22 @@ func sentClientCert(t *testing.T, cfg *pgconn.Config) []byte {
 		_ = conn.Close(ctx)
 	}
 	select {
-	case der := <-got:
-		return der
+	case res := <-got:
+		if !res.done {
+			t.Fatal("pgx did not complete a TLS handshake with the stub server")
+		}
+		return res.der
 	default:
+		t.Fatal("pgx never reached the stub server")
 		return nil
 	}
+}
+
+// handshakeResult is what sentClientCert's stub server saw: whether the
+// TLS handshake completed, and the leaf client certificate, if any.
+type handshakeResult struct {
+	done bool
+	der  []byte
 }
 
 // TestBuildConnectionStringHostileSSLValues checks that SSL file paths

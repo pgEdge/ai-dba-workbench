@@ -330,7 +330,7 @@ The non-streaming analysis paths, the estate and scoped overview in
 tests must uphold.
 
 The first convention is that no caller hardcodes an output-token
-budget. `(*llmproxy.Config).BuildClientOptions(temperature)` resolves
+budget. `(*llmproxy.Config).BuildClientOptions()` resolves
 the budget internally from `llm.max_tokens` through
 `AnalysisMaxTokens`, falling back to
 `llmproxy.DefaultAnalysisMaxTokens`, which is 4096, when the setting is
@@ -338,7 +338,11 @@ unset, zero or negative. A caller that also stamps `MaxTokens` onto a
 `pgllm.ChatRequest` must read `AnalysisMaxTokens` rather than a local
 constant. Cover the configured, unset and negative cases, and assert
 the value on the wire by decoding `max_tokens` from the request body
-inside the `httptest` stub.
+inside the `httptest` stub. No caller hardcodes a temperature either:
+`BuildClientOptions` applies `Config.Temperature` only when set, so an
+unset `llm.temperature` leaves the key off the wire (models such as
+`claude-sonnet-5` reject it). Assert absence with a key lookup on the
+decoded body, not a zero-value comparison.
 
 The second convention is that a response carrying no text block, or
 whitespace-only text, is an error rather than an empty summary. Both
@@ -468,7 +472,8 @@ by testing the raw value: an omitted key arrives as the zero value and
 a guard such as `>= 0` then overwrites the default with it. This is
 what silently disabled account lockout (#473), and
 `http.auth.audit_retention_days`, `http.auth.local.enabled` and
-`llm.temperature` (`LLMConfig.Temperature()`, #551) follow the same
+`llm.temperature` (`LLMConfig.Temperature()`, a `*float64` that is nil
+when unset, #551) follow the same
 shape. Tests cover the accessor's nil, negative and explicit
 zero cases, and, where the value is consumed once at start-up, also
 assert on the effective value observed at the consumer rather than on

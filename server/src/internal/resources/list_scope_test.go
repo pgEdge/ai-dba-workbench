@@ -54,7 +54,7 @@ func TestListForContextHonoursMCPScope(t *testing.T) {
 
 	registry := NewContextAwareRegistry(clientManager, &conf.Config{}, authStore, nil)
 
-	all := registry.List()
+	all := registry.all()
 	if len(all) < 2 {
 		t.Skipf("Need at least two resources to test filtering, got %d", len(all))
 	}

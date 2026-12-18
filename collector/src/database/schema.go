@@ -4316,6 +4316,133 @@ func (sm *SchemaManager) registerMigrations() {
 			return nil
 		},
 	})
+
+	// Migration #33: seed the TLS post-quantum built-in alert rules. See
+	// GitHub issue #950.
+	//
+	// Hybrid post-quantum key exchange protects TLS sessions recorded
+	// today from decryption by a future quantum computer. PostgreSQL 18
+	// offers it through ssl_groups (with OpenSSL 3.5 or later) and only
+	// over TLS 1.3, and PostgreSQL 17 and earlier cannot offer it at all,
+	// so three rules report the three ways a server can lack it. Each
+	// reads a flag the alerter derives from the newest pg_settings
+	// snapshot, which is 1 whilst the condition holds and 0 once it is
+	// fixed or when ssl is off, so the seeded "== 1" clears on its own.
+	// metric_unit is NULL because each value is a flag, matching the
+	// other boolean rules; severity is info because none of the three
+	// affects the server's operation today. The needs-upgrade rule is
+	// seeded disabled: only a major-version upgrade clears it, so enabled
+	// it would raise a standing alert on every PostgreSQL 17 or earlier
+	// server with ssl on, and operators opt in where they want one.
+	//
+	// ON CONFLICT (name) DO NOTHING preserves an operator's edits on an
+	// installation that already carries a rule of one of these names, in
+	// the same way as the seed in migration #16. The migration creates no
+	// objects, so it has nothing to describe with COMMENT ON.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     33,
+		Description: "Seed the TLS post-quantum built-in alert rules",
+		Up: func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `
+				INSERT INTO alert_rules (name, description, category, metric_name, metric_unit, default_operator, default_threshold, default_severity, default_enabled, required_extension, is_built_in)
+				VALUES
+					('tls_hybrid_key_exchange_missing', 'PostgreSQL 18 server''s ssl_groups names no hybrid post-quantum group; add X25519MLKEM768 without a ? prefix (needs OpenSSL 3.5 or later)', 'connections', 'pg_settings.tls_hybrid_kex_missing', NULL, '==', 1, 'info', TRUE, NULL, TRUE),
+					('tls_min_protocol_below_1_3', 'ssl_min_protocol_version is below TLSv1.3; hybrid post-quantum key exchange needs TLS 1.3', 'connections', 'pg_settings.tls_min_protocol_below_13', NULL, '==', 1, 'info', TRUE, NULL, TRUE),
+					('tls_hybrid_key_exchange_needs_upgrade', 'PostgreSQL 17 and earlier cannot use hybrid post-quantum key exchange; upgrade to PostgreSQL 18', 'connections', 'pg_settings.tls_hybrid_kex_needs_upgrade', NULL, '==', 1, 'info', FALSE, NULL, TRUE)
+				ON CONFLICT (name) DO NOTHING;
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to seed the TLS post-quantum alert rules: %w", err)
+			}
+			return nil
+		},
+	})
+
+	// Migration #34: Seed the built-in alert rules for observed session
+	// encryption (GitHub issue #985). Migration #33 reports what a
+	// server's configuration allows; these report what its sessions
+	// actually negotiated, from the pg_stat_connection_security probe:
+	//
+	//   - tls_sessions_below_1_3 counts sessions, replication included,
+	//     on TLS 1.2 or older. Those certainly use classical key
+	//     exchange, since hybrid post-quantum groups exist only in TLS
+	//     1.3. PostgreSQL does not report the key-exchange group a
+	//     session negotiated, so a TLS 1.3 session cannot be confirmed
+	//     as hybrid and is not counted either way.
+	//   - unencrypted_network_sessions counts client and replication
+	//     sessions from a non-loopback TCP address that use neither SSL
+	//     nor GSSAPI encryption.
+	//
+	// The alerter reports a count for every monitored server with a
+	// fresh security snapshot, 0 when clean, so "> 0" raises one alert
+	// per server and clears when the sessions go. metric_unit matches
+	// pg_stat_activity.count; severity is info, as for the configuration
+	// rules. ON CONFLICT (name) DO NOTHING preserves an operator's edits,
+	// as in migration #33, and the migration creates no objects, so it
+	// has nothing to describe with COMMENT ON.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     34,
+		Description: "Seed the observed session encryption built-in alert rules",
+		Up: func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `
+				INSERT INTO alert_rules (name, description, category, metric_name, metric_unit, default_operator, default_threshold, default_severity, default_enabled, required_extension, is_built_in)
+				VALUES
+					('tls_sessions_below_1_3', 'Sessions, replication included, are using TLS 1.2 or older, so they cannot use hybrid post-quantum key exchange; PostgreSQL does not report the key-exchange group, so a TLS 1.3 session cannot be confirmed as hybrid either', 'connections', 'pg_stat_connection_security.tls_below_13_count', 'sessions', '>', 0, 'info', TRUE, NULL, TRUE),
+					('unencrypted_network_sessions', 'Client or replication sessions from a non-loopback network address are using neither SSL nor GSSAPI encryption', 'connections', 'pg_stat_connection_security.unencrypted_network_count', 'sessions', '>', 0, 'info', TRUE, NULL, TRUE)
+				ON CONFLICT (name) DO NOTHING;
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to seed the observed session encryption alert rules: %w", err)
+			}
+			return nil
+		},
+	})
+
+	// Migration #35: the scheduler now stores StoredConnectionError, a
+	// fixed message, in connections.connection_error instead of pgx's
+	// error text, which named the dialed address and told a refused
+	// connection from a timeout, a TLS failure or the target's own error.
+	// Replace any text an earlier collector stored, which the server
+	// would otherwise go on returning until the connection next fails or
+	// recovers. updated_at is left alone, because the collector rebuilds
+	// a connection's pool when that changes.
+	//
+	// The alerter copies connection_error into the description of each
+	// connection alert, and those alerts outlive the error: the server
+	// goes on returning a cleared or acknowledged alert's description
+	// through the alerts API, the timeline and query_datastore. Every
+	// connection alert, whatever its status, gets the same fixed text,
+	// and its cached AI analysis, which the client generated from a
+	// prompt that quoted the description, is discarded so the client
+	// generates a new one from the fixed text.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     35,
+		Description: "Replace stored connection error text, in connections and connection alerts, with a generic message",
+		Up: func(tx pgx.Tx) error {
+			if _, err := tx.Exec(context.Background(), `
+				COMMENT ON COLUMN connections.connection_error IS
+					'Set to a fixed message while the collector cannot connect, NULL when the connection is healthy; the cause is in the collector log'`); err != nil {
+				return fmt.Errorf("failed to comment on connections.connection_error: %w", err)
+			}
+			if _, err := tx.Exec(context.Background(), `
+				UPDATE connections
+				SET connection_error = $1
+				WHERE connection_error IS NOT NULL
+				  AND connection_error <> $1`, StoredConnectionError); err != nil {
+				return fmt.Errorf("failed to replace stored connection errors: %w", err)
+			}
+			if _, err := tx.Exec(context.Background(), `
+				UPDATE alerts
+				SET description = $1,
+				    ai_analysis = NULL,
+				    ai_analysis_metric_value = NULL
+				WHERE alert_type = 'connection'
+				  AND (description <> $1 OR ai_analysis IS NOT NULL)`, StoredConnectionError); err != nil {
+				return fmt.Errorf("failed to replace connection alert descriptions: %w", err)
+			}
+			return nil
+		},
+	})
 }
 
 // statementTextUpdates holds, for each column that stores statement text,

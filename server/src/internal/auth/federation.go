@@ -22,8 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/pgedge/ai-workbench/server/internal/logging"
 )
 
@@ -196,10 +194,7 @@ func (s *AuthStore) ResolveFederatedUser(identity FederatedIdentity, opts Federa
 	}
 	key := ExternalSubjectKey(identity.Issuer, identity.Subject)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	user, err := s.lookupFederatedUserLocked(key)
+	user, err := s.lookupFederatedUser(key)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +216,34 @@ func (s *AuthStore) ResolveFederatedUser(identity FederatedIdentity, opts Federa
 			identity.Issuer, identity.Subject, identity.Username, identity.Issuer, identity.Subject)
 	}
 
-	return s.provisionFederatedUserLocked(identity, key)
+	// The unusable password is hashed before the write lock is taken, so
+	// that bcrypt does not stall every other request whilst it runs.
+	unusable := s.unusablePasswordHash()
+	if unusable.err != nil {
+		return nil, unusable.err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Another login may have provisioned or linked the subject whilst the
+	// lock was free, so look again before creating an account.
+	user, err = s.lookupFederatedUserLocked(key)
+	if err != nil {
+		return nil, err
+	}
+	if user != nil {
+		return user, nil
+	}
+	return s.provisionFederatedUserLocked(identity, key, string(unusable.hash))
+}
+
+// lookupFederatedUser is lookupFederatedUserLocked under the read lock, which
+// it releases before returning.
+func (s *AuthStore) lookupFederatedUser(key string) (*StoredUser, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lookupFederatedUserLocked(key)
 }
 
 // lookupFederatedUserLocked returns the account holding key, or (nil, nil)
@@ -256,8 +278,10 @@ func (s *AuthStore) lookupFederatedUserLocked(key string) (*StoredUser, error) {
 }
 
 // provisionFederatedUserLocked creates an account for a previously unseen
-// subject. s.mu must be held.
-func (s *AuthStore) provisionFederatedUserLocked(identity FederatedIdentity, key string) (*StoredUser, error) {
+// subject, storing hash, an unusable password hash the caller computed before
+// it took the lock. s.mu must be held.
+func (s *AuthStore) provisionFederatedUserLocked(identity FederatedIdentity,
+	key, hash string) (*StoredUser, error) {
 	if err := ValidateUsername(identity.Username); err != nil {
 		return nil, fmt.Errorf("federated username is not usable: %w", err)
 	}
@@ -271,11 +295,6 @@ func (s *AuthStore) provisionFederatedUserLocked(identity FederatedIdentity, key
 	if existing != "" {
 		return nil, fmt.Errorf("refusing to provision federated identity %s: username %q already exists as %q",
 			key, identity.Username, existing)
-	}
-
-	hash, err := s.unusablePasswordHashLocked()
-	if err != nil {
-		return nil, err
 	}
 
 	return s.insertFederatedUserLocked(identity, key, hash, email)
@@ -429,26 +448,24 @@ func (s *AuthStore) usernameTakenLocked(candidate string) (string, error) {
 	return "", nil
 }
 
-// unusablePasswordHashLocked returns a bcrypt hash of discarded random bytes,
-// so no password a caller can supply will ever verify against it. An empty
-// hash is never stored, because the empty string is itself an input a caller
-// can supply. s.mu must be held, since it reads s.bcryptCost.
-func (s *AuthStore) unusablePasswordHashLocked() (string, error) {
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		return "", fmt.Errorf("failed to generate an unusable password: %w", err)
+// unusablePasswordHash returns a bcrypt hash of discarded random bytes, so no
+// password a caller can supply will ever verify against it, or the reason it
+// could not make one. An empty hash is never returned, because the empty
+// string is itself an input a caller can supply. Like prepareHash, which it
+// hashes through, it must not be called with s.mu held.
+func (s *AuthStore) unusablePasswordHash() preparedHash {
+	// rand.Text is 128 random bits in base32, so the value bcrypt hashes
+	// cannot contain a NUL byte, which some bcrypt implementations treat as
+	// a terminator. It cannot fail: crypto/rand crashes the program rather
+	// than return short of randomness.
+	hashed := s.prepareHash(rand.Text())
+	if hashed.err != nil {
+		return preparedHash{err: fmt.Errorf("failed to hash an unusable password: %w", hashed.err)}
 	}
-	// Base64 so the value bcrypt hashes cannot contain a NUL byte, which
-	// some bcrypt implementations treat as a terminator.
-	hash, err := bcrypt.GenerateFromPassword(
-		[]byte(base64.RawStdEncoding.EncodeToString(secret)), s.bcryptCost)
-	if err != nil {
-		return "", fmt.Errorf("failed to hash an unusable password: %w", err)
+	if len(hashed.hash) == 0 {
+		return preparedHash{err: fmt.Errorf("refusing to store an empty password hash")}
 	}
-	if len(hash) == 0 {
-		return "", fmt.Errorf("refusing to store an empty password hash")
-	}
-	return string(hash), nil
+	return hashed
 }
 
 // ReconcileFederatedGroups aligns a federated user's Workbench group
@@ -1333,6 +1350,14 @@ func (s *AuthStore) unlinkFederatedIdentity(actor Actor, username string,
 		return "", 0, fmt.Errorf("a username is required")
 	}
 
+	// Hash the unusable password before taking the lock, so that bcrypt
+	// does not stall every other request; a failure is reported by
+	// applyUnlinkLocked once the account has been checked.
+	var unusable preparedHash
+	if !restorePassword {
+		unusable = s.unusablePasswordHash()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1347,7 +1372,8 @@ func (s *AuthStore) unlinkFederatedIdentity(actor Actor, username string,
 	}
 	key := before.externalSubject.String
 
-	if err := s.applyUnlinkLocked(actor, username, before, restorePassword); err != nil {
+	if err := s.applyUnlinkLocked(actor, username, before, restorePassword,
+		unusable); err != nil {
 		return "", 0, err
 	}
 
@@ -1419,23 +1445,25 @@ func (s *AuthStore) federatedAccountForUnlinkLocked(username string) (federatedL
 //
 // The UPDATE and its user.unlink_identity event share one transaction, so an
 // unlink whose event cannot be written is rolled back and reported, and a
-// refused one records a failure event. The unusable hash is computed before
-// the transaction begins, because the transaction holds SQLite's write lock
-// and bcrypt is deliberately slow. s.mu must be held.
+// refused one records a failure event. The unusable hash, which is written
+// unless restorePassword is set, is computed by the caller before it takes
+// s.mu, and so before the transaction begins, because bcrypt is deliberately
+// slow and neither the store lock nor SQLite's write lock should wait on it.
+// s.mu must be held.
 func (s *AuthStore) applyUnlinkLocked(actor Actor, username string,
-	before federatedLinkState, restorePassword bool) (err error) {
+	before federatedLinkState, restorePassword bool,
+	unusable preparedHash) (err error) {
 
 	existing := before.externalSubject
 	query := "UPDATE users SET auth_source = ?, external_subject = NULL WHERE id = ? AND external_subject IS ?"
 	args := []any{AuthSourceLocal, before.id, existing}
 	if !restorePassword {
-		hash, hashErr := s.unusablePasswordHashLocked()
-		if hashErr != nil {
-			return hashErr
+		if unusable.err != nil {
+			return unusable.err
 		}
 		query = "UPDATE users SET auth_source = ?, external_subject = NULL, password_hash = ? " +
 			"WHERE id = ? AND external_subject IS ?"
-		args = []any{AuthSourceLocal, hash, before.id, existing}
+		args = []any{AuthSourceLocal, string(unusable.hash), before.id, existing}
 	}
 
 	tx, err := s.db.Begin()

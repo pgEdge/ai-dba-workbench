@@ -15,10 +15,11 @@ moved.
 | `server/src/internal/oidc/` | OIDC discovery, the authorisation request, ID-token verification, claim extraction and the sealed login-state cookie |
 | `server/src/internal/api/` | HTTP handlers; every mutating handler carries an authorisation gate (see `../golang-expert/rbac-patterns.md`) |
 | `server/src/internal/tools/` | MCP tools, including ones that execute SQL against monitored databases |
-| `server/src/internal/sqllex/` | Shared SQL lexer and side-effecting-function classifier used by the query endpoint and the MCP query tools. The read-only transaction is the defence against data writes; this classifier is the only defence against side-effecting functions such as `pg_terminate_backend`, which run inside a read-only transaction. `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
+| `server/src/internal/sqllex/` | Shared SQL lexer, side-effecting-function classifier and simple-predicate check (`predicate.go`, which keeps `count_rows`' `where` from reading other tables) used by the query endpoint and the MCP query tools. `ClassifyReadStatement` is the single statement guard both MCP query tools apply: one statement, an allowed first keyword, and no modifying keyword in a WITH statement, under either `standard_conforming_strings` reading. The read-only transaction and this classifier are guardrails, not a security boundary: the classifier refuses known side-effecting functions such as `pg_terminate_backend` (which run inside a read-only transaction) and functions that run SQL given as text, but cannot see SQL built at runtime, such as PL/pgSQL `EXECUTE` in a user-defined function. The monitored role's privileges are the boundary (no write privileges, EXECUTE revoked on dblink, tablefunc and server-side file functions). `test_query` is exempt from the tool-level privilege check (`context_aware_provider.go`) and needs only read access to the connection, so it must never execute what it validates |
 | `server/src/internal/database/` | Datastore queries; identifier interpolation is allow-listed and quoted |
 | `server/src/internal/llmproxy/` | Outbound proxy to LLM providers with its own `authorize` step and provider API keys |
 | `pkg/crypto/` | Encryption of stored monitored-database passwords (AES-GCM) |
+| `pkg/smtpauth/` | SMTP PLAIN auth for the alerter's email notifier and the server's test send. Every SMTP login goes through `smtpauth.PlainAuth`, built on the dialled connection, which without TLS sends credentials only when that connection's remote address is loopback; `net/smtp.PlainAuth` must not be used, because its `localhost` exception trusts the host name (#843) |
 | `collector/src/database/` | Decrypts credentials through `pkg/crypto` to open monitored connections |
 | `collector/src/database/coldfront_insert.go`, `collector/src/probes/coldfront_insert.go` | ColdFront write path (`use_coldfront_for_metrics`): server-side functions that render monitored-server values into a literal INSERT, and the collector code that batches rows into them |
 | `alerter/src/` | Alert evaluation and outbound notifications (email, webhook, messaging) |
@@ -27,8 +28,26 @@ moved.
 ## Design Decisions to Audit Against
 
 - Passwords are hashed with bcrypt at cost 12 (`DefaultBcryptCost` in
-  `auth/store.go`); a timing-equaliser dummy hash is compared when a
-  username does not exist.
+  `auth/store.go`). Every failed login in `AuthenticateUser` makes
+  exactly one bcrypt comparison: unknown usernames, service accounts
+  and federated accounts compare against a timing-equaliser dummy
+  hash, whilst disabled accounts (including those locked out) compare
+  against their own stored hash, as a wrong password does. The
+  `failed_attempts` write on the enabled wrong-password path remains a
+  small known timing difference (sub-millisecond to a few milliseconds
+  against about 250 ms of bcrypt, capped by the 10-attempt lockout),
+  pending a decision by the maintainer.
+- No bcrypt call runs with `AuthStore.mu` held (GHSA-8r4m-xjrg-xgc5):
+  `AuthenticateUser` reads the account under the read lock, compares
+  unlocked, then takes the write lock only to count a failure (an
+  atomic `failed_attempts + 1 ... RETURNING` on enabled accounts, so
+  concurrent failures lock out exactly once) or to re-check the
+  account (same id, username and hash, enabled, local, not a service
+  account) before creating the session. User create and password
+  updates hash before taking the lock via `prepareHash`, and federated
+  provisioning and unlinking hash their unusable password the same way
+  (`unusablePasswordHash`), provisioning then re-checking the subject
+  under the lock before it inserts.
 - Session and service tokens are 32 random bytes from `crypto/rand`
   and are stored as SHA-256 hashes; the raw token is shown once.
 - Clients authenticate with a bearer token in the `Authorization`
@@ -43,6 +62,82 @@ moved.
 - The exception to the injection rule is deliberate: MCP tools that
   run operator-supplied SQL execute it as written, under the
   monitored connection's own privileges.
+- The read-only MCP tools (`query_database`, `execute_explain`,
+  `count_rows`, `test_query`, `query_datastore`) run SQL through
+  `tools.BeginReadOnlyTx`, which always rolls back and never commits,
+  so nothing a statement creates in the transaction outlives the call.
+- `count_rows` is a separate MCP privilege from `query_database`
+  (`cmd/mcp-server/privileges.go`), so its interpolated `where` must
+  never read a table other than the one it names. `validateWhereClause`
+  (`internal/tools/count_rows.go`) calls
+  `sqllex.CheckPredicateUnderAnyReading` (`internal/sqllex/predicate.go`),
+  which rejects `SELECT`, `TABLE` and `EXISTS` (every subquery), set
+  operations and trailing clauses (`GROUP BY`, `ORDER BY`, `LIMIT`,
+  `FOR` at depth 0 and so on). Every name followed by `(` must be on
+  `allowedPredicateFunctions` (string, numeric, date/time, network,
+  text search, range, array and JSON functions that read only their
+  arguments, plus grammar forms such as `coalesce` and `trim`), or be
+  a keyword that is not a call (`and (`, `in (`, `any (`), `LIKE`,
+  `ILIKE`, `SIMILAR` or `ESCAPE` after an operand, or a type's
+  modifier. Functions that multiply their input's length (`repeat`,
+  `lpad`, `rpad`, `replace`, `regexp_replace`) are left off, since
+  nested they exhaust server memory. Every type after `::`, after `AS`
+  inside `CAST`, or before a literal (`date '...'`) must be on
+  `allowedPredicateTypes`: built-in scalar types, bare, quoted or
+  `pg_catalog.`-qualified, and their `_name` and `name[]` arrays
+  (`typeAt`). So row types (`NULL::pg_authid`), domains, enums, `oid`,
+  `name`, `xml` and the array forms of the `reg*` types (`_regclass`)
+  are refused. A deny-list cannot work here, because field selection
+  calls any one-argument function (`(x).pg_read_file`,
+  `t.row_to_json` is `row_to_json(t)`) and the catalogue readers
+  (`pg_get_functiondef`, `obj_description`, `pg_stat_get_*`,
+  `version()`) are executable by every role. So a dot is allowed only
+  in a name chain that qualifies a column with the named table or
+  schema and table, or a type, collation or allowed function with
+  `pg_catalog`. The handler re-checks the clause with the table's
+  columns from `pg_attribute` (`relationColumns`,
+  `checkWhereClauseColumns`), so a qualified name must end in a real
+  column (bare names are left to the server). A quoted name matches
+  only as written (`"LOWER"` is refused). The OID alias types
+  (`regclass`, `regrole` and the other `reg*` types) and `aclitem`,
+  with any leading underscores, are refused anywhere as a second
+  guard, since their input functions read the catalogs. A number with
+  a letter, `_`, `$` or quote glued to it fails closed (`1x''`,
+  `1.e0union`), beyond PostgreSQL 16's digit separators (`1_000`) and
+  hexadecimal, octal and binary integers (`0x1F`, `radixIntegerEnd`),
+  except that a radix integer before `(` is refused, since older
+  releases read `0xab(` as `0` then a call to `xab`.
+  Implicit casts from integers to `regconfig` mean
+  `to_tsvector(99999, 'a')` says whether a text search configuration
+  OID exists; that is accepted. Errors never echo the caller's names.
+  Only `;` and comments are checked as characters, and only outside
+  literals. The side-effect check runs too, as a second guard. A new
+  SQL-taking tool that is not `query_database` needs the same
+  treatment. Further rules for `count_rows`:
+  - It refuses any relation in `pg_catalog`, `information_schema` or a
+    `pg_*` schema (`pg_toast`, `pg_temp_N`), and any relation that is,
+    or whose schema is, a member of an extension (`pg_depend` with
+    `deptype` `'e'`; `pg_stat_statements` and `pg_buffercache` show
+    server state), with or without `where`, via `to_regclass` in the
+    same read-only transaction (`lookupRelation`, every operator
+    written `OPERATOR(pg_catalog.=)`), with the same message as a
+    missing table.
+  - Filtering the named application table reveals that table's
+    contents one predicate at a time; that is by design, and bounded by
+    the connection role's grants on the table.
+  - Any server error can quote a row value: a failed cast (class 22)
+    and a value cast to `tsquery` or `jsonpath` (42601) both do. So
+    `countRowsQueryError` returns only the SQLSTATE and a fixed hint
+    from `countRowsErrorHints`, never `Message`, `Detail`, `Hint` or
+    `Where`; it must not be replaced by `safeToolQueryError`, which
+    returns `Message` and `Detail`. `TestCountRows_Database` locks this
+    in against the server's real text for a failed cast.
+  - Set-returning functions are inert in `WHERE` (PostgreSQL rejects
+    them there) only while `ORDER BY` and `GROUP BY` cannot be
+    smuggled in.
+  - A user-defined overload of an allowed name, or a user-defined
+    type, domain, operator or view that reads elsewhere, is not
+    detected; that is an accepted limitation.
 - `BuildConnectionString` builds the URL with `net/url`, and a name
   with a leading `/` goes in the `dbname` query parameter.
   `ValidateDatabaseName` must still run on every override path: it is
@@ -63,19 +158,35 @@ moved.
   `hostaddr`; `host` goes through `HostValidator.ValidateHost` and a
   non-empty `hostaddr` through `ValidateHostAddr`, which requires a
   literal IP and then applies the same blocklist, allowlist and
-  internal-range checks. The server URL prefers `hostaddr` over
+  internal-range checks. Before either list, `ValidateHost` refuses a
+  literal, or any address a resolved name returns, that
+  `hostvalidation.IsAlwaysBlockedIP` reports (`ErrAlwaysBlockedHost`),
+  matching the connect-time floor; an `allowed_hosts` name match is
+  still accepted without a lookup. Notification channel create and
+  update apply only that floor (`CheckAlwaysBlockedHost`, via
+  `refuseAlwaysBlockedTargets`) to supplied `smtp_host`, `webhook_url`
+  and `endpoint_url` hosts. An update checks only a `host` or
+  `hostaddr` that differs from the stored value (`changedValue`), since
+  the server dialog resends the host on every save; the stored target
+  meets the connect-time checks instead. The server URL prefers
+  `hostaddr` over
   `host`, so skipping either check lets an allowed name front an
   internal address. At connect time `hostvalidation.CheckStoredTarget`
   (in `pkg/`) refuses a stored host carrying `, [ ] / ? @ # %` or
   whitespace and a non-IP hostaddr, in both the server's
   `Datastore.BuildConnectionString` (`ErrUnsafeConnectionTarget`) and
   the collector's `buildMonitoredConnectionParams`. pgx v5.12.0 has no
-  `hostaddr` keyword (it would be sent as a startup parameter). The
-  server dials the validated `hostaddr` as `host`; the collector's
-  `createMonitoredPool` (`collector/src/database/monitored_pool.go`)
-  removes it from the runtime parameters, keeps `host` as the TLS
-  server name, and returns the address from `LookupFunc`, which is then
-  wrapped by `GuardedLookup` like any resolved address.
+  `hostaddr` keyword (it would be sent as a startup parameter), so
+  `hostvalidation.TakeHostAddr` removes it from the runtime parameters
+  and returns a `LookupFunc` giving the address, keeping `host` as the
+  TLS server name. The server calls it in `GuardConnConfig`
+  (`server/src/internal/database/dial_guard.go`) and the collector in
+  `createMonitoredPool` (`collector/src/database/monitored_pool.go`);
+  either way the lookup is then wrapped by `GuardedLookup` like any
+  resolved address. With a `hostaddr`, `GuardConnConfig` asks the dial
+  policy about the address under its own name, not the host name pgx
+  looks up, so an `allowed_hosts` name cannot carry a `hostaddr` past
+  `CheckDialAddr`'s block-list and internal-range rules.
 - The internal-range test is `hostvalidation.IsPrivateIP`
   (`pkg/hostvalidation/hostvalidation.go`), shared by the server's
   `HostValidator` and the alerter's delivery dialer. It ORs the
@@ -94,7 +205,7 @@ moved.
   server the policy is `HostValidator.CheckDialAddr` (the save-time
   rules, judged per address), installed by `Datastore.SetDialPolicy`
   in `initDatastore` and applied by `Datastore.GuardMonitoredConnConfig`
-  in `ClientManager.GetOrCreateClientWithConnString` (via
+  in `connectMonitoredClient` (`client_manager.go`, via
   `Client.dialGuard`), `api.openQueryPool` and `ListDatabases`. A new
   monitored pool path must apply it too. The datastore's own
   connections are deliberately unguarded. The collector has no policy
@@ -106,7 +217,8 @@ moved.
   `allow_internal_networks` on. The floor's IPv6 metadata addresses are
   `fd00:ec2::254` (AWS), `fd00:ec2::23` (AWS EKS Pod Identity Agent)
   and `fd20:ce::254` (GCP, IPv6-only instances); its IPv4 ones are
-  `169.254.0.0/16` and `100.100.100.200` (Alibaba). The embedded forms
+  `169.254.0.0/16`, `100.100.100.200` (Alibaba) and `168.63.129.16`
+  (Azure WireServer, a public address). The embedded forms
   are decoded by `embeddedIPv4` in `pkg/hostvalidation/dial_guard.go`
   (IPv4-compatible, SIIT, the NAT64 well-known `64:ff9b::/96` and
   6to4), and the whole embedded address is judged against the floor; a
@@ -115,15 +227,40 @@ moved.
   separately by `isLocalUseNAT64Metadata`, because the operator chooses
   the sub-prefix length: it reads the IPv4 address at every RFC 6052
   offset (/48: bytes 6,7,9,10; /56: 7,9,10,11; /64: 9-12; /96: 12-15)
-  and refuses the address when any reading is in `169.254.0.0/16` or
-  is `100.100.100.200`. It deliberately does not refuse `0.0.0.0/8` or
-  private readings, which would refuse ordinary servers under a /96
-  (`64:ff9b:1::c633:6407`); the accepted false positive is
-  `x.169.254.y` under the /48 or /56 layout and `x.y.169.254` under the
-  /48 layout. The whole /48 stays in `internalNetworks`, so only the
-  collector, or a policy that permits internal addresses
+  and refuses the address when any reading is in `169.254.0.0/16`,
+  `100.100.100.200` or `168.63.129.16` (`metadataIPv4Networks`, which
+  must list every IPv4 entry of the floor except `0.0.0.0/8`). It
+  deliberately does not refuse `0.0.0.0/8` or private readings, which
+  would refuse ordinary servers under a /96 (`64:ff9b:1::c633:6407`);
+  the accepted false positive is `x.169.254.y` under the /48 or /56
+  layout and `x.y.169.254` under the /48 layout. The whole /48 stays in
+  `internalNetworks`, so only the collector, or a policy that permits
+  internal addresses
   (`allow_internal_networks`, or a server `allowed_hosts` match), can
   reach the rest of it.
+- A failed connect to a monitored server must not show why it failed
+  (issue #850). Timing or text that separates a refused port from a
+  filtered one lets a user who can save a connection scan ports from
+  the server's network. Every server path that connects to a monitored
+  server whilst the caller waits goes through
+  `database.ConnectMonitored`, or `boundedConnect` plus
+  `GetClientForSession`'s hold for `ClientManager` clients. The connect
+  runs under `MonitoredConnectTimeout` (10 s), and a failure returns no
+  sooner than that, timed from the caller's own request.
+  `LoadMonitoredMetadata` applies the same deadline to the metadata
+  load. Failures match `database.ErrConnectFailed`; replies use fixed
+  text (`database.FailedConnectText`, or the HTTP handlers' "Failed to
+  connect to database"), and the cause goes only to the log; this
+  includes `tools.BeginReadOnlyTx`, whose `pool.Begin` may dial
+  (`beginTxErrorText`), and its `SET TRANSACTION READ ONLY` and
+  `SET LOCAL statement_timeout` failures, which log the error and
+  reply with fixed text. Check that
+  a new monitored-connect path uses the helper, and that its reply text
+  does not unwrap or print the error chain. `ClientManager` connects run
+  outside `cm.mu`, with one connect shared per key and connection
+  string, detached from any caller's cancellation. Holding the lock
+  during a connect would let a cache hit's latency show another
+  connect's outcome.
 - Alerter notification deliveries are guarded at the dial, not before
   it: `notifications/dial_guard.go` builds one
   `hostvalidation.GuardedDialContext` (resolves the host itself and
@@ -169,13 +306,76 @@ moved.
   directory and its contents are writable only by root or the service
   account: the path is resolved and then opened separately by pgx, so
   a writer there could swap a link in between (no `os.OpenRoot`).
+- Every path that builds a connection string for a monitored host must
+  set `sslcertmode=disable` unless the connection names both `sslcert`
+  and `sslkey` (`connstring.NeedsSSLCertModeDisable`). Otherwise pgx
+  completes the pair from `PGSSLCERT`/`PGSSLKEY`, a `PGSERVICE` service
+  file or `~/.postgresql/postgresql.{crt,key}` of the service account
+  and presents that certificate to a user-chosen host. The two
+  builders are `Datastore.BuildConnectionString` and the collector's
+  `addMonitoredSSLParams`; a new one must do the same, and
+  `monitoredConnStringKeys` must keep `sslcertmode`. A half pair is
+  refused (`connstring.CheckClientCertPair`): 400 from the REST create
+  and update handlers, judged on the values stored after the update,
+  and `ErrIncompleteClientCert` from both builders for older rows.
+  `~/.postgresql/root.crt` and `PGSSLROOTCERT` deliberately still
+  apply: they only tighten server verification and send nothing. The
+  datastore connection is operator-configured and keeps the defaults.
+- The same builders must always set `password` (empty when none is
+  stored) and `passfile` to `connstring.EmptyPassfile` (`/dev/null`).
+  Otherwise pgx fills the password from `PGPASSWORD`, a `PGSERVICE`
+  entry or the service account's `~/.pgpass`, which it looks up by
+  `host` whilst the dial goes to `hostaddr`, so a user-chosen
+  `hostaddr` receives another server's password. The server sends the
+  empty password as the `password=` query parameter, because pgx's
+  URL parser drops an empty `user:@` password; `monitoredConnStringKeys`
+  must keep `passfile`.
 - pgx `ParseConfig` errors must never reach a response: they quote the
   connection string with the password redacted only on a best-effort
   basis, and name SSL file paths. `Client.ConnectTo` returns
   `ErrInvalidConnectionString` and the collector's
-  `createMonitoredPool` returns `ErrInvalidMonitoredConnString` (its
-  error lands in `connection_error`, which the API shows); both log the
-  detail through `describeParseConfigError`, which drops the string.
+  `createMonitoredPool` returns `ErrInvalidMonitoredConnString`; both
+  log the detail through `describeParseConfigError`, which drops the
+  string.
+- No connect or dial error for a monitored connection may reach a
+  response or a stored column: pgx's text names the address and port
+  and tells refused, timeout, TLS, dial-policy and the target's FATAL
+  apart, a network-probing oracle for anyone who can save a connection
+  (GHSA-gj3p-3mhc-8gr4). The scheduler stores only
+  `database.StoredConnectionError` in `connection_error`, including
+  when a probe's deadline expires before it connects, and logs the
+  error; migration 35 replaced older text there and in the description
+  of every `connection` alert, whatever its status, and nulled any
+  `ai_analysis` cached from the old text. A connect failure is written
+  no sooner than `database.MonitoredLookupTimeout` (5 s, the bound on
+  the host name lookup) plus `database.MonitoredConnectTimeout` (10 s,
+  the collector's `connect_timeout`) plus `failedConnectMargin` (1 s, the
+  setup before pgx dials) after the probe started (the scheduler's
+  `scheduleFailedConnect`, on a timer so the probe's slots are freed),
+  so polling `connection_error` cannot tell a refusal from a timeout.
+  pgx applies `connect_timeout` per resolved address, so the collector
+  wraps its lookup in `firstAddressOnly` and dials one address;
+  removing that reopens the timing gap for multi-address hosts.
+  pgx also looks the name up once per attempt, and `sslmode=prefer`
+  (an unset `sslmode`) makes two, so a rotating DNS answer could put
+  them on different addresses, each with its own `connect_timeout`;
+  the pool's `BeforeConnect` installs `resolveOnce` so every attempt
+  of one connect reuses the first answer. Removing it reopens the gap
+  for round-robin names. pgx resolves before `connect_timeout` starts,
+  so `resolveOnce` wraps `lookupWithin(MonitoredLookupTimeout, ...)`;
+  removing that bound lets a slow DNS zone delay a filtered port's
+  failure past the floor but not a refused port's.
+  `SetConnectionError` must not stamp `updated_at`: `query_datastore`
+  returns that column, and the time of each failure tells a refusal
+  from a timeout. On the server, the issue #850 rule above covers the
+  connect itself; a pool can re-dial on any query, so `safeQueryError`,
+  `safeToolQueryError` (also used for `BeginReadOnlyTx`'s `Begin`) and
+  `ExecuteResourceQuery` replace any error that
+  `database.IsConnectFailure` matches (a `*pgconn.ConnectError`, which
+  is checked before the deadline branch so a timed-out dial is not
+  reported as a query timeout, or a FATAL or PANIC, or SQLSTATE class
+  08, 28 or 3D) with generic text; resources reply with
+  `database.FailedConnectText` and match `database.ErrConnectFailed`.
   The API's `openQueryPool` and `Datastore.ListDatabases` also return
   `ErrInvalidConnectionString`. No error may format a raw connection
   string: `Client.LoadMetadataFor` returns a fixed "connection not
@@ -349,6 +549,9 @@ moved.
   that deletes itself mid-request, after the handler's permission check,
   is therefore refused by the later checks rather than read as
   unrestricted (6 October review on PR #528).
+- `RegisterMCPPrivilege` refuses `*`; the MCP wildcard is
+  `privilege_identifier_id` 0 only, on group and token paths alike, and
+  a non-zero row named `*` (left by an older release) confers nothing.
 - A connection scope may not combine connection 0 (all connections)
   with any other entry, nor name a connection twice
   (`ValidateScopedConnections`, store, HTTP and CLI alike); legacy rows
@@ -492,8 +695,11 @@ moved.
   connection string setting such as `primary_conninfo` as stored when
   `RedactedText` leaves it unchanged, as it leaves one the collector
   redacted, and whole as `********` otherwise, never partly rewritten,
-  and masks the whole of any other credential setting;
-  `query_datastore` keeps `MaskedSetting`, which masks both whole;
+  returns a shell-command setting such as `archive_command` as stored
+  only when it matches `redactedShellCommandPattern` (already in
+  `pgsettings.RedactShellCommand`'s output form) and masks it whole otherwise
+  (#911), and masks the whole of any other credential setting;
+  `query_datastore` keeps `MaskedSetting`, which masks all of them whole;
   changes are detected on the raw values, and `get_timeline_events`
   lists no details). The latest routes and the timeline then run a Go
   `pgsettings.RedactValue` pass (`metrics.RedactProbeRows`,
@@ -645,6 +851,10 @@ moved.
   populated `AdminPermissions` map is correct and deliberate, not a
   contradiction: the token may exercise the permissions it names, but
   cannot pass a gate that would hand it every permission at once.
+  `tools/list` on `/mcp/v1` and `/api/v1/mcp/tools` both use
+  `ListForContext`, as do `resources/list` and
+  `read_resource(list=true)`. `prompts/list` is unfiltered because
+  `prompts/get` has no privilege check; no prompts are registered.
 - Everything on these paths fails closed: an unreadable scope denies
   (and withdraws `IsSuperuser` in the report), and an API-token
   context carrying no token id denies. Session callers carry no token
@@ -1149,6 +1359,53 @@ under the operator, and a failure there is reported as
 Do not report either best-effort event as a missing fail-closed path;
 report any *new* audited mutation that copies the pattern, or a
 federated grant that moves out of its transaction.
+
+## Alert Object Names Hold Client-Controlled Text
+
+Since #985, `alerts.object_name` for the `tls_sessions_below_1_3` and
+`unencrypted_network_sessions` rules carries `usename` and
+`application_name` from the monitored server, which any client can set.
+It is written with bound parameters, rendered only as escaped React
+text, and deliberately left out of notification payloads
+(`buildPayload`) and of the alert context built into LLM prompts.
+The LLM can still read it as a plain column through the `alerts`
+source of `query_datastore`; that is not a new exposure, since
+`application_name` already reaches the LLM through
+`metrics.pg_stat_activity`. Report any change that adds it to
+notification payloads or prompt templates without per-channel
+escaping, control-character removal and a length cap.
+
+## Trusted Proxies Pair the Loopback Addresses
+
+Since #954, `NewIPExtractor` (`server/src/internal/auth/middleware.go`)
+calls `pairLoopbackProxies`: when `http.trusted_proxies` covers one of
+`127.0.0.1` and `::1` but not the other, the other is added as a
+single-host network, so any forwarder on the loopback interface is a
+trusted proxy whichever family it uses. This is deliberate: a same-host
+nginx pointed at `localhost` alternates between the two, which made the
+OIDC state cookie name and the rate-limit key flip between requests.
+Do not report `::1` being trusted when only `127.0.0.1` is configured
+(or the reverse). Report any change that adds anything beyond those two
+host addresses, or that adds one when neither loopback is configured.
+A bare IPv4-mapped entry (`::ffff:a.b.c.d`) parses as that single IPv4
+host, not as `::/32`.
+
+## Alert Analysis Tool Calls Are Pinned
+
+A saved alert analysis is shown to everyone who can see the alert, so
+its tool calls must not reach another connection the analysing user
+can read. `useAlertAnalysis` passes `onlyOfferedTools: true` and
+`prepareToolInput: pinToolConnection(...)` to `runAgenticLoop`
+(`client/src/utils/agenticLoop.ts`): a tool not offered is refused
+without a server call, arguments the tool does not declare are
+dropped, and every `connection_id` and `connection_ids` is set to the
+alert's connection. A declared `database_name` is set to the alert's
+database, or removed when it has none, so `get_schema_info` and
+`test_query` cannot read another database on the same server. It also
+refuses an alert without a positive integer connection id. Report any
+new alert-analysis tool with another connection-identifying argument
+that `pinToolConnection` does not cover, or a caller that drops either
+option.
 
 ## Reporting
 

@@ -25,21 +25,27 @@ import (
 // Server-specific constants
 const (
 	ServerName    = "pgedge-postgres-mcp"
-	ServerVersion = "2.0.0-beta1"
+	ServerVersion = "2.0.0-beta2"
 )
 
 // ProtocolVersion is re-exported from the shared MCP package
 const ProtocolVersion = mcp.ProtocolVersion
 
-// ToolProvider is an interface for listing and executing tools
+// ToolProvider is an interface for listing and executing tools.
+// ListForContext takes the same context as Execute so that tools/list
+// offers only the tools the caller may run; there is deliberately no
+// unfiltered List here.
 type ToolProvider interface {
-	List() []Tool
+	ListForContext(ctx context.Context) []Tool
 	Execute(ctx context.Context, name string, args map[string]any) (ToolResponse, error)
 }
 
-// ResourceProvider is an interface for listing and reading resources
+// ResourceProvider is an interface for listing and reading resources.
+// ListForContext takes the same context as Read so that resources/list
+// offers only the resources the caller may read; there is deliberately
+// no unfiltered List here.
 type ResourceProvider interface {
-	List() []Resource
+	ListForContext(ctx context.Context) []Resource
 	Read(ctx context.Context, uri string) (ResourceContent, error)
 }
 
@@ -178,12 +184,12 @@ func (s *Server) handleInitialize(req JSONRPCRequest) {
 		return
 	}
 
-	// Accept the client's protocol version for compatibility
-	protocolVersion := params.ProtocolVersion
-	if protocolVersion == "" {
-		protocolVersion = ProtocolVersion
-	}
+	sendResponse(req.ID, s.initializeResult(params.ProtocolVersion))
+}
 
+// initializeResult builds the initialize answer shared by both
+// transports, negotiating the protocol version the client requested.
+func (s *Server) initializeResult(requestedVersion string) InitializeResult {
 	capabilities := map[string]any{
 		"tools": map[string]any{},
 	}
@@ -198,20 +204,30 @@ func (s *Server) handleInitialize(req JSONRPCRequest) {
 		capabilities["prompts"] = map[string]any{}
 	}
 
-	result := InitializeResult{
-		ProtocolVersion: protocolVersion,
+	return InitializeResult{
+		ProtocolVersion: mcp.NegotiateProtocolVersion(requestedVersion),
 		Capabilities:    capabilities,
 		ServerInfo: Implementation{
 			Name:    ServerName,
 			Version: ServerVersion,
 		},
 	}
+}
 
-	sendResponse(req.ID, result)
+// listTools returns the tools the caller in ctx may run, never nil, so
+// that an empty list encodes as [] rather than null.
+func (s *Server) listTools(ctx context.Context) []Tool {
+	tools := s.tools.ListForContext(ctx)
+	if tools == nil {
+		return []Tool{}
+	}
+	return tools
 }
 
 func (s *Server) handleToolsList(req JSONRPCRequest) {
-	tools := s.tools.List()
+	// stdio carries no credentials, and handleToolCall runs every call
+	// with a background context, so list under the same one.
+	tools := s.listTools(context.Background())
 
 	result := map[string]any{
 		"tools": tools,
@@ -242,13 +258,25 @@ func (s *Server) handleToolCall(req JSONRPCRequest) {
 	sendResponse(req.ID, response)
 }
 
+// listResources returns the resources the caller in ctx may read, never
+// nil, so that an empty list encodes as [] rather than null.
+func (s *Server) listResources(ctx context.Context) []Resource {
+	resources := s.resources.ListForContext(ctx)
+	if resources == nil {
+		return []Resource{}
+	}
+	return resources
+}
+
 func (s *Server) handleResourcesList(req JSONRPCRequest) {
 	if s.resources == nil {
 		sendError(req.ID, -32601, "Resources not supported", nil)
 		return
 	}
 
-	resources := s.resources.List()
+	// handleResourceRead reads under a background context, so list
+	// under the same one.
+	resources := s.listResources(context.Background())
 
 	result := map[string]any{
 		"resources": resources,

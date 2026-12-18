@@ -12,9 +12,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import {
     useQueryPlan,
+    fetchTextPlan,
     classifyExplainSupport,
     NON_EXPLAINABLE_PLAN_MESSAGE,
     PLANLESS_STATEMENT_MESSAGE,
+    TRUNCATED_PLAN_NOTICE,
 } from '../useQueryPlan';
 
 // ---------------------------------------------------------------------------
@@ -159,10 +161,10 @@ describe('useQueryPlan', () => {
             (b: { query: string }) => b.query,
         );
         expect(queries).toContain(
-            `EXPLAIN SELECT ${testCounter}`,
+            `EXPLAIN /* ai_dba_wb_internal */ SELECT ${testCounter}`,
         );
         expect(queries).toContain(
-            `EXPLAIN (VERBOSE, FORMAT JSON) SELECT ${testCounter}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (VERBOSE, FORMAT JSON) SELECT ${testCounter}`,
         );
     });
 
@@ -194,6 +196,36 @@ describe('useQueryPlan', () => {
 
         await waitFor(() => {
             expect(result.current.textPlan).toBe(planText);
+        });
+    });
+
+    it('marks a text plan the server truncated', async () => {
+        const textResponse = makeQueryResponse(
+            [['Append'], ['  ->  Result']],
+        );
+        const body = await textResponse.json();
+        body.results[0].truncated = true;
+        textResponse.json.mockResolvedValue(body);
+        const jsonResponse = makeQueryResponse(
+            [[JSON.stringify([{ Plan: { 'Node Type': 'Append' } }])]],
+        );
+
+        mockApiFetch
+            .mockResolvedValueOnce(textResponse)
+            .mockResolvedValueOnce(jsonResponse);
+
+        const { result } = renderHook(() =>
+            useQueryPlan(`SELECT ${testCounter}`, 1, 'testdb'),
+        );
+
+        await act(async () => {
+            result.current.fetch();
+        });
+
+        await waitFor(() => {
+            expect(result.current.textPlan).toBe(
+                `Append\n  ->  Result\n${TRUNCATED_PLAN_NOTICE}`,
+            );
         });
     });
 
@@ -429,12 +461,12 @@ describe('useQueryPlan', () => {
         // The JSON query should contain both VERBOSE and
         // GENERIC_PLAN options.
         expect(queries).toContain(
-            `EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`,
         );
 
         // The text query should contain GENERIC_PLAN.
         expect(queries).toContain(
-            `EXPLAIN (GENERIC_PLAN) ${query}`,
+            `EXPLAIN /* ai_dba_wb_internal */ (GENERIC_PLAN) ${query}`,
         );
     });
 
@@ -656,6 +688,90 @@ describe('useQueryPlan', () => {
         expect(
             result.current.jsonPlan?.[0]['Node Type'],
         ).toBe('Result');
+    });
+});
+
+describe('fetchTextPlan', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        testCounter++;
+    });
+
+    it('returns the text plan, using GENERIC_PLAN for parameters', async () => {
+        mockApiFetch.mockResolvedValue(makeQueryResponse([
+            ['Index Scan using customers_pkey on customers'],
+            ['  Index Cond: (id = $1)'],
+        ]));
+
+        const plan = await fetchTextPlan(
+            `SELECT * FROM customers_${testCounter} WHERE id = $1`,
+            1,
+            'testdb',
+        );
+
+        expect(plan).toBe(
+            'Index Scan using customers_pkey on customers\n'
+            + '  Index Cond: (id = $1)',
+        );
+        expect(mockApiFetch).toHaveBeenCalledTimes(1);
+        const body = JSON.parse(mockApiFetch.mock.calls[0][1].body);
+        expect(body.query).toMatch(
+            /^EXPLAIN \/\* ai_dba_wb_internal \*\/ \(GENERIC_PLAN\) SELECT/,
+        );
+        expect(body.database_name).toBe('testdb');
+    });
+
+    it('returns null without a request for a non-explainable statement', async () => {
+        const plan = await fetchTextPlan('VACUUM foo', 1, 'testdb');
+
+        expect(plan).toBeNull();
+        expect(mockApiFetch).not.toHaveBeenCalled();
+    });
+
+    it('returns null when the request fails', async () => {
+        mockApiFetch.mockResolvedValue(makeErrorResponse('boom'));
+
+        const plan = await fetchTextPlan(
+            `SELECT ${testCounter}`, 1, 'testdb',
+        );
+
+        expect(plan).toBeNull();
+    });
+
+    it('returns null for an empty plan', async () => {
+        mockApiFetch.mockResolvedValue(makeQueryResponse([]));
+
+        const plan = await fetchTextPlan(
+            `SELECT ${testCounter}`, 1, 'testdb',
+        );
+
+        expect(plan).toBeNull();
+    });
+
+    it('reuses a text plan cached by useQueryPlan', async () => {
+        const query = `SELECT ${testCounter} FROM cached`;
+        mockApiFetch.mockImplementation(
+            (_url: string, init: { body: string }) => Promise.resolve(
+                JSON.parse(init.body).query.includes('FORMAT JSON')
+                    ? makeQueryResponse([['[{"Plan": {}}]']])
+                    : makeQueryResponse([['Seq Scan on cached']]),
+            ),
+        );
+        const { result } = renderHook(
+            () => useQueryPlan(query, 1, 'testdb'),
+        );
+        act(() => {
+            result.current.fetch();
+        });
+        await waitFor(() => {
+            expect(result.current.textPlan).toBe('Seq Scan on cached');
+        });
+        mockApiFetch.mockClear();
+
+        const plan = await fetchTextPlan(query, 1, 'testdb');
+
+        expect(plan).toBe('Seq Scan on cached');
+        expect(mockApiFetch).not.toHaveBeenCalled();
     });
 });
 

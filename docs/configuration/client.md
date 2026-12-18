@@ -177,24 +177,30 @@ server {
 
     ssl_certificate /etc/ssl/certs/workbench.example.com.crt;
     ssl_certificate_key /etc/ssl/private/workbench.example.com.key;
+    ssl_protocols TLSv1.3;
     add_header Strict-Transport-Security "max-age=31536000" always;
 
     root /opt/ai-workbench/client;
     index index.html;
 
     location /api/ {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
             $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto
             $scheme;
+
+        # Allow maintenance SQL run from Ask Ellie up to four minutes
+        proxy_read_timeout 300s;
     }
 
     location /mcp/ {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
             $proxy_add_x_forwarded_for;
@@ -207,8 +213,9 @@ server {
     }
 
     location = /health {
-        proxy_pass http://localhost:8080;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For
             $proxy_add_x_forwarded_for;
@@ -224,14 +231,22 @@ server {
 
 The first `server` block redirects every plain HTTP request to HTTPS. The
 second block terminates TLS with the certificate and key that you replace with
-your own, and sets the `Strict-Transport-Security` header that the
+your own, accepts TLS 1.3 only, and sets the `Strict-Transport-Security`
+header that the
 [operator checklist](../admin-guide/tls-and-reverse-proxy.md#operator-responsibilities)
-requires.
+requires. To offer hybrid post-quantum key exchange, add the optional
+`ssl_ecdh_curve` line described in the
+[operator responsibilities](../admin-guide/tls-and-reverse-proxy.md#operator-responsibilities)
+section when nginx loads OpenSSL 3.5 or later.
 
 The `/mcp/` location disables proxy buffering and caching because MCP requests
 may use server-sent events or streaming responses. The `/health` location
 proxies health check requests to the server. The `try_files` directive ensures
 that client-side routing works correctly by falling back to `index.html` for
 all unmatched paths.
+
+Each `proxy_pass` line names `127.0.0.1` rather than `localhost`, because
+`localhost` resolves to both `127.0.0.1` and `::1` and Nginx alternates between
+the two; add `127.0.0.1/32` to the server's `http.trusted_proxies` list.
 
 

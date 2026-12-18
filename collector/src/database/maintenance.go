@@ -14,6 +14,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -28,9 +30,9 @@ const PartitionRetentionTask = "partition_retention"
 // freshly migrated datastore.
 func GetMaintenanceRun(ctx context.Context, conn *pgxpool.Conn, task string) (time.Time, bool, error) {
 	var lastRun time.Time
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT last_run_at FROM maintenance_runs WHERE task = $1
-    `, task).Scan(&lastRun)
+    `), task).Scan(&lastRun)
 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, false, nil
@@ -48,11 +50,11 @@ func GetMaintenanceRun(ctx context.Context, conn *pgxpool.Conn, task string) (ti
 // collector's process uptime, so a restart resumes the existing cycle
 // instead of starting a fresh one.
 func RecordMaintenanceRun(ctx context.Context, conn *pgxpool.Conn, task string, at time.Time) error {
-	_, err := conn.Exec(ctx, `
+	_, err := conn.Exec(ctx, sqlmarker.Tag(`
         INSERT INTO maintenance_runs (task, last_run_at)
         VALUES ($1, $2)
         ON CONFLICT (task) DO UPDATE SET last_run_at = EXCLUDED.last_run_at
-    `, task, at.UTC())
+    `), task, at.UTC())
 
 	return err
 }

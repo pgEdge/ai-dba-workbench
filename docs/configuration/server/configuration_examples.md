@@ -72,7 +72,7 @@ database:
   pool_max_conns: 20
   pool_min_conns: 0
   pool_max_conn_idle_time: "30m"
-  statement_timeout: "30s"
+  # statement_timeout: "30s"
 
 #=====================================================
 # EMBEDDING GENERATION
@@ -97,11 +97,11 @@ llm:
   # gemini_api_key_file: "~/.gemini-api-key"
   ollama_url: "http://localhost:11434"
   max_tokens: 4096
-  temperature: 0.7
+  # temperature: 0.7
   max_iterations: 50
   compact_tool_descriptions: "auto"
   # reasoning_effort: "medium"
-  # prompt_caching: "auto"
+  # prompt_caching: "auto"   # Default; "off" disables caching
   # extra_body: {}
 
 #=====================================================

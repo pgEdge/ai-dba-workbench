@@ -35,7 +35,7 @@ import type { SparklinePoint } from '../types';
  */
 const CANVAS_WIDTH = 275;
 
-vi.mock('echarts-for-react/esm/core', () => ({
+vi.mock('echarts-for-react/lib/core', () => ({
     default: ({ option, style }: {
         option: Record<string, unknown>;
         style?: { height?: number | string };

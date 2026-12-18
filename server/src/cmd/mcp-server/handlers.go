@@ -19,7 +19,6 @@ import (
 	"os"
 	"time"
 
-	pgllm "github.com/pgEdge/pgedge-go-llm-lib/llm"
 	"github.com/pgedge/ai-workbench/server/internal/api"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/compactor"
@@ -56,6 +55,19 @@ func registerDatastoreHandler(mux *http.ServeMux, handler routeRegistrar, authWr
 // audited.
 var denialRecorderWired func(handler any)
 
+// compactDescriptionSource supplies the tool-name to compact-description
+// map the LLM proxy needs, without exposing the unfiltered tool catalog.
+type compactDescriptionSource interface {
+	CompactDescriptions() map[string]string
+}
+
+// handlerToolProvider is what the HTTP handlers need from the tool provider:
+// the RBAC-filtered REST bridge plus the compact descriptions.
+type handlerToolProvider interface {
+	api.ContextAwareToolProvider
+	compactDescriptionSource
+}
+
 // HandlerDependencies holds all dependencies needed for HTTP handlers
 type HandlerDependencies struct {
 	AuthStore    *auth.AuthStore
@@ -66,7 +78,7 @@ type HandlerDependencies struct {
 	Config       *config.Config
 	OverviewGen  *overview.Generator
 	OverviewHub  *overview.Hub
-	ToolProvider api.ContextAwareToolProvider
+	ToolProvider handlerToolProvider
 	AIEnabled    bool
 
 	// OIDCProvider is the discovered identity provider, or nil when
@@ -604,9 +616,9 @@ func handleCapabilities(aiEnabled bool, maxIterations int,
 
 // newLLMProxyConfig builds the llmproxy configuration shared by the chat
 // proxy, the AI overview generator and the server info analysis from the
-// operator's llm settings. Temperature is always resolved through
+// operator's llm settings. Temperature is resolved through
 // LLMConfig.Temperature so that an explicit 0 reaches the provider and an
-// unset value falls back to the default. Callers add any path-specific
+// unset value is omitted from requests. Callers add any path-specific
 // fields, such as the memory and auth stores, to the returned value.
 func newLLMProxyConfig(llm *config.LLMConfig) *llmproxy.Config {
 	return &llmproxy.Config{
@@ -620,7 +632,7 @@ func newLLMProxyConfig(llm *config.LLMConfig) *llmproxy.Config {
 		GeminiBaseURL:          llm.GeminiBaseURL,
 		OllamaURL:              llm.OllamaURL,
 		MaxTokens:              llm.MaxTokens,
-		Temperature:            pgllm.Float(llm.Temperature()),
+		Temperature:            llm.Temperature(),
 		UseCompactDescriptions: llm.UseCompactDescriptions(),
 		LLMConfig:              llm,
 		RequestSettings:        llm.RequestSettings,
@@ -645,18 +657,13 @@ func overviewRateLimits(cfg *config.Config) overview.RateLimits {
 // setupLLMHandlers configures LLM proxy endpoints by mounting the
 // library LLM proxy handler under /api/v1/llm. Returns an error if the
 // proxy handler cannot be constructed.
-func setupLLMHandlers(mux *http.ServeMux, cfg *config.Config, toolProvider api.ContextAwareToolProvider, memoryStore *memory.Store, authStore *auth.AuthStore) error {
-	// Build a compact description lookup map from registered tools.
+func setupLLMHandlers(mux *http.ServeMux, cfg *config.Config, descSource compactDescriptionSource, memoryStore *memory.Store, authStore *auth.AuthStore) error {
 	// The web client sends tools without CompactDescription populated,
 	// so the proxy's TransformRequest hook looks them up server-side and
 	// applies them before dispatch.
 	compactDescs := make(map[string]string)
-	if toolProvider != nil {
-		for _, t := range toolProvider.List() {
-			if t.CompactDescription != "" {
-				compactDescs[t.Name] = t.CompactDescription
-			}
-		}
+	if descSource != nil {
+		compactDescs = descSource.CompactDescriptions()
 	}
 
 	// Create LLM proxy configuration

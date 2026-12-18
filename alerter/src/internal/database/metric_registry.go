@@ -10,6 +10,7 @@
 package database
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/pgedge/ai-workbench/pkg/anomaly"
@@ -22,6 +23,7 @@ const (
 	scanBasic        scanType = iota // (connection_id, value, collected_at)
 	scanWithDB                       // (connection_id, db_name, value, collected_at)
 	scanWithDBObject                 // (connection_id, db_name, object_name, value, collected_at)
+	scanWithObject                   // (connection_id, object_name, value, collected_at); NULL database, nullable object_name
 )
 
 // historicalScanType identifies how to scan historical metric query
@@ -105,6 +107,16 @@ type metricQueryConfig struct {
 	// cleaner quiet exactly where ordinary collection starts emptying
 	// the query. See GitHub issue #407.
 	absenceWindow time.Duration
+
+	// refreshObjectName tells the threshold engine to rewrite an open
+	// alert's object_name with each new violating value. Most object
+	// names identify the thing the alert is about, and the alert keeps
+	// the one it was raised with. The pg_stat_connection_security
+	// session counts (GitHub issue #985) instead put a summary of the
+	// offending sessions in object_name, one row per connection, and
+	// that summary goes stale as sessions come and go whilst the alert
+	// stays open, so those entries set this.
+	refreshObjectName bool
 }
 
 // cpuBusyPercentExpr and pseudoFilesystemExclusion are the SQL
@@ -121,6 +133,361 @@ const (
 // LSNs rather than by casting them to pg_lsn, which DuckDB does not have
 // (GitHub issue #755).
 var replicationLagBytesExpr = anomaly.ReplicationLagBytesExpr
+
+// pgSettingsTLSSQL is the common head of the three pg_settings.tls_*
+// latest queries (GitHub issue #950). It leaves a relation named tls
+// holding one row per connection with a pg_settings snapshot, pivoted
+// from that connection's newest snapshot, with these columns:
+//
+//   - ssl_on: whether ssl is on.
+//   - version_num: server_version_num as an integer, or NULL when the
+//     setting is missing or not a plain run of at most nine digits, so
+//     that a malformed value can never fail the cast; NULL makes every
+//     version comparison false, and the flags then report 0.
+//   - groups_known: whether the snapshot holds an ssl_groups row.
+//     ssl_groups and ssl_min_protocol_version are superuser-only
+//     settings, so a monitoring role without pg_read_all_settings (which
+//     pg_monitor includes) sees no row for either, whilst ssl and
+//     server_version_num stay visible. A missing row means the value is
+//     unknown, not misconfigured, and the flags that read it report 0.
+//   - hybrid_group: whether ssl_groups leaves X25519MLKEM768,
+//     SecP256r1MLKEM768 or SecP384r1MLKEM1024 in the server's group
+//     list. PostgreSQL 18 passes ssl_groups unchanged to
+//     SSL_CTX_set1_groups_list (initialize_ecdh in
+//     src/backend/libpq/be-secure-openssl.c), and OpenSSL 3.5's gid_cb
+//     (ssl/t1_lib.c) applies the tokens in order: a group is appended
+//     unless already listed, a '-' token removes the group if it is
+//     listed so far and is otherwise ignored, and a later token adds a
+//     removed group back. A group is therefore in the final list exactly
+//     when its last addition comes after its last removal, which is how
+//     each group is judged here. The value is lower-cased and stripped
+//     of spaces and of the '*' (send a key share) prefix, and its '/'
+//     tuple separators become ':' like the group separators, since a
+//     removal applies across tuples; a '?' on a removal is dropped,
+//     since OpenSSL ignores the removal of a group it does not know
+//     either way. Each group is matched as a whole ':'-delimited token.
+//     The string is reversed, so that strpos finds the last occurrence
+//     of each token: 'g' becomes ':g:' and its removal ':-g:', and the
+//     smaller strpos in the reversed string is the later token.
+//     A group with OpenSSL's '?' prefix (ignore if no implementation,
+//     added in OpenSSL 3.3) keeps it, and so is neither an addition nor
+//     a removal: OpenSSL 3.3 and 3.4, which have no built-in ML-KEM,
+//     silently drop an optional hybrid group and leave only classical
+//     key exchange. The collector records nothing that shows the
+//     server's OpenSSL version or the group negotiated, so an optional
+//     hybrid group is unconfirmed and the flag still reports it. A group
+//     listed without '?' is confirmed, because OpenSSL rejects an
+//     unknown one. A DEFAULT token is an addition of X25519MLKEM768: the
+//     DEFAULT pseudo-group, like tuples and the '*', '/' and '-' syntax,
+//     arrived in OpenSSL 3.5, and older OpenSSL rejects it; gid_cb
+//     expands it to TLS_DEFAULT_GROUP_LIST, whose only hybrid group in
+//     OpenSSL 3.5.0 and 3.6.0 is X25519MLKEM768, so a later
+//     -X25519MLKEM768 leaves no hybrid group, whilst an earlier one is
+//     undone. gid_cb rejects '?DEFAULT' and '-DEFAULT' as syntax errors,
+//     so neither token counts; OpenSSL 3.3 and 3.4 would ignore the
+//     former.
+//   - min_protocol_known: whether the snapshot holds an
+//     ssl_min_protocol_version row (see groups_known). An empty value
+//     that is present still counts as below TLSv1.3.
+//   - min_protocol_13: whether ssl_min_protocol_version is TLSv1.3.
+//   - collected_at: the sample time, described below.
+//
+// The pg_settings probe is change-tracked and writes a snapshot only
+// when a setting changes, so the newest snapshot is read with no time
+// cutoff, as for pg_settings.max_connections. Its collected_at would
+// then never advance on a stable server, and the threshold engine,
+// which counts distinct sample times towards trigger_count and
+// clear_count (GitHub issue #614), could neither raise nor clear an
+// alert on these flags under the default counts. Each run of the probe
+// that finds nothing changed re-confirms the snapshot, and records that
+// run in probe_availability.last_collected, so the sample time is the
+// later of the two; a connection with no probe_availability row falls
+// back to the snapshot's own time. The comparison is written as a CASE
+// rather than GREATEST so that a NULL last_collected gives the same
+// answer on PostgreSQL and on a ColdFront datastore's DuckDB.
+//
+// Every function used (lower, replace, reverse, strpos, ltrim with a
+// character set, length) exists in both PostgreSQL and DuckDB, and the
+// probe_availability join is to an ordinary table, which DuckDB reads
+// through its postgres scanner (GitHub issue #755).
+const pgSettingsTLSSQL = `
+			WITH latest AS (
+				SELECT connection_id, MAX(collected_at) as collected_at
+				FROM metrics.pg_settings
+				GROUP BY connection_id
+			),
+			snap AS (
+				SELECT s.connection_id, l.collected_at,
+				       MAX(CASE WHEN s.name = 'ssl'
+				                THEN lower(s.setting) END) as ssl,
+				       MAX(CASE WHEN s.name = 'ssl_groups'
+				                THEN reverse(':' || replace(replace(replace(replace(replace(
+				                         lower(s.setting), ' ', ''), '*', ''),
+				                         '?-', '-'), '-?', '-'), '/', ':') || ':')
+				           END) as rgroups,
+				       MAX(CASE WHEN s.name = 'ssl_min_protocol_version'
+				                THEN lower(s.setting) END) as min_protocol,
+				       MAX(CASE WHEN s.name = 'server_version_num'
+				                 AND length(s.setting) BETWEEN 1 AND 9
+				                 AND ltrim(s.setting, '0123456789') = ''
+				                THEN CAST(s.setting AS integer) END) as version_num
+				FROM metrics.pg_settings s
+				JOIN latest l
+				  ON l.connection_id = s.connection_id
+				 AND l.collected_at = s.collected_at
+				WHERE s.name IN ('ssl', 'ssl_groups',
+				                 'ssl_min_protocol_version', 'server_version_num')
+				GROUP BY s.connection_id, l.collected_at
+			),
+			pos AS (
+				SELECT snap.*,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':x25519mlkem768:')) as add_x25519,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':default:')) as add_default,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':-x25519mlkem768:')) as del_x25519,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':secp256r1mlkem768:')) as add_p256,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':-secp256r1mlkem768:')) as del_p256,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':secp384r1mlkem1024:')) as add_p384,
+				       strpos(COALESCE(snap.rgroups, ''), reverse(':-secp384r1mlkem1024:')) as del_p384
+				FROM snap
+			),
+			tls AS (
+				SELECT snap.connection_id,
+				       COALESCE(snap.ssl = 'on', FALSE) as ssl_on,
+				       snap.version_num,
+				       snap.rgroups IS NOT NULL as groups_known,
+				       ((snap.add_x25519 > 0
+				         AND (snap.del_x25519 = 0 OR snap.add_x25519 < snap.del_x25519))
+				        OR (snap.add_default > 0
+				            AND (snap.del_x25519 = 0 OR snap.add_default < snap.del_x25519))
+				        OR (snap.add_p256 > 0
+				            AND (snap.del_p256 = 0 OR snap.add_p256 < snap.del_p256))
+				        OR (snap.add_p384 > 0
+				            AND (snap.del_p384 = 0 OR snap.add_p384 < snap.del_p384)))
+				           as hybrid_group,
+				       snap.min_protocol IS NOT NULL as min_protocol_known,
+				       COALESCE(snap.min_protocol = 'tlsv1.3', FALSE) as min_protocol_13,
+				       CASE WHEN pa.last_collected > snap.collected_at
+				            THEN pa.last_collected
+				            ELSE snap.collected_at END as collected_at
+				FROM pos snap
+				LEFT JOIN probe_availability pa
+				  ON pa.connection_id = snap.connection_id
+				 AND pa.probe_name = 'pg_settings'
+				 AND pa.database_name = ''
+			)`
+
+// connectionSecurityWindow is the collected_at cutoff of the
+// pg_stat_connection_security session counts (GitHub issue #985), for
+// both the security snapshots and the pg_stat_activity samples matched
+// to them, since only an activity sample taken at or after a snapshot is
+// used. The security probe runs every 300 seconds, so the window holds
+// three snapshots and survives one or two late collections, as for the
+// other 300 second probes above; once the probe stops for longer, or the
+// pg_stat_activity probe does, the connection drops out of the result
+// and its alert stays open for the metric_staleness rule to explain.
+const connectionSecurityWindow = "15 minutes"
+
+// connectionSecurityMaxIdentities is how many session identities the
+// pg_stat_connection_security session counts name in an alert's
+// object_name before counting the rest as "+N more".
+const connectionSecurityMaxIdentities = 5
+
+// tlsBelow13Predicate matches a security row for a session that
+// negotiated TLS 1.2 or older. The versions are listed explicitly rather
+// than written as ssl_version <> 'TLSv1.3', so that a future TLSv1.4
+// session is not reported. pg_stat_ssl.version holds the OpenSSL
+// protocol name, and these are every name older than TLSv1.3 that it can
+// report.
+const tlsBelow13Predicate = `ssl = TRUE
+			  AND ssl_version IN ('SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1', 'TLSv1.2')`
+
+// unencryptedNetworkPredicate matches a security row for a network
+// session that could have used TLS but is not encrypted at all: a client
+// backend or WAL sender, confirmed by its pg_stat_activity row, with a
+// client address that is neither NULL (a Unix-domain socket, which
+// cannot use SSL) nor loopback, and with neither SSL nor GSSAPI
+// encryption. Background processes appear in pg_stat_ssl with ssl false,
+// and a row with no matching pg_stat_activity row cannot be confirmed as
+// a network client, so neither counts. The loopback test reads the bare
+// address (see sessions in connectionSecuritySQL) and covers 127.0.0.0/8,
+// ::1 and 127.0.0.0/8 mapped into IPv6.
+const unencryptedNetworkPredicate = `ssl = FALSE
+			  AND COALESCE(gss_encrypted, FALSE) = FALSE
+			  AND matched
+			  AND backend_type IN ('client backend', 'walsender')
+			  AND client_addr IS NOT NULL
+			  AND client_addr <> ''
+			  AND client_addr NOT LIKE '127.%'
+			  AND client_addr <> '::1'
+			  AND lower(client_addr) NOT LIKE '::ffff:127.%'`
+
+// sessionIdentityExpr names a session in an alert's object_name:
+// "user@address (application)", prefixed "replication " for a WAL sender,
+// or "pid N" when no pg_stat_activity row matched.
+const sessionIdentityExpr = `CASE WHEN NOT matched
+			            THEN 'pid ' || CAST(pid AS text)
+			            ELSE CASE WHEN backend_type = 'walsender'
+			                      THEN 'replication ' ELSE '' END
+			                 || COALESCE(NULLIF(usename, ''), '?') || '@'
+			                 || COALESCE(NULLIF(client_addr, ''), 'local')
+			                 || CASE WHEN COALESCE(application_name, '') <> ''
+			                         THEN ' (' || application_name || ')'
+			                         ELSE '' END
+			       END`
+
+// connectionSecuritySQL builds the latest query of a
+// pg_stat_connection_security session count (GitHub issue #985). For
+// each connection it evaluates one security snapshot inside
+// connectionSecurityWindow, the newest one taken no later than the
+// connection's newest pg_stat_activity sample: value is the number of
+// sessions in that snapshot that match predicate, object_name a summary
+// of their distinct identities (NULL when there are none), and
+// collected_at the snapshot's time. A clean connection therefore reports
+// 0, and an alert on it clears through the ordinary threshold path, so
+// clearWhenAbsent stays false.
+//
+// The security probe records pg_stat_ssl and pg_stat_gssapi by pid but
+// no user, application or address, so each row is matched to the
+// pg_stat_activity row of the same connection and pid. The two probes
+// run on different schedules (60 and 300 seconds), so the snapshots
+// never share a time. An activity row only matches when it was collected
+// at or after the security snapshot and its backend_start is no later
+// than the snapshot: a backend seen after the snapshot that had already
+// started by then is the one that held the pid at the snapshot. A row
+// collected before the snapshot proves nothing, since that backend may
+// have exited and another reused its pid before the snapshot. Among the
+// matching rows the earliest wins.
+//
+// The newest snapshot usually has no later activity sample for up to a
+// minute after it lands, so it is passed over until one arrives, rather
+// than evaluated with every session unmatched, which would report 0
+// unencrypted sessions and clear a true alert. A connection whose
+// snapshots all postdate its newest activity sample in the window (the
+// pg_stat_activity probe has stopped) emits no row: the open alert
+// neither clears nor is raised afresh, and metric_staleness reports the
+// stopped probe. Nothing here uses abs(), EXTRACT, host() or a cast to
+// inet, so the query runs unchanged on PostgreSQL and on a ColdFront
+// datastore's DuckDB (GitHub issue #755).
+//
+// identity is the expression naming one offending session; the summary
+// lists up to connectionSecurityMaxIdentities distinct identities in
+// sorted order, then ", +N more", pivoted with MAX(CASE ...) rather than
+// an ordered string_agg so that the result is the same on both engines.
+func connectionSecuritySQL(predicate, identity string) string {
+	pivot, summary := connectionSecuritySummaryColumns()
+	return fmt.Sprintf(connectionSecuritySQLTemplate,
+		connectionSecurityWindow, identity, predicate, pivot, summary,
+		connectionSecurityMaxIdentities)
+}
+
+// connectionSecuritySummaryColumns returns the summary CTE's pivot
+// columns, i1 to iN for N = connectionSecurityMaxIdentities, and the
+// expression joining them into the object_name list.
+func connectionSecuritySummaryColumns() (pivot, summary string) {
+	summary = "s.i1"
+	for i := 1; i <= connectionSecurityMaxIdentities; i++ {
+		pivot += fmt.Sprintf(`
+				       MAX(CASE WHEN rn = %d THEN identity END) AS i%d,`, i, i)
+		if i > 1 {
+			summary += fmt.Sprintf(` || COALESCE(', ' || s.i%d, '')`, i)
+		}
+	}
+	return pivot, summary
+}
+
+// connectionSecuritySQLTemplate is the query connectionSecuritySQL
+// formats. Its arguments are, in order: the window, the identity
+// expression, the predicate, the pivot columns, the summary expression
+// and connectionSecurityMaxIdentities.
+const connectionSecuritySQLTemplate = `
+			WITH act_latest AS (
+				SELECT connection_id, MAX(collected_at) AS collected_at
+				FROM metrics.pg_stat_activity
+				WHERE collected_at > NOW() - INTERVAL '%[1]s'
+				GROUP BY connection_id
+			),
+			latest AS (
+				SELECT s.connection_id, MAX(s.collected_at) AS collected_at
+				FROM metrics.pg_stat_connection_security s
+				JOIN act_latest al
+				  ON al.connection_id = s.connection_id
+				 AND s.collected_at <= al.collected_at
+				WHERE s.collected_at > NOW() - INTERVAL '%[1]s'
+				GROUP BY s.connection_id
+			),
+			sec AS (
+				SELECT s.connection_id, s.pid, s.ssl, s.ssl_version,
+				       s.gss_encrypted, l.collected_at
+				FROM metrics.pg_stat_connection_security s
+				JOIN latest l
+				  ON l.connection_id = s.connection_id
+				 AND l.collected_at = s.collected_at
+				WHERE s.collected_at > NOW() - INTERVAL '%[1]s'
+			),
+			act AS (
+				SELECT sec.connection_id, sec.pid, a.usename,
+				       a.application_name, a.backend_type,
+				       split_part(a.client_addr::text, '/', 1) AS client_addr,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY sec.connection_id, sec.pid
+				           ORDER BY a.collected_at
+				       ) AS rn
+				FROM sec
+				JOIN metrics.pg_stat_activity a
+				  ON a.connection_id = sec.connection_id
+				 AND a.pid = sec.pid
+				 AND a.collected_at >= sec.collected_at
+				 AND a.backend_start <= sec.collected_at
+				WHERE a.collected_at > NOW() - INTERVAL '%[1]s'
+			),
+			sessions AS (
+				SELECT sec.connection_id, sec.pid, sec.ssl, sec.ssl_version,
+				       sec.gss_encrypted, act.usename, act.application_name,
+				       act.backend_type, act.client_addr,
+				       act.pid IS NOT NULL AS matched
+				FROM sec
+				LEFT JOIN act
+				  ON act.connection_id = sec.connection_id
+				 AND act.pid = sec.pid
+				 AND act.rn = 1
+			),
+			offending AS (
+				SELECT connection_id, pid,
+				       %[2]s AS identity
+				FROM sessions
+				WHERE %[3]s
+			),
+			counts AS (
+				SELECT connection_id, COUNT(*) AS sessions
+				FROM offending
+				GROUP BY connection_id
+			),
+			ranked AS (
+				SELECT connection_id, identity,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY connection_id ORDER BY identity
+				       ) AS rn
+				FROM (SELECT DISTINCT connection_id, identity FROM offending) d
+			),
+			summary AS (
+				SELECT connection_id,%[4]s
+				       COUNT(*) AS identities
+				FROM ranked
+				GROUP BY connection_id
+			)
+			SELECT l.connection_id,
+			       CASE WHEN s.i1 IS NULL THEN NULL
+			            ELSE %[5]s
+			                 || CASE WHEN s.identities > %[6]d
+			                         THEN ', +' || CAST(s.identities - %[6]d AS text) || ' more'
+			                         ELSE '' END
+			       END AS object_name,
+			       COALESCE(c.sessions, 0)::float AS value,
+			       l.collected_at
+			FROM latest l
+			LEFT JOIN counts c ON c.connection_id = l.connection_id
+			LEFT JOIN summary s ON s.connection_id = l.connection_id
+		`
 
 // metricRegistry maps metric names to their query configurations.
 // Each entry contains the SQL for the latest query and the scan type that
@@ -151,6 +518,107 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 			ORDER BY connection_id, collected_at DESC
 		`,
 		scan: scanBasic,
+	},
+
+	// The three TLS flags below follow NSA's December 2026 post-quantum
+	// guidance (TLS 1.3 with hybrid post-quantum key exchange such as
+	// X25519MLKEM768); see GitHub issue #950 and pgSettingsTLSSQL. Each
+	// reports 1 whilst its condition holds and 0 otherwise, for every
+	// connection with a pg_settings snapshot, so the seeded "== 1" rules
+	// clear through the ordinary threshold path once the configuration
+	// is fixed, and clearWhenAbsent stays false. Like max_connections
+	// they read the newest snapshot with no freshness cutoff and are
+	// threshold-only, with no historical query. All three report 0 when
+	// ssl is not on: hardening TLS is moot on a server without it.
+
+	// pg_settings.tls_hybrid_kex_missing is 1 for a PostgreSQL 18 or
+	// later server whose ssl_groups names none of the hybrid groups, and
+	// 0 when the monitoring role cannot see ssl_groups.
+	"pg_settings.tls_hybrid_kex_missing": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND groups_known
+			                  AND version_num >= 180000
+			                  AND NOT hybrid_group
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
+		`,
+		scan: scanBasic,
+	},
+
+	// pg_settings.tls_min_protocol_below_13 is 1 when
+	// ssl_min_protocol_version is anything but TLSv1.3, including an
+	// empty value, which the server treats as allowing older versions,
+	// and 0 when the monitoring role cannot see the setting.
+	"pg_settings.tls_min_protocol_below_13": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND min_protocol_known
+			                  AND NOT min_protocol_13
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
+		`,
+		scan: scanBasic,
+	},
+
+	// pg_settings.tls_hybrid_kex_needs_upgrade is 1 for PostgreSQL 17 and
+	// earlier, which have no ssl_groups setting able to select a hybrid
+	// group, so the only remedy is an upgrade to PostgreSQL 18.
+	"pg_settings.tls_hybrid_kex_needs_upgrade": {
+		probeName: "pg_settings",
+		latestSQL: pgSettingsTLSSQL + `
+			SELECT connection_id,
+			       (CASE WHEN ssl_on AND version_num < 180000
+			             THEN 1 ELSE 0 END)::float as value,
+			       collected_at
+			FROM tls
+		`,
+		scan: scanBasic,
+	},
+
+	// The two pg_stat_connection_security session counts report what
+	// sessions have actually negotiated, alongside the pg_settings.tls_*
+	// flags above, which report what the server is configured to allow
+	// (GitHub issue #985). They read the newest security snapshot through
+	// connectionSecuritySQL, emit a row, 0 when clean, for every
+	// connection with a fresh snapshot, and put the offending sessions in
+	// object_name, which refreshObjectName keeps current on an open
+	// alert. Neither has a historical query: each is a presence count
+	// for a threshold rule, not a series to baseline.
+	//
+	// PostgreSQL does not report the key-exchange group a session
+	// negotiated: pg_stat_ssl has only the protocol version, cipher and
+	// key bits, and a TLS 1.3 cipher suite says nothing about key
+	// exchange. A TLS 1.3 session therefore cannot be confirmed as
+	// hybrid post-quantum from the server, and is counted by neither
+	// metric.
+
+	// pg_stat_connection_security.tls_below_13_count counts sessions
+	// using TLS 1.2 or older (tlsBelow13Predicate), which certainly use
+	// classical key exchange, since hybrid post-quantum groups exist only
+	// in TLS 1.3. Every such session counts, including one with no
+	// matching pg_stat_activity row, since ssl is only ever true for a
+	// client connection; that one is named by pid alone.
+	"pg_stat_connection_security.tls_below_13_count": {
+		probeName: "pg_stat_connection_security",
+		latestSQL: connectionSecuritySQL(tlsBelow13Predicate,
+			sessionIdentityExpr+" || ' via ' || ssl_version"),
+		scan:              scanWithObject,
+		refreshObjectName: true,
+	},
+
+	// pg_stat_connection_security.unencrypted_network_count counts
+	// network sessions that use neither SSL nor GSSAPI encryption
+	// (unencryptedNetworkPredicate).
+	"pg_stat_connection_security.unencrypted_network_count": {
+		probeName:         "pg_stat_connection_security",
+		latestSQL:         connectionSecuritySQL(unencryptedNetworkPredicate, sessionIdentityExpr),
+		scan:              scanWithObject,
+		refreshObjectName: true,
 	},
 
 	// Neither query requires a pg_settings row written within the last
@@ -1131,10 +1599,11 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 	// and the alert cleared only on a manual stats reset or eviction.
 	//
 	// The metric is server-wide because pg_stat_statements is. The view
-	// reads one shared hash table for the whole cluster, so the collector
-	// stores the same counters once for every database it probes that has
-	// the extension installed, differing only in the database_name it
-	// connected through; the statement's own database is its dbid. The
+	// reads one shared hash table for the whole cluster, so collectors
+	// before GitHub issue #762 stored the same counters once for every
+	// database they probed that has the extension installed, differing
+	// only in the database_name they connected through, and such rows
+	// stay in retention; the statement's own database is its dbid. The
 	// count used to be grouped by that probing name, so every such
 	// database reported the cluster's figure and an alert on it fired
 	// once per database. The probe cannot simply filter on its own dbid

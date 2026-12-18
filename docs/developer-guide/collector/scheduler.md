@@ -532,6 +532,71 @@ connection name and error message. The probe is
 skipped for that connection and retries on the next
 interval.
 
+The scheduler stores only the fixed message
+`unable to connect to the database server`
+(`database.StoredConnectionError`) in the
+`connections.connection_error` column, never the
+pgx error. The server returns that column through
+the cluster and topology views, and the alerter
+copies it into connection alerts; pgx's error names
+the dialled address and tells a refused connection
+from a timeout, a TLS failure or a failed password,
+so storing it would let any user who can save a
+connection probe the network from the collector.
+
+The same message is stored when a probe's
+`pool.monitored_max_wait_seconds` deadline expires
+before the probe connects. A probe that connected
+and then ran out of time records a failed
+availability row instead, and a probe that timed
+out waiting for one of the connection's
+`max_connections_per_server` slots is logged and
+skipped, because the server is busy rather than
+unreachable. Recording or clearing the error leaves
+`connections.updated_at` unchanged.
+
+The scheduler writes a connect failure no sooner
+than sixteen seconds after the probe started: the
+five seconds of `database.MonitoredLookupTimeout`,
+which bounds the host name lookup, the ten seconds
+of `database.MonitoredConnectTimeout`, which is also
+the collector's `connect_timeout`, and a one-second
+margin (`failedConnectMargin`) for the probe's setup
+before it dials. A refused
+port and a filtered port are therefore stored at
+the same point, and polling the column cannot tell
+them apart. The
+probe does not wait for that point itself: it
+releases its concurrency slots at once and leaves
+the write to a timer, so an unreachable server does
+not hold up probes on other connections. Each
+connection has at most one write waiting; a later
+probe that connects cancels it, and stopping the
+scheduler drops it.
+
+The lookup bound and the timeout together bound
+every failed connect. The driver resolves the host
+name before `connect_timeout` starts, so without
+its own bound a slow DNS answer would delay a
+filtered port's failure but not a refused one's,
+and the stored error would appear later for the
+filtered port; the collector therefore abandons a
+lookup after `MonitoredLookupTimeout` and fails the
+connect. The timeout covers the dialling because
+the collector dials one address per connection. The
+driver applies `connect_timeout` to each address a
+host name resolves to, so the collector keeps only
+the first permitted address; a host whose first
+address does not answer needs its `hostaddr` set to
+the address to use. The driver also looks the name
+up again for each attempt a connect makes, and the
+default `sslmode` of `prefer` makes two (one with
+TLS, one without), so the collector resolves the
+name once per connect and gives every attempt that
+address; otherwise a name whose records rotate could
+send the two attempts to different addresses, each
+with its own timeout.
+
 ### Execution Errors
 
 The scheduler logs execution errors with the probe

@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "AI DBA Workbench API",
-    "version": "2.0.0-beta1",
+    "version": "2.0.0-beta2",
     "description": "REST API for AI DBA Workbench - PostgreSQL monitoring and AI-assisted database administration"
   },
   "servers": [
@@ -1051,11 +1051,21 @@
     },
     "/alerts/counts": {
       "get": {
-        "summary": "Get alert counts by server",
-        "description": "Returns counts of active alerts grouped by server, with system alerts counted separately",
+        "summary": "Get alert counts by server and severity",
+        "description": "Returns counts of active alerts grouped by server and by severity from one snapshot, with system alerts counted separately. With connection_ids, the counts cover only those of the listed connections the caller may see, and system alerts are left out",
         "operationId": "getAlertCounts",
         "tags": [
           "Alerts"
+        ],
+        "parameters": [
+          {
+            "name": "connection_ids",
+            "in": "query",
+            "description": "Count only these connection IDs (comma-separated), intersected with the connections the caller may see; invalid entries are ignored, and system alerts are excluded",
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
@@ -6425,7 +6435,7 @@
     "/metrics/database-summaries": {
       "get": {
         "summary": "Get database summaries",
-        "description": "Returns per-database summaries for a connection",
+        "description": "Returns per-database summaries for a connection, ordered by database name",
         "operationId": "getDatabaseSummaries",
         "tags": [
           "Metrics"
@@ -6527,7 +6537,7 @@
     "/metrics/latest": {
       "get": {
         "summary": "Get latest probe snapshot",
-        "description": "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
+        "description": "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), an archive or recovery command such as archive_command is returned as stored only when it is already in the redacted form the collector stores, keeping its program name, other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
         "operationId": "getLatestSnapshot",
         "tags": [
           "Metrics"
@@ -6857,9 +6867,17 @@
           {
             "name": "statement_database_name",
             "in": "query",
-            "description": "pg_stat_statements only, with exactly one connection: keep the rows of statements that ran in this database. database_name on that probe names the database the statistics were collected through, which carries every database's statements, so this is the filter that matches a Top Queries row. A statement whose database ID no longer resolves to a name is attributed to the database it was collected through, as Top Queries does",
+            "description": "pg_stat_statements only, with exactly one connection: keep the rows of statements that ran in this database. The collector stores the statement's own database in database_name, but rows from earlier collectors name the database the statistics were collected through, which carries every database's statements, so this is the filter that matches a Top Queries row. A statement whose database ID no longer resolves to a name is attributed to the database it was collected through, as Top Queries does. Omit database_name with it: the database the statistics are collected through can change between collections, and each reading is counted once whichever database it was collected through",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "exclude_system_schemas",
+            "in": "query",
+            "description": "Exclude pg_catalog, information_schema and pg_toast* schemas, as pg_stat_user_tables does and as on /metrics/latest. Only for a probe with a schemaname column; any other probe is rejected with 400",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -6888,7 +6906,7 @@
           {
             "name": "metrics",
             "in": "query",
-            "description": "Comma-separated metric names. A name may be a raw probe column; a cumulative counter column suffixed with _per_sec for its per-second rate or _delta for its per-bucket increase; a cumulative time counter (milliseconds) suffixed with _pct for the share of wall-clock time it advanced by, or a session time counter suffixed with _sessions for the average number of sessions it represents; or dead_tuple_ratio on a probe exposing n_live_tup and n_dead_tup. A real column of that name always takes precedence, and a suffix on a column of the wrong kind (for example _per_sec on a gauge) is rejected with 400.",
+            "description": "Comma-separated metric names. A name may be a raw probe column; a cumulative counter column suffixed with _per_sec for its per-second rate or _delta for its per-bucket increase; a cumulative time counter (milliseconds) suffixed with _pct for the share of wall-clock time it advanced by, or a session time counter suffixed with _sessions for the average number of sessions it represents; or dead_tuple_ratio on a probe exposing n_live_tup and n_dead_tup, computed from the live and dead tuples totalled across every relation the filters keep at each sample (a sample with no tuples, or with exclude_system_schemas no user relations, is 0). Within a bucket, last takes the percentage of the latest sample's totals, while avg, sum, min and max all add up the live and dead totals of every sample in the bucket and take the percentage of those sums, so a bucket can be nonzero under avg although its latest sample is 0. A real column of that name always takes precedence, and a suffix on a column of the wrong kind (for example _per_sec on a gauge) is rejected with 400. Applies to bucketed queries only: when limit or order_by is set, the endpoint returns the latest raw rows and ignores metrics.",
             "schema": {
               "type": "string"
             }
@@ -10944,7 +10962,7 @@
     "/timeline/events": {
       "get": {
         "summary": "List timeline events",
-        "description": "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, or the whole of any other credential value, masked as ********",
+        "description": "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, the arguments and environment variable values of an archive or recovery command such as archive_command, or the whole of any other credential value, masked as ********",
         "operationId": "listTimelineEvents",
         "tags": [
           "Timeline"
@@ -11299,6 +11317,9 @@
               "format": "int64"
             }
           },
+          "by_severity": {
+            "$ref": "#/components/schemas/AlertSeverityCounts"
+          },
           "system": {
             "type": "integer",
             "format": "int64",
@@ -11309,7 +11330,13 @@
             "format": "int64",
             "description": "Active alerts the caller may see, system alerts included"
           }
-        }
+        },
+        "required": [
+          "total",
+          "by_server",
+          "by_severity",
+          "system"
+        ]
       },
       "AlertListResult": {
         "type": "object",
@@ -11568,6 +11595,32 @@
             "description": "Default threshold value"
           }
         }
+      },
+      "AlertSeverityCounts": {
+        "type": "object",
+        "description": "Active alert counts by severity, from the same snapshot as the other counts; every alert counted in total is counted here, system alerts included, so the three fields sum to total",
+        "properties": {
+          "critical": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active critical alerts"
+          },
+          "info": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active info alerts"
+          },
+          "warning": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active warning alerts"
+          }
+        },
+        "required": [
+          "critical",
+          "warning",
+          "info"
+        ]
       },
       "AnomalyComparison": {
         "type": "object",
@@ -12326,8 +12379,9 @@
           },
           "max_tokens": {
             "type": "integer",
-            "description": "Maximum tokens to target",
-            "default": 100000
+            "description": "Maximum tokens to target; 0 uses the default",
+            "default": 100000,
+            "minimum": 0
           },
           "messages": {
             "type": "array",
@@ -12341,8 +12395,9 @@
           },
           "recent_window": {
             "type": "integer",
-            "description": "Number of recent messages to always keep",
-            "default": 10
+            "description": "Number of recent messages to always keep; 0 uses the default",
+            "default": 10,
+            "minimum": 0
           }
         },
         "required": [
@@ -12646,11 +12701,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_mode": {
             "type": "string",
@@ -12787,11 +12842,11 @@
           },
           "ssl_cert_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_key_path": {
             "type": "string",
-            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"
+            "description": "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"
           },
           "ssl_mode": {
             "type": "string",
@@ -13043,7 +13098,7 @@
           },
           "dead_tuple_ratio": {
             "type": "number",
-            "description": "Dead tuples as a percentage of live plus dead tuples"
+            "description": "Dead tuples as a percentage of live plus dead tuples across the database's user tables in the latest pg_stat_all_tables snapshot of the window, excluding the pg_catalog, information_schema and pg_toast* schemas as pg_stat_user_tables does; 0 when the database has no user tuples"
           },
           "size_bytes": {
             "type": "integer",
@@ -13844,11 +13899,11 @@
           },
           "bucket_seconds": {
             "type": "integer",
-            "description": "Width of one bucket in whole seconds, as the query used it, with a one second floor"
+            "description": "Width of one bucket in whole seconds, as the query used it: the window over the bucket count, rounded up, with a one second floor"
           },
           "buckets": {
             "type": "integer",
-            "description": "Number of buckets the window was divided into: the requested count, reduced when the probe's collection interval is too wide to fill that many"
+            "description": "Number of buckets covering the window from time_start up to but excluding time_end, and so the most points a series holds: the requested count, reduced when the probe's collection interval is too wide to fill that many, or when rounding the width up to whole seconds covers the window in fewer"
           },
           "connection_ids": {
             "type": "array",
@@ -13880,7 +13935,7 @@
           "time_start": {
             "type": "string",
             "format": "date-time",
-            "description": "Start of the resolved window"
+            "description": "Start of the first bucket: the resolved window start, or up to one bucket earlier when the bucket width does not divide the window, so that every bucket is full and the last ends at time_end"
           }
         },
         "required": [
@@ -14070,7 +14125,7 @@
           },
           "smtp_use_tls": {
             "type": "boolean",
-            "description": "Whether the SMTP connection uses TLS"
+            "description": "Whether the SMTP connection requires TLS: implicit TLS on port 465, and STARTTLS on any other port"
           },
           "smtp_username_set": {
             "type": "boolean",
@@ -14194,7 +14249,7 @@
           },
           "smtp_use_tls": {
             "type": "boolean",
-            "description": "Use TLS for SMTP (email)"
+            "description": "Require TLS for SMTP (email): implicit TLS on port 465, and STARTTLS on any other port. Defaults to true on POST"
           },
           "smtp_username": {
             "type": "string",
@@ -15282,7 +15337,7 @@
           },
           "sample_database_name": {
             "type": "string",
-            "description": "Database the statistics were collected through, which is the database_name of the query's pg_stat_statements metric rows; pass this, not database_name, to /api/v1/metrics/query for the query's time series"
+            "description": "The database_name of the pg_stat_statements metric row this entry's lifetime figures come from, which is the newest row in the window in which the query ran, or the newest row when it ran in none. The collector stores the statement's own database there, resolved from dbid, but rows from earlier collectors, and statements whose database has been dropped, carry the database the statistics were collected through instead, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"
           },
           "shared_blks_hit": {
             "type": "integer",

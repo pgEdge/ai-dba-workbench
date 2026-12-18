@@ -177,3 +177,14 @@ return scanAll(rows, func(r pgx.Rows, g *ClusterGroup) error {
 The slice is returned directly; no nil-check, no Close, no
 rows.Err. The site-level wrap supplies the only error context the
 caller needs.
+
+## NULLs From An Outer Join
+
+Scan every column that comes from the outer side of a `LEFT JOIN`
+into `sql.NullString` (or another nullable type), unless the outer
+`SELECT` wraps it in `COALESCE`. A `CASE` or other non-null
+expression inside the joined CTE does not help: the join itself
+produces the NULL. The metadata query in `connection.go` hit this
+with a zero-column table, whose single row has NULL `column_name`,
+`data_type` and `is_nullable`; `addMetadataRow` skips such a row and
+keeps the relation with an empty column list.

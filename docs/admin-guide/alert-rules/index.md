@@ -170,7 +170,8 @@ Alert rules use three severity levels:
 
 Built-in rules are organized into the following categories:
 
-- Connection rules monitor database connections and session state.
+- Connection rules monitor database connections, session state, TLS
+  configuration, and session encryption.
 - Replication rules monitor replication lag, slot status, Spock exceptions, and
   Spock conflict resolutions.
 - Performance rules monitor query performance and locking.
@@ -178,6 +179,211 @@ Built-in rules are organized into the following categories:
 - System rules monitor CPU, memory, and system resources.
 - Availability rules monitor the collection itself, reporting probes that fall
   behind or stop collecting.
+
+## Connection Security Rules
+
+The connections category includes three built-in rules that check each
+server's TLS configuration against NSA's December 2026 post-quantum guidance.
+The guidance recommends TLS 1.3 with a hybrid post-quantum key exchange such
+as `X25519MLKEM768`; a hybrid key exchange protects sessions recorded today
+from decryption by a future quantum computer. The rules use info severity, the
+`==` operator with a threshold of 1, and have no extension requirement. The
+`tls_hybrid_key_exchange_missing` and `tls_min_protocol_below_1_3` rules are
+enabled by default; the `tls_hybrid_key_exchange_needs_upgrade` rule is
+disabled by default.
+
+The following table shows the built-in connection security rules and the
+condition under which each metric reports 1:
+
+| Rule | Metric | Condition |
+|------|--------|-----------|
+| `tls_hybrid_key_exchange_missing` | `pg_settings.tls_hybrid_kex_missing` | PostgreSQL 18 or later with `ssl` on and no hybrid group in `ssl_groups` |
+| `tls_min_protocol_below_1_3` | `pg_settings.tls_min_protocol_below_13` | `ssl` on and `ssl_min_protocol_version` is not `TLSv1.3` |
+| `tls_hybrid_key_exchange_needs_upgrade` | `pg_settings.tls_hybrid_kex_needs_upgrade` | PostgreSQL 17 or earlier with `ssl` on |
+
+Each metric reports 0 when the server has `ssl` off, so the rules stay quiet
+on a server that does not accept TLS connections. Each alert clears through
+the normal threshold path once the configuration is fixed.
+
+The `tls_hybrid_key_exchange_missing` rule reports a PostgreSQL 18 server whose
+`ssl_groups` setting names none of the hybrid groups `X25519MLKEM768`,
+`SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`. The alerter matches the group
+names without regard to case. The value `DEFAULT` counts as including
+`X25519MLKEM768`, because the `DEFAULT` keyword exists only in OpenSSL 3.5 and
+later, whose default group list starts with `X25519MLKEM768`; a value that also
+removes that group, such as `DEFAULT:-X25519MLKEM768`, counts as having no
+hybrid group, and the rule reports it. OpenSSL applies the list in order, and a
+removal takes out only a group added before it, so the alerter does the same:
+`X25519MLKEM768:X25519:-X25519MLKEM768` has no hybrid group, whilst
+`-X25519MLKEM768:DEFAULT` keeps `X25519MLKEM768`. OpenSSL marks every group in
+that default list as optional, however, so an OpenSSL build without ML-KEM
+support accepts `DEFAULT` but offers only classical groups. Standard OpenSSL
+3.5 builds include ML-KEM; on a custom or vendor build, confirm that ML-KEM is
+available before relying on `DEFAULT`, or list a hybrid group explicitly.
+
+A hybrid group listed with the OpenSSL `?` prefix, as in
+`?X25519MLKEM768:X25519`, does not count. OpenSSL ignores a `?` group that it
+cannot implement, so a server built against OpenSSL 3.3 or 3.4 accepts that
+value but offers only classical key exchange. The alerter cannot see the
+server's OpenSSL version, so the rule reports the server until a hybrid group
+appears without the prefix; OpenSSL rejects an unknown group listed that way.
+
+The hybrid groups require a server built against OpenSSL 3.5 or later; on such
+a server, add a hybrid group ahead of the classical groups in
+`postgresql.conf`:
+
+```ini
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
+The `tls_min_protocol_below_1_3` rule reports a server that still accepts TLS
+versions older than 1.3. PostgreSQL's default `ssl_min_protocol_version` is
+`TLSv1.2`, so the rule fires on a default configuration. Hybrid groups are
+available only in TLS 1.3, so a client that negotiates TLS 1.2 never uses a
+hybrid key exchange. Raise the minimum version in `postgresql.conf`:
+
+```ini
+ssl_min_protocol_version = 'TLSv1.3'
+```
+
+Both settings take effect on a configuration reload, such as
+`SELECT pg_reload_conf();`, without a restart. Check the server log after the
+reload: if OpenSSL rejects the new values, PostgreSQL logs the error and keeps
+the previous TLS configuration in effect, whilst `pg_settings` shows the new
+values, so the rules can clear even though the change has not taken effect.
+
+The `tls_hybrid_key_exchange_needs_upgrade` rule reports a server running
+PostgreSQL 17 or earlier. These releases configure key exchange through
+`ssl_ecdh_curve`, which accepts a single elliptic curve and cannot select a
+hybrid group. The only remedy is an upgrade to PostgreSQL 18, so the rule is
+disabled by default to avoid a standing alert on every older server; enable it
+globally or for the scopes where you want to track servers awaiting an
+upgrade.
+
+PostgreSQL shows the `ssl_groups` and `ssl_min_protocol_version` settings in
+`pg_settings` only to superusers and to roles with the `pg_read_all_settings`
+privilege; the `pg_monitor` role includes that privilege. When the monitoring
+role cannot read a setting, the corresponding rule stays quiet rather than
+guessing at the value. Grant `pg_monitor` or `pg_read_all_settings` to the
+monitoring role so that the rules can evaluate those settings.
+
+The rules read each server's newest `pg_settings` snapshot; the
+`pg_settings` probe stores a new snapshot only when a setting changes. The
+metrics are configuration flags, so the rules use thresholds only and the
+alerter builds no baselines or anomaly scores for them.
+
+An installation that must keep supporting TLS 1.2 clients can disable
+`tls_min_protocol_below_1_3`, either globally or for individual servers; see
+[Enabling and Disabling Rules](#enabling-and-disabling-rules).
+
+## Session Encryption Rules
+
+The connections category also includes two built-in rules that report what
+each server's sessions have actually negotiated, rather than what the server
+configuration allows. The configuration rules and the session rules are
+separate, so a server can raise either kind of alert without the other. Both
+session rules use info severity, the `>` operator with a threshold of 0, the
+`sessions` unit, and no extension requirement; both are enabled by default.
+
+The following table shows the built-in session encryption rules and the
+sessions that each metric counts:
+
+| Rule | Metric | Sessions counted |
+|------|--------|------------------|
+| `tls_sessions_below_1_3` | `pg_stat_connection_security.tls_below_13_count` | Sessions, WAL senders included, whose `pg_stat_ssl.version` is `SSLv2`, `SSLv3`, `TLSv1`, `TLSv1.1`, or `TLSv1.2` |
+| `unencrypted_network_sessions` | `pg_stat_connection_security.unencrypted_network_count` | Client backends and WAL senders from a non-loopback network address that use neither SSL nor GSSAPI encryption |
+
+The `tls_sessions_below_1_3` rule reports sessions that certainly use a
+classical key exchange, because the hybrid post-quantum groups exist only in
+TLS 1.3. The rule lists the protocol versions explicitly, so a session that
+negotiates a later version than TLS 1.3 is not counted. Common causes include
+a client built against an OpenSSL or libpq release too old to offer TLS 1.3,
+and a client configured to use TLS 1.2 at most. Upgrade the client, or raise
+`ssl_min_protocol_version` to `TLSv1.3` on the server so that older clients
+cannot connect at all; the `tls_min_protocol_below_1_3` configuration rule
+reports a server that still allows older versions.
+
+PostgreSQL does not report the key-exchange group that a session negotiated;
+`pg_stat_ssl` shows only the protocol version, cipher, and key size. The
+alerter therefore cannot confirm from the server that a TLS 1.3 session uses
+a hybrid post-quantum key exchange, and neither rule counts TLS 1.3 sessions.
+A client that negotiates TLS 1.3 but has no ML-KEM support, such as one built
+against OpenSSL earlier than 3.5, or one on Enterprise Linux 9 without the
+post-quantum crypto subpolicy, still uses a classical key exchange; neither
+rule can detect such a session.
+
+The `unencrypted_network_sessions` rule counts a session only when the
+session's `pg_stat_activity` row confirms a client backend or WAL sender with
+a client address. The rule excludes the following sessions:
+
+- sessions over a Unix-domain socket, which have no client address.
+- sessions from a loopback address in `127.0.0.0/8`, `::1`, or
+  `127.0.0.0/8` mapped into IPv6.
+- background processes, which `pg_stat_ssl` lists without encryption.
+- sessions with no matching `pg_stat_activity` row, which the alerter cannot
+  confirm as network clients.
+
+Both rules read a snapshot that the `pg_stat_connection_security` probe
+collected within the last 15 minutes; the probe runs every 300 seconds by
+default. The probe records each session by process ID only, so the alerter
+matches each session to a `pg_stat_activity` row with the same process ID to
+identify the user, client address, and application. The alerter uses only a
+row that the `pg_stat_activity` probe collected at or after the snapshot, for
+a backend that had already started when the snapshot was taken; an earlier
+row could describe a backend that exited before another reused its process
+ID. Each rule therefore reads the newest snapshot that a later
+`pg_stat_activity` sample follows, so a new snapshot takes effect at the next
+`pg_stat_activity` sample, within 60 seconds by default. Each rule raises at
+most one alert per monitored server, and the alert's object name lists up to
+five distinct sessions in sorted order, followed by `, +N more` when there
+are more.
+
+Each session appears in the object name in the form `user@address (app)`,
+with the following variations:
+
+- a WAL sender carries the prefix `replication`.
+- a session under the `tls_sessions_below_1_3` rule carries a suffix that
+  names the protocol version, such as `via TLSv1.2`.
+- a session with no matching `pg_stat_activity` row appears as `pid N`.
+- a session with no application name omits the parenthesised application.
+
+For example, the `tls_sessions_below_1_3` rule might report the following
+object name for a server with three TLS 1.2 sessions:
+
+```text
+app_user@192.0.2.10 (psql) via TLSv1.2, pid 4242 via TLSv1.2, replication replicator@192.0.2.20 (walreceiver) via TLSv1.2
+```
+
+The alerter refreshes the object name on each evaluation whilst the alert
+stays open, so the list follows sessions as they connect and disconnect. The
+alert clears through the normal threshold path once the count returns to 0.
+If either probe stops collecting, the server drops out of the rule's results
+and the alert stays open; the `metric_staleness` rule reports the stopped
+probe.
+The metrics are session counts for threshold rules, so the alerter builds no
+baselines or anomaly scores for them.
+
+The `pg_stat_activity` probe excludes its own session, but the
+`pg_stat_connection_security` probe does not. If the collector connects to a
+monitored server over TLS 1.2, the `tls_sessions_below_1_3` rule therefore
+counts the collector's sessions, and may name a session by process ID alone,
+as in `pid 4242 via TLSv1.2`.
+
+If the collector connects to a monitored server without encryption, the
+`unencrypted_network_sessions` rule counts only some of the collector's
+sessions. The collector's pooled session that ran the `pg_stat_activity`
+probe has no matching row, so the rule cannot confirm it as a network client;
+the other pooled sessions are matched and counted. When the collector is the
+only unencrypted client, the alert can therefore raise and clear depending on
+which pooled session ran which probe. Set `sslmode=require` or stronger on
+each monitored connection so that the collector's own sessions are encrypted.
+
+Both rules depend on the monitoring role holding `pg_read_all_stats`, which
+the `pg_monitor` role includes. Without it, `pg_stat_ssl` omits other users'
+sessions entirely rather than masking them, so both rules read 0 however the
+server's other sessions are encrypted. A value of 0 is evidence of a clean
+server only when the monitoring role holds the privilege; see
+[Preparing Monitored Servers](../monitored-database-privileges.md).
 
 ## Replication Rules
 

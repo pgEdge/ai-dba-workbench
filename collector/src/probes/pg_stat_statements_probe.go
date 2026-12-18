@@ -12,8 +12,10 @@ package probes
 import (
 	"context"
 	"fmt"
-	"github.com/pgedge/ai-workbench/pkg/logger"
 	"time"
+
+	"github.com/pgedge/ai-workbench/pkg/logger"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
@@ -29,6 +31,47 @@ func NewPgStatStatementsProbe(config *ProbeConfig) *PgStatStatementsProbe {
 	return &PgStatStatementsProbe{
 		BaseMetricsProbe: BaseMetricsProbe{config: config, databaseScoped: true},
 	}
+}
+
+// ReadsServerWideView reports that pg_stat_statements returns the
+// statements of every database on the server, with each statement's own
+// database in dbid, whichever database it is read from. The scheduler
+// therefore reads it from the first database that has the extension and
+// stores those rows once per collection; reading it in every such
+// database stored the server's statement list once per database (GitHub
+// issue #762). Each row's database_name is the statement's own database,
+// which the query resolves from dbid (see statementDatabaseSelect).
+func (p *PgStatStatementsProbe) ReadsServerWideView() bool {
+	return true
+}
+
+// statementDatabaseSelect is the SELECT-list expression that names the
+// database each pg_stat_statements row belongs to, resolved from its dbid
+// in pg_database on the monitored server. The view is server-wide, so the
+// database the probe reads it through is not the statement's database;
+// storing that name filed every statement under the probing database
+// (GitHub issue #903). Filtering the view on the probing database's OID
+// instead would lose the statements of every database the probe does not
+// read the view in, which is usually all but one, because the extension
+// is commonly installed in one database only (GitHub issue #640). The
+// expression yields NULL for a statement whose database has been dropped,
+// and Store then falls back to the probing database. The query aliases
+// pg_stat_statements as s.
+const statementDatabaseSelect = `(SELECT d.datname::text
+                FROM pg_catalog.pg_database d
+                WHERE d.oid = s.dbid) AS statement_database_name`
+
+// statementDatabaseName returns the database_name to store for one
+// pg_stat_statements row: the statement's own database as the probe query
+// resolved it from dbid, or, when that is absent or empty, the database
+// the scheduler read the view through. It reports false when neither is
+// present.
+func statementDatabaseName(metric map[string]any) (any, bool) {
+	if name, ok := metric["statement_database_name"].(string); ok && name != "" {
+		return name, true
+	}
+	name, ok := metric["_database_name"]
+	return name, ok
 }
 
 // GetExtensionName returns the required extension name
@@ -64,11 +107,12 @@ func (p *PgStatStatementsProbe) GetQuery() string {
             temp_blks_written,
             blk_read_time,
             blk_write_time,
-            NULL::timestamptz AS stats_reset
-        FROM pg_stat_statements
+            NULL::timestamptz AS stats_reset,
+            %s
+        FROM pg_stat_statements s
         ORDER BY total_exec_time DESC
         LIMIT %d
-    `, PgStatStatementsQueryLimit)
+    `, statementDatabaseSelect, PgStatStatementsQueryLimit)
 }
 
 // checkHasColumn reports whether the pg_stat_statements view that the
@@ -81,7 +125,7 @@ func (p *PgStatStatementsProbe) GetQuery() string {
 // silently dropped every probe onto the PostgreSQL 12 query shape (#439).
 func (p *PgStatStatementsProbe) checkHasColumn(ctx context.Context, conn *pgxpool.Conn, column string) (bool, error) {
 	var hasColumn bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1
             FROM pg_catalog.pg_attribute a
@@ -93,7 +137,7 @@ func (p *PgStatStatementsProbe) checkHasColumn(ctx context.Context, conn *pgxpoo
               AND a.attnum > 0
               AND NOT a.attisdropped
         )
-    `, column).Scan(&hasColumn)
+    `), column).Scan(&hasColumn)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for %s column: %w", column, err)
@@ -123,7 +167,7 @@ func (p *PgStatStatementsProbe) checkHasBlkReadTime(ctx context.Context, conn *p
 // view unqualified.
 func (p *PgStatStatementsProbe) checkHasStatsInfoView(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var hasView bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1
             FROM pg_catalog.pg_class c
@@ -131,7 +175,7 @@ func (p *PgStatStatementsProbe) checkHasStatsInfoView(ctx context.Context, conn 
               AND c.relkind = 'v'
               AND pg_catalog.pg_table_is_visible(c.oid)
         )
-    `).Scan(&hasView)
+    `)).Scan(&hasView)
 
 	if err != nil {
 		return false, fmt.Errorf("failed to check for pg_stat_statements_info view: %w", err)
@@ -228,11 +272,12 @@ func (p *PgStatStatementsProbe) Execute(ctx context.Context, connectionName stri
                 shared_blk_write_time,
                 local_blk_read_time,
                 local_blk_write_time,
+                %s,
                 %s
-            FROM pg_stat_statements
+            FROM pg_stat_statements s
             ORDER BY total_exec_time DESC
             LIMIT %d
-        `, statsResetExpr, PgStatStatementsQueryLimit)
+        `, statsResetExpr, statementDatabaseSelect, PgStatStatementsQueryLimit)
 	} else if hasBlkReadTime {
 		// PostgreSQL 13-16 with old timing column names
 		// Map old columns to new names for consistent storage
@@ -264,11 +309,12 @@ func (p *PgStatStatementsProbe) Execute(ctx context.Context, connectionName stri
                 blk_write_time AS shared_blk_write_time,
                 NULL::double precision AS local_blk_read_time,
                 NULL::double precision AS local_blk_write_time,
+                %s,
                 %s
-            FROM pg_stat_statements
+            FROM pg_stat_statements s
             ORDER BY total_exec_time DESC
             LIMIT %d
-        `, statsResetExpr, PgStatStatementsQueryLimit)
+        `, statsResetExpr, statementDatabaseSelect, PgStatStatementsQueryLimit)
 	} else {
 		// PostgreSQL 12 and earlier without timing columns or toplevel
 		// Use NULL for timing columns and TRUE for toplevel (not available in PG <13)
@@ -300,11 +346,12 @@ func (p *PgStatStatementsProbe) Execute(ctx context.Context, connectionName stri
                 NULL::double precision AS shared_blk_write_time,
                 NULL::double precision AS local_blk_read_time,
                 NULL::double precision AS local_blk_write_time,
+                %s,
                 %s
-            FROM pg_stat_statements
+            FROM pg_stat_statements s
             ORDER BY total_exec_time DESC
             LIMIT %d
-        `, statsResetExpr, PgStatStatementsQueryLimit)
+        `, statsResetExpr, statementDatabaseSelect, PgStatStatementsQueryLimit)
 	}
 
 	wrappedQuery := WrapQuery(ProbeNamePgStatStatements, query)
@@ -375,8 +422,9 @@ func (p *PgStatStatementsProbe) Store(ctx context.Context, datastoreConn *pgxpoo
 			continue
 		}
 
-		// Extract database_name from the metric (set by scheduler)
-		databaseName, ok := metric["_database_name"]
+		// The statement's own database, falling back to the one the
+		// scheduler read the view through
+		databaseName, ok := statementDatabaseName(metric)
 		if !ok {
 			return fmt.Errorf("database_name not found in metrics")
 		}

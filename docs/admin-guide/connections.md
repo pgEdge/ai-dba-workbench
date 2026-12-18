@@ -54,6 +54,20 @@ monitored server;
 [Preparing Monitored Servers](monitored-database-privileges.md)
 describes those privileges.
 
+Store the password for a monitored server on the connection itself.
+The server and collector authenticate to a monitored server with the
+password stored on the connection, or with an empty password when
+none is stored, and never take one from the service account's
+`~/.pgpass` file, a password file named by `PGPASSFILE`, the
+`PGPASSWORD` environment variable, or a service entry chosen by
+`PGSERVICE` (from `PGSERVICEFILE` or `~/.pg_service.conf`). A
+connection that relied on one of those sources fails to authenticate
+until you add the password to it. A monitored server that trusts the
+connection's role, or authenticates it with a client certificate,
+needs no stored password. The datastore connection keeps the
+standard PostgreSQL defaults, so the `.pgpass` file and `PGPASSWORD`
+still work for it.
+
 ## Connection Targets and SSL Files
 
 The server checks the target and the SSL file settings of a connection
@@ -69,7 +83,9 @@ The `host` and `hostaddr` fields name the monitored server:
   `]`, `/`, `?`, `@`, `#`, `%` or whitespace.
 - `hostaddr` is optional and must be a literal IPv4 or IPv6 address,
   optionally in one pair of square brackets; the server connects to the
-  address in place of resolving `host`.
+  address in place of resolving `host`. As in libpq, `host` remains the
+  name that `sslmode=verify-full` checks the server certificate
+  against and that the server sends as the TLS server name.
 
 The server checks both `host` and `hostaddr` against the
 `connection_security` blocklist, allowlist and internal network rules,
@@ -83,15 +99,34 @@ address that the target resolves to at that moment and connects only to
 the addresses that pass, which defeats DNS rebinding. At save time an
 allow-listed address can permit the whole host name; at connect time an
 allow-listed address permits only that address. Before applying those
-rules at connect time, the server refuses unspecified, link-local and
-cloud metadata addresses, whatever `allowed_hosts` or
-`allow_internal_networks` say; a connection to such an address can be
-saved but never connects. The collector has none of the
-`connection_security` host settings; when the collector connects, the
-collector refuses only the same unspecified, link-local and cloud
-metadata addresses, and allows loopback and private addresses. See
+rules, the server refuses unspecified, link-local and cloud metadata
+addresses, whatever `allowed_hosts` or `allow_internal_networks` say,
+both at connect time and when a connection is saved. A request to create
+a connection, or to update one with a `host` or `hostaddr` that differs
+from the stored value, fails with a 400 response stating that these
+addresses are always blocked when that `host` or `hostaddr` is such an
+address, or that `host` is a name that resolves to one. An update that
+repeats the stored values, as the server dialog does, is not checked
+again, so an existing connection can still be edited. A
+host name that `allowed_hosts` lists is not resolved when the connection
+is saved, so the server applies the check to that name's addresses only
+at connect time. The collector has none of the `connection_security`
+host settings; when the collector connects, the collector refuses only
+the same unspecified, link-local and cloud metadata addresses, and
+allows loopback and private addresses. See
 [Connection Address Checks](../configuration/collector/configuration_file.md#checking-addresses-at-connect-time)
 for the collector's list.
+
+When a request makes the server connect to a monitored server whilst
+the caller waits, as the query, query validation and database list
+endpoints and the MCP tools do, the server allows the connect 10
+seconds and reports a failed connect only once those 10 seconds have
+passed. A refused port therefore takes as long to report as a filtered
+port or a silent host, so the time taken to reply does not reveal
+which ports are open on a host that `connection_security` permits. For
+the same reason, the reply gives the same message for every failed
+connect, and the cause appears only in the server log. A connection
+with a wrong host or port takes 10 seconds to fail.
 
 The server and the collector read the files that the `ssl_cert_path`,
 `ssl_key_path` and `ssl_root_cert_path` fields name themselves, so each
@@ -106,6 +141,28 @@ names the refused field and the broken rule, or the option to set when
 the option is unset, but never quotes the path. The collector does not
 monitor a connection that its own check refuses, and records an error
 ending in `invalid connection parameters` against the connection.
+
+A monitored connection presents a client certificate only when it sets
+both `ssl_cert_path` and `ssl_key_path`. Neither component falls back
+to the `~/.postgresql/postgresql.crt` and `postgresql.key` files of the
+service account, to the `PGSSLCERT` and `PGSSLKEY` environment
+variables, or to a service entry chosen by `PGSERVICE` (from
+`PGSERVICEFILE` or `~/.pg_service.conf`), for a connection to a
+monitored server. The two fields must be set together:
+the server refuses a create or update request that would leave a
+connection with only one of them, and a connection stored that way
+before this rule fails to connect, with an error naming both fields,
+until you set the other field or clear both. The datastore connection
+keeps the standard PostgreSQL defaults.
+
+The client certificate rule does not affect the server certificate
+check. When a monitored connection sets no `ssl_root_cert_path`, both
+components still use the `~/.postgresql/root.crt` file of the service
+account or the `PGSSLROOTCERT` environment variable, as PostgreSQL
+clients do; when one of those exists, a connection with `ssl_mode` set
+to `require` also verifies the server certificate against it. The
+setting only makes the check stricter and sends nothing to the
+monitored server.
 
 Set the option on both components, keep the files at the same paths on
 the server and collector hosts, and make each directory, its contents

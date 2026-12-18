@@ -186,7 +186,10 @@ The rules for new or modified charts are as follows:
   latest-rows mode (a request passing `limit` or `order_by`) still
   answers with flat rows. `useMetrics` keeps `data` as the series
   array and exposes the window separately as
-  `{ start, end, bucketSeconds }`. Build categories and align series
+  `{ start, end, bucketSeconds, buckets? }`. The window is half-open
+  `[start, end)` and need not divide evenly: the last bucket may be
+  partial, so count categories from `buckets`, or round the span over
+  the width up, never to nearest. Build categories and align series
   with `client/src/components/Dashboard/metricsChart.ts`
   (`buildWindowCategories`, `alignPointsToWindow`,
   `buildMetricChartData`, `buildDerivedChartData`) rather than
@@ -512,6 +515,15 @@ should be written; it is deliberately separate from
   state, so a panel that wraps its fetch in `run()` still needs
   `useRequestSequence` inside the fetch itself. `KpiTilesSection`
   is the worked example.
+  `HealthOverviewSection` follows it for the Alert Distribution
+  chart, which has no time window but refetches on every
+  `lastRefresh`. Its attempts can span many batches and outlast the
+  refresh interval, so a `lastRefresh` tick for the same server set
+  joins the attempt in flight instead of superseding it: the fetch
+  returns that attempt's promise to `run()`, so a failure is still
+  retried, and joins only while the attempt's `beginRequest`
+  predicate is true. A change of server set calls `beginRequest()`
+  and supersedes it as usual.
 
 - Where the view is paged, treat the window as a filter that changes
   the size of the result set and reset the offset when it moves, or
@@ -601,7 +613,18 @@ partial result. The merge drops the response's top-level `aggregate`,
 whose weighted cache hit average cannot be recomputed from the response
 fields, so a consumer needing it must read an unbatched response.
 `/api/v1/alerts` and `/api/v1/overview` also take `connection_ids` but
-are not capped, and are sent whole.
+are not capped, and neither is `/api/v1/alerts/counts`. The estate
+dashboard still batches its alert counts to keep URLs short:
+`KpiTilesSection` reuses its performance batches and sums each
+`/api/v1/alerts` response's `total`, and `HealthOverviewSection` sends
+one `/api/v1/alerts/counts?connection_ids=` request per
+`chunkConnectionIds` batch, one at a time, and sums `by_severity`
+(always all three keys, counted in one query, so the severities cannot
+disagree). Count alerts from `total` with `status=active`, or from
+`/alerts/counts`, with the scope's `connection_ids` (which also
+excludes system alerts), never from the length of one page, so the
+figure uses the cluster cards' definition of `active_alert_count`; the
+tile still counts offline servers' alerts, which the cards omit.
 
 ## Sortable and Searchable Dashboard Tables
 
@@ -1009,6 +1032,66 @@ sits outside the `maxIterations` budget deliberately, and every
 failure path (no validator, null result, non-OK response, a tool call
 instead of text, empty text) returns the original text unchanged.
 
+`runAgenticLoop` also takes an optional `prepareToolInput`, applied to
+each tool call's arguments before `/api/v1/mcp/tools/call`; the
+replayed tool_use block keeps the model's own input. Alert analysis
+passes `pinToolConnection` (`utils/pinToolConnection.ts`), which sets
+`connection_id` and `connection_ids` to the alerted connection on every
+tool whose schema declares them, injecting them when omitted, because
+the saved report is shown to everyone who can see the alert. Arguments
+the tool's schema does not declare are dropped first. A declared
+`database_name` is set to the alert's database, or removed without one.
+A changed or removed argument is named in a note before the tool
+result. Alert analysis also sets `onlyOfferedTools`, so a tool name
+outside `tools` gets an error result without a server call. A new
+connection-scoping parameter in `ALERT_ANALYSIS_TOOLS` must be added to
+`pinToolConnection` too.
+
+`runAgenticLoop` never returns an empty report. Text written beside
+tool calls is kept when it has a `## ` heading, and replaces a final
+turn whose text has none, so a later boilerplate turn cannot overwrite
+a finished report. A thinking-only `max_tokens` turn is retried once,
+outside the budget, without being replayed; with no report left it
+throws. `stripPreamble` and the repair round apply to the chosen text.
+Under `max_tokens` only, a trailing tool call with empty input was cut
+off: it is removed from the replayed assistant content as well as left
+unexecuted, since every replayed tool_use needs a tool_result, and a
+turn left with no complete call counts as a thinking-only cutoff.
+Both loops share that removal and `joinText` from `utils/llmTurn.ts`.
+
+The chat's `runAgenticLoop` (`hooks/chat/chatAgenticLoop.ts`) applies
+the same cut-off removal and single retry, but a cut-off call always
+makes the turn a cutoff (chat has no report heading to test). Its
+reply joins the text of every turn with blank lines, because the chat
+shows one bubble per question and text beside tool calls would
+otherwise never be shown. It never stores an empty assistant text in
+the history: the provider rejects one, which fails the next message.
+With no text at all the reply is an `isError` message; otherwise any
+last turn that stopped on `max_tokens`, including one cut mid-text
+(noted but not retried), ends the reply with `REPLY_CUT_OFF_NOTE`,
+which is shown only: the history keeps just the model's own text.
+An error reply (unknown tool, repeated-failure breaker, iteration
+limit) puts the earlier turns' text ahead of the error. A failed model
+request after such text throws `ChatLoopError` (`chatLoopError.ts`,
+kept apart so `useChat` tests can mock the loop) carrying
+`interimText`, which `useChat` shows ahead of its error line, and
+the tool `activity` so far, which `useChat` attaches to the error
+message: without it the kept text's SQL blocks lose their reply
+targets and run on the connection's default database. Both
+build the content with `errorReplyContent`: the error alone as a
+string, or after model text as two text blocks, so the text survives
+the conversation store. `ChatMessage` renders the last text block of
+an `isError` message as the error (plain text, `pre-wrap`,
+`break-word`) and any earlier blocks as Markdown in a normal assistant
+bubble above it.
+
+`runAgenticLoop` returns `{ text, complete }`. A report still cut off
+at `max_tokens` after `MAX_REPORT_CONTINUATIONS` ends with
+`REPORT_CUT_OFF_NOTICE` (after closing any code fence the cut left
+open) and has `complete: false`. Callers show such a report but never
+cache or persist it, so trying again runs a new analysis; never
+string-match the notice to detect this.
+
 ## Runnable SQL Blocks in Chat
 
 - Never add a second placeholder check: `hasSqlParameters` is the
@@ -1042,6 +1125,12 @@ instead of text, empty text) returns the original text unchanged.
   `connectionId/databaseName` key, never by index, and keys the inner
   `RunnableCodeBlock` on it so results never show under another
   target's label. Pass `requireSelection` where no default is safe.
+- react-markdown v10 passes no `inline` prop to a `code` renderer.
+  Treat code as inline only when it has no `language-*` class and its
+  raw children contain no `'\n'`: a non-empty fenced block's text ends
+  in a newline, so strip it only after that test, or a one-line
+  untagged fence renders inline and widens the chat panel. An empty
+  fence has no text and renders as an empty inline span.
 
 ## Coverage Requirements
 

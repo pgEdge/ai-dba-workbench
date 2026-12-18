@@ -111,6 +111,11 @@ export const FRIENDLY_ALERT_TITLES: Record<string, string> = {
     'high_max_connections': 'High Max Connections',
     'connection_utilization': 'Connection Utilization',
     'connection_utilization_percent': 'Connection Utilization',
+    'tls_hybrid_key_exchange_missing': 'No Hybrid Post-Quantum Key Exchange',
+    'tls_min_protocol_below_1_3': 'TLS Minimum Version Below 1.3',
+    'tls_hybrid_key_exchange_needs_upgrade': 'Hybrid Post-Quantum Key Exchange Needs PostgreSQL 18',
+    'tls_sessions_below_1_3': 'Sessions Using TLS 1.2 or Older',
+    'unencrypted_network_sessions': 'Unencrypted Network Sessions',
 
     // Replication alerts
     'replication_lag_bytes': 'Replication Lag',
@@ -180,6 +185,11 @@ export const FRIENDLY_ALERT_TITLES: Record<string, string> = {
     'pg_replication_slots.inactive_count': 'Inactive Replication Slots',
     'pg_replication_slots.inactive': 'Replication Slot Inactive',
     'pg_settings.max_connections': 'Max Connections',
+    'pg_settings.tls_hybrid_kex_missing': 'No Hybrid Post-Quantum Key Exchange',
+    'pg_settings.tls_min_protocol_below_13': 'TLS Minimum Version Below 1.3',
+    'pg_settings.tls_hybrid_kex_needs_upgrade': 'Hybrid Post-Quantum Key Exchange Needs PostgreSQL 18',
+    'pg_stat_connection_security.tls_below_13_count': 'Sessions Using TLS 1.2 or Older',
+    'pg_stat_connection_security.unencrypted_network_count': 'Unencrypted Network Sessions',
     'pg_sys_cpu_usage_info.processor_time_percent': 'CPU Usage',
     'pg_sys_load_avg_info.load_avg_fifteen_minutes': 'Load Average',
     'pg_sys_memory_info.used_percent': 'Memory Usage',

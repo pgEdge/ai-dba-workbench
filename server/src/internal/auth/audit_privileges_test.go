@@ -11,6 +11,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -527,6 +528,9 @@ func TestGrantMCPPrivilegeByNameUnknownIdentifier(t *testing.T) {
 	if err == nil || err.Error() != "privilege not found: nope" {
 		t.Fatalf("Expected the unchanged not-found error, got %v", err)
 	}
+	if !errors.Is(err, ErrMCPPrivilegeNotFound) {
+		t.Errorf("Expected ErrMCPPrivilegeNotFound, got %v", err)
+	}
 
 	ev := lastPrivilegeAuditEvent(t, store)
 	if ev.Outcome != OutcomeFailure || ev.Action != "privilege.mcp.grant" {
@@ -585,6 +589,10 @@ func TestRevokeNotFoundErrorsUnchanged(t *testing.T) {
 			err := tc.call(store, groupID)
 			if err == nil || err.Error() != tc.wantErr {
 				t.Fatalf("Expected %q, got %v", tc.wantErr, err)
+			}
+			if tc.action == "privilege.mcp.revoke" &&
+				!errors.Is(err, ErrMCPPrivilegeGrantNotFound) {
+				t.Errorf("Expected ErrMCPPrivilegeGrantNotFound, got %v", err)
 			}
 
 			ev := lastPrivilegeAuditEvent(t, store)

@@ -23,6 +23,9 @@ The following topic pages are available:
   how to resolve a `Too many connections` error.
 - [Collector Connections Time Out](connection-timeout.md) explains how to
   resolve a `Connection timeout` error.
+- [Connection Shows Unable to Connect](unable-to-connect.md) explains how
+  to find the cause behind an `unable to connect to the database server`
+  message.
 - [ColdFront Metrics Storage Errors](coldfront-errors.md) explains how to
   resolve the startup and object storage errors of a collector that stores
   metrics in pgEdge ColdFront.

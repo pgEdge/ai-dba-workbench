@@ -38,8 +38,12 @@ var errAlwaysBlocked = errors.New("address is in an always-blocked range")
 // alwaysBlockedNetworks are ranges no monitored connection has a reason
 // to reach: the unspecified addresses, which a dialler treats as the
 // local host; link-local unicast, which holds the cloud instance
-// metadata services; and the metadata addresses some clouds place
-// elsewhere.
+// metadata services; and the metadata and host-agent addresses some
+// clouds place elsewhere.
+//
+// Azure's WireServer, 168.63.129.16, is a public address Microsoft uses
+// in every region for the VM agent, DHCP, DNS and health probes; see
+// https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
 var alwaysBlockedNetworks = mustParseCIDRs(
 	"0.0.0.0/8",          // "this network"; 0.0.0.0 reaches localhost
 	"::/128",             // IPv6 unspecified; reaches localhost
@@ -49,6 +53,7 @@ var alwaysBlockedNetworks = mustParseCIDRs(
 	"fd00:ec2::23/128",   // AWS EKS Pod Identity Agent over IPv6
 	"fd20:ce::254/128",   // GCP metadata server on IPv6-only instances
 	"100.100.100.200/32", // Alibaba Cloud instance metadata
+	"168.63.129.16/32",   // Azure WireServer (VM agent and host services)
 )
 
 func mustParseCIDRs(cidrs ...string) []*net.IPNet {
@@ -110,12 +115,13 @@ func embeddedIPv4(ip net.IP) net.IP {
 }
 
 // metadataIPv4Networks are the IPv4 ranges in alwaysBlockedNetworks that
-// hold cloud instance metadata services. They are the only ranges an
-// address in the NAT64 local-use prefix is refused for; see
-// isLocalUseNAT64Metadata.
+// hold cloud instance metadata and host-agent services. They are the
+// only ranges an address in the NAT64 local-use prefix is refused for;
+// see isLocalUseNAT64Metadata.
 var metadataIPv4Networks = mustParseCIDRs(
 	"169.254.0.0/16",     // IPv4 link-local, incl. 169.254.169.254
 	"100.100.100.200/32", // Alibaba Cloud instance metadata
+	"168.63.129.16/32",   // Azure WireServer
 )
 
 // localUseNAT64 is the NAT64 local-use prefix (RFC 8215).
@@ -163,8 +169,9 @@ func localUseNAT64Readings(ip net.IP) []net.IP {
 // it unless a deployment permits internal networks.
 //
 // Because every layout is read, this has a rare false positive, all of
-// it from 169.254.0.0/16 (no reading can put 100.100.100.200 together
-// from another address's bytes with a zero suffix). Under the /48
+// it from 169.254.0.0/16 (no reading can put 100.100.100.200 or
+// 168.63.129.16 together from another address's bytes with a zero
+// suffix, since both have a nonzero first and last octet). Under the /48
 // layout, an IPv4 destination of the form x.169.254.y is refused, since
 // the /56 reading takes it as 169.254.y.0, and so is one of the form
 // x.y.169.254, which the /64 reading takes as 169.254.0.0. Under the /56

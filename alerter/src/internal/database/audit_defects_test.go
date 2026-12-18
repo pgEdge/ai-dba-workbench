@@ -53,6 +53,7 @@ import (
 const auditDefectsSchema = `
 DROP SCHEMA IF EXISTS metrics CASCADE;
 DROP TABLE IF EXISTS metric_baselines CASCADE;
+DROP TABLE IF EXISTS probe_availability CASCADE;
 DROP TABLE IF EXISTS connections CASCADE;
 
 CREATE TABLE connections (
@@ -78,6 +79,16 @@ CREATE TABLE metric_baselines (
     sample_count BIGINT NOT NULL DEFAULT 0,
     last_calculated TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     earliest_sample_at TIMESTAMPTZ
+);
+
+CREATE TABLE probe_availability (
+    id BIGSERIAL PRIMARY KEY,
+    connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    database_name TEXT,
+    probe_name TEXT NOT NULL,
+    is_available BOOLEAN NOT NULL DEFAULT FALSE,
+    last_collected TIMESTAMPTZ,
+    UNIQUE(connection_id, database_name, probe_name)
 );
 
 CREATE SCHEMA metrics;
@@ -155,6 +166,7 @@ CREATE TABLE metrics.pg_sys_cpu_usage_info (
 const auditDefectsTeardown = `
 DROP SCHEMA IF EXISTS metrics CASCADE;
 DROP TABLE IF EXISTS metric_baselines CASCADE;
+DROP TABLE IF EXISTS probe_availability CASCADE;
 DROP TABLE IF EXISTS connections CASCADE;
 `
 
@@ -424,8 +436,13 @@ func TestAuditC7HistoricalSQLCoverage(t *testing.T) {
 		"pg_replication_slots.inactive_count",
 		"pg_replication_slots.retained_bytes",
 		"pg_settings.max_connections",
+		"pg_settings.tls_hybrid_kex_missing",
+		"pg_settings.tls_hybrid_kex_needs_upgrade",
+		"pg_settings.tls_min_protocol_below_13",
 		"pg_stat_all_tables.dead_tuple_percent",
 		"pg_stat_archiver.failed_count_delta",
+		"pg_stat_connection_security.tls_below_13_count",
+		"pg_stat_connection_security.unencrypted_network_count",
 		"pg_stat_replication.replay_lag_seconds",
 		"pg_stat_replication.standby_disconnected",
 		"table_last_autovacuum_hours",
@@ -888,6 +905,10 @@ func TestMetricRegistryLatestSQLFreshnessCutoff(t *testing.T) {
 		// is not meaningful for a value that only changes on a
 		// configuration reload.
 		"pg_settings.max_connections": "change-tracked probe with no heartbeat",
+		// The TLS flags read the same change-tracked probe (#950).
+		"pg_settings.tls_hybrid_kex_missing":       "change-tracked probe with no heartbeat",
+		"pg_settings.tls_hybrid_kex_needs_upgrade": "change-tracked probe with no heartbeat",
+		"pg_settings.tls_min_protocol_below_13":    "change-tracked probe with no heartbeat",
 	}
 	cutoff := regexp.MustCompile(
 		`collected_at > NOW\(\) - INTERVAL '\d+ (minute|minutes|hour|hours)'`)
@@ -977,6 +998,9 @@ func TestMetricIsServerWide(t *testing.T) {
 		"pg_stat_statements.slow_query_count",
 		"pg_sys_cpu_usage_info.processor_time_percent",
 		"pg_stat_activity.blocked_count",
+		// scanWithObject: an object name, but no database (#985).
+		"pg_stat_connection_security.tls_below_13_count",
+		"pg_stat_connection_security.unencrypted_network_count",
 	} {
 		if !MetricIsServerWide(name) {
 			t.Errorf("MetricIsServerWide(%s) = false, want true", name)
@@ -1016,6 +1040,10 @@ func TestMetricClearsWhenAbsent(t *testing.T) {
 		"pg_sys_cpu_usage_info.processor_time_percent": false,
 		"pg_stat_database.deadlocks_delta":             false,
 		"pg_stat_statements.slow_query_count":          false,
+		// Emit a row, 0 when clean, for every connection with a fresh
+		// security snapshot (#985).
+		"pg_stat_connection_security.tls_below_13_count":        false,
+		"pg_stat_connection_security.unencrypted_network_count": false,
 		// Not in the registry at all.
 		"probe_staleness_ratio": false,
 	}
@@ -1091,18 +1119,39 @@ func TestMetricRegistryProbeName(t *testing.T) {
 func TestMetricProbeName(t *testing.T) {
 	ds := &Datastore{}
 	cases := map[string]string{
-		"pg_replication_slots.inactive_count": "pg_replication_slots",
-		"pg_stat_activity.blocked_count":      "pg_stat_activity",
-		"spock_resolutions.recent_count":      "spock_resolutions",
-		"table_last_autovacuum_hours":         "pg_stat_all_tables",
-		"pg_stat_archiver.failed_count_delta": "pg_stat_wal",
-		"age_percent":                         "pg_database",
-		"probe_staleness_ratio":               "",
+		"pg_replication_slots.inactive_count":            "pg_replication_slots",
+		"pg_stat_activity.blocked_count":                 "pg_stat_activity",
+		"spock_resolutions.recent_count":                 "spock_resolutions",
+		"table_last_autovacuum_hours":                    "pg_stat_all_tables",
+		"pg_stat_archiver.failed_count_delta":            "pg_stat_wal",
+		"age_percent":                                    "pg_database",
+		"pg_stat_connection_security.tls_below_13_count": "pg_stat_connection_security",
+		"probe_staleness_ratio":                          "",
 	}
 	for name, want := range cases {
 		if got := ds.MetricProbeName(name); got != want {
 			t.Errorf("MetricProbeName(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+// TestMetricRefreshesObjectName pins which metrics have an open alert's
+// object_name rewritten with each violating value: the
+// pg_stat_connection_security session counts, whose object_name
+// lists the offending sessions (GitHub issue #985), and no others.
+func TestMetricRefreshesObjectName(t *testing.T) {
+	ds := &Datastore{}
+	want := map[string]bool{
+		"pg_stat_connection_security.tls_below_13_count":        true,
+		"pg_stat_connection_security.unencrypted_network_count": true,
+	}
+	for _, name := range registryNames() {
+		if got := ds.MetricRefreshesObjectName(name); got != want[name] {
+			t.Errorf("MetricRefreshesObjectName(%q) = %v, want %v", name, got, want[name])
+		}
+	}
+	if ds.MetricRefreshesObjectName("probe_staleness_ratio") {
+		t.Error("MetricRefreshesObjectName(probe_staleness_ratio) = true, want false")
 	}
 }
 

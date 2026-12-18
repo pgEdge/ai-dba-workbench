@@ -451,3 +451,42 @@ func TestSystemPromptRestartGuidance(t *testing.T) {
 		t.Error("SystemPrompt should forbid ever suggesting pgwatch commands")
 	}
 }
+
+// TestSystemPromptDiagnosisGuidance guards the guidance added for issue
+// #959: Ellie blamed a missing index on connection-pool exhaustion,
+// recommended a third-party pooler not present in the estate and called a
+// 13.9 s to 0.608 ms improvement "23x faster". The web client carries the
+// same text as DIAGNOSIS_GUIDANCE in client/src/utils/analysisPrompts.ts.
+func TestSystemPromptDiagnosisGuidance(t *testing.T) {
+	for _, want := range []string{
+		"check the query statistics BEFORE attributing the problem to connection load",
+		`query_datastore (source "pg_stat_statements"`,
+		`source "pg_stat_all_tables"`,
+		"columns connection_id, database_name, queryid, query,",
+		"columns connection_id, database_name, schemaname, relname,",
+		"in alert analysis always the alert's connection",
+		"on that row's connection_id and database_name",
+		"also filter database_name to it in both lookups",
+		"join it to pg_database on dbid",
+		"through a database where pg_extension lists pg_stat_statements",
+		"ai_dba_wb_probe or ai_dba_wb_internal",
+		"schemaname not in pg_catalog, information_schema and pg_toast",
+		"with analyze set to false",
+		"placeholders such as $1",
+		"pooler at its own configured limit",
+		"no existing index covers the columns",
+		"the recommendation is unconfirmed",
+		"read the index definitions",
+		"index coverage is unconfirmed",
+		"ignore rows whose collected_at is well before the newest",
+		"only the 1,000 statements with the highest total_exec_time",
+		"missing index",
+		"Never name a third-party product",
+		"convert both to the same unit",
+		"13,900 ms / 0.608 ms, about 22,900 times faster",
+	} {
+		if !strings.Contains(SystemPrompt, want) {
+			t.Errorf("SystemPrompt should contain %q", want)
+		}
+	}
+}

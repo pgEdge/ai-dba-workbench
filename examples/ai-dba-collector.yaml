@@ -161,8 +161,8 @@ pool:
 
   # Maximum time (seconds) to wait for an available monitored connection
   # Probe execution will fail if timeout is exceeded
-  # Default: 60
-  monitored_max_wait_seconds: 60
+  # Default: 120
+  monitored_max_wait_seconds: 120
 
 #=========================================================================
 # PROBE SCHEDULER SETTINGS
@@ -340,5 +340,5 @@ scheduler:
 #   datastore_max_wait_seconds: 90
 #   max_connections_per_server: 15
 #   monitored_max_idle_seconds: 600
-#   monitored_max_wait_seconds: 90
+#   monitored_max_wait_seconds: 180
 # secret_file: /etc/ai-workbench/collector.secret

@@ -164,7 +164,7 @@ privileges and connection access levels.
 | `-revoke-connection` | Revoke connection access |
 | `-list-privileges` | List MCP privileges |
 | `-show-group-privileges` | Show group privileges |
-| `-register-privilege` | Register a new privilege |
+| `-register-privilege` | Register a new privilege; the identifier `*` is reserved for `All MCP Privileges` and is refused |
 | `-privilege string` | MCP privilege identifier |
 | `-privilege-type string` | Privilege type |
 | `-privilege-description string` | Description |

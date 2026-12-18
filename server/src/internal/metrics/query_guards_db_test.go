@@ -143,10 +143,8 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 				t.Errorf("delta at -%d min = %v, want %v", m, got, v)
 			}
 		}
-		// Nothing has been collected since -1 min, so the bucket at the
-		// window's end is not spanned by any accepted interval and its
-		// events are unknown rather than zero.
-		assertNullAt(t, delta, minutes(0))
+		// The window is half-open, so it has no bucket at its end.
+		assertNoPointAt(t, delta, minutes(0))
 	})
 
 	t.Run("gap wider than three intervals is rejected, two intervals accepted", func(t *testing.T) {
@@ -188,12 +186,12 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 		// after the last sample, are spanned by no accepted interval:
 		// nothing counts their events anywhere, so they are null exactly
 		// as the rate is rather than three confident zero bars.
-		for _, m := range []int{9, 8, 7, 2, 1, 0} {
+		for _, m := range []int{9, 8, 7, 2, 1} {
 			assertNullAt(t, delta, minutes(m))
 		}
 		// The rate never carries: every bucket without an accepted
 		// interval is null for it.
-		for _, m := range []int{10, 9, 8, 7, 5, 2, 1, 0} {
+		for _, m := range []int{10, 9, 8, 7, 5, 2, 1} {
 			assertNullAt(t, rate, minutes(m))
 		}
 		if got := len(nonNull(rate)); got != 2 {
@@ -214,7 +212,7 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 				t.Errorf("numbackends at -%d min = %v, want 5 (carried)", m, got)
 			}
 		}
-		for _, m := range []int{6, 5, 4, 3, 2, 1, 0} {
+		for _, m := range []int{6, 5, 4, 3, 2, 1} {
 			assertNullAt(t, s, minutes(m))
 		}
 	})
@@ -229,11 +227,11 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 		if len(series) != 6 {
 			t.Fatalf("got %d series, want 6 (three metrics for two connections)", len(series))
 		}
-		// A 10-minute window in 60-second buckets: generate_series is
-		// inclusive of the end, so 11 points.
+		// A 10-minute window in 60-second buckets: the window is
+		// half-open, so 10 points and none at its end.
 		for _, s := range series {
-			if len(s.Data) != 11 {
-				t.Errorf("%s has %d points, want 11", s.Name, len(s.Data))
+			if len(s.Data) != 10 {
+				t.Errorf("%s has %d points, want 10", s.Name, len(s.Data))
 				continue
 			}
 			for i, p := range s.Data {
@@ -246,8 +244,8 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 
 	t.Run("buckets are clamped to the probe interval", func(t *testing.T) {
 		// Connection 4 runs the probe every 300 s, so a one-hour window
-		// holds at most 12 buckets however many are requested: 13 points
-		// (the inclusive end) spaced 300 s apart.
+		// holds at most 12 buckets however many are requested: 12 points
+		// spaced 300 s apart.
 		window := windowSince(base, 60)
 		series, err := queryTimeSeriesData(ctx, pool, guardTestProbe,
 			[]int{4}, window, MetricFilters{}, 150, "avg",
@@ -256,8 +254,8 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		for _, s := range series {
-			if len(s.Data) != 13 {
-				t.Errorf("%s has %d points, want 13 (12 buckets plus the end)",
+			if len(s.Data) != 12 {
+				t.Errorf("%s has %d points, want 12",
 					s.Metric, len(s.Data))
 				continue
 			}
@@ -279,11 +277,13 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 		// the minute-spaced samples of connection 1 judged against a
 		// ten-second interval, every one of them looked like a four-fold
 		// collection gap and the whole series went blank.
-		window := windowSince(base, 4)
+		// The window runs a minute past base, so that the bucket after
+		// the last sample, at base, is inside it.
+		window := TimeWindow{Start: minutes(4), End: base.Add(time.Minute)}
 		query := func(t *testing.T, metrics ...string) []MetricSeries {
 			t.Helper()
 			series, err := queryTimeSeriesData(ctx, pool, guardTestProbe,
-				[]int{1}, window, MetricFilters{}, 4, "avg", metrics)
+				[]int{1}, window, MetricFilters{}, 5, "avg", metrics)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -356,8 +356,8 @@ func TestQueryTimeSeriesGuards_Integration(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		s := seriesByMetric(t, series, "numbackends")
-		if len(s.Data) != 2 {
-			t.Errorf("got %d points, want 2 (one bucket plus the end)", len(s.Data))
+		if len(s.Data) != 1 {
+			t.Errorf("got %d points, want 1", len(s.Data))
 		}
 	})
 }

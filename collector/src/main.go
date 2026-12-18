@@ -29,7 +29,7 @@ import (
 
 var (
 	// Version information
-	Version = "2.0.0-beta1"
+	Version = "2.0.0-beta2"
 
 	// Command line flags
 	configFile = flag.String("config", "", "Path to configuration file")

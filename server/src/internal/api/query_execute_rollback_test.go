@@ -16,7 +16,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/crypto"
@@ -423,21 +425,52 @@ func TestExecuteQuery_InvalidConnectionStringReportsError(t *testing.T) {
 	}
 }
 
-// TestExecuteQuery_ExplainAcquireFailureReportsError covers the
-// connection-acquisition failure inside the simple-protocol EXPLAIN
-// branch, which is a separate error path from the transactional one.
-func TestExecuteQuery_ExplainAcquireFailureReportsError(t *testing.T) {
+// TestExecuteQuery_ClosedPoolReportsError covers the failure to obtain a
+// connection from the temporary pool on each execution path: the
+// simple-protocol EXPLAIN branch, the read-only transaction's Begin and
+// the confirmed write path. openQueryPool connects before it returns, so
+// an unreachable server never gets this far; the test hook closes the
+// pool once it is open instead.
+func TestExecuteQuery_ClosedPoolReportsError(t *testing.T) {
 	h, pool, target, cleanup := newQueryExecTestHandler(t)
 	defer cleanup()
 
-	connID := seedQueryExecConnection(t, pool, target, "127.0.0.1", 1)
+	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
+	h.queryPoolHook = func(p *pgxpool.Pool) { p.Close() }
 
-	rec := postQuery(t, h, connID,
-		`{"query":"EXPLAIN SELECT * FROM connections WHERE id = $1"}`)
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d (body %q)",
-			rec.Code, http.StatusInternalServerError, rec.Body.String())
+	tests := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "explain acquire",
+			body:    `{"query":"EXPLAIN SELECT * FROM connections WHERE id = $1"}`,
+			wantMsg: "Failed to connect to database",
+		},
+		{
+			name:    "read-only begin",
+			body:    `{"query":"SELECT 1"}`,
+			wantMsg: "Failed to execute query",
+		},
+		{
+			name:    "write acquire",
+			body:    `{"query":"CREATE TEMP TABLE t (id int)","confirmed":true}`,
+			wantMsg: "Failed to connect to database",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postQuery(t, h, connID, tt.body)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want %d (body %q)",
+					rec.Code, http.StatusInternalServerError, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tt.wantMsg) {
+				t.Errorf("body = %q, want it to contain %q",
+					rec.Body.String(), tt.wantMsg)
+			}
+		})
 	}
 }
 
@@ -739,5 +772,45 @@ func TestSimpleRowValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecuteQuery_WriteAcquireFailure covers the write path when the
+// connection the pool opened cannot be acquired: the request context
+// ends just after openQueryPool connects, through the connect timing's
+// clock, which boundedConnect reads before and after the connect. The
+// timing is package state, so the test does not run in parallel.
+func TestExecuteQuery_WriteAcquireFailure(t *testing.T) {
+	h, pool, target, cleanup := newQueryExecTestHandler(t)
+	defer cleanup()
+	connID := seedQueryExecConnection(t, pool, target, target.host, target.port)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads atomic.Int32
+	restore := database.SetConnectTiming(database.ConnectTiming{
+		Now: func() time.Time {
+			if reads.Add(1) == 2 {
+				cancel()
+			}
+			return time.Now()
+		},
+	})
+	defer restore()
+
+	req := withSuperuser(httptest.NewRequestWithContext(reqCtx,
+		http.MethodPost, "/api/v1/connections/1/query",
+		strings.NewReader(`{"query":"CREATE TABLE issue955_never (c int)",`+
+			`"confirmed":true}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.executeQuery(rec, req, connID)
+
+	if rec.Code != http.StatusInternalServerError ||
+		!strings.Contains(rec.Body.String(), "Failed to connect to database") {
+		t.Errorf("status %d, body %q", rec.Code, rec.Body.String())
+	}
+	if reads.Load() != 2 {
+		t.Errorf("connect timing read %d times, want 2", reads.Load())
 	}
 }

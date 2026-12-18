@@ -343,6 +343,15 @@ The following properties control lockout behavior:
 - `max_user_token_days` controls the maximum lifetime in days for user-created
   tokens; a value of `0` allows you to use tokens with unlimited lifetime.
 
+A successful login does not clear the failure count for an IP address;
+failed attempts expire only when the rate-limit window passes. Behind a
+reverse proxy, set `http.trusted_proxies` to the proxy's address, because
+otherwise every request arrives from the proxy's address and all clients
+share one failure count, so a few mistyped passwords from anyone can block
+password login for everyone until the window passes. The server prints a
+warning at start-up when password login is enabled and
+`http.trusted_proxies` is empty.
+
 You can use the following command to re-enable a locked account and reset the
 number of failed login attempts:
 

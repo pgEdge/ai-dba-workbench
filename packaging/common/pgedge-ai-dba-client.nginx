@@ -27,26 +27,32 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
-    # Proxy API requests to AI DBA server
+    # Proxy API requests to AI DBA server. Use 127.0.0.1 rather than
+    # localhost: localhost resolves to both 127.0.0.1 and ::1, and nginx
+    # alternates between them, so requests would reach the server from two
+    # different addresses.
     location /api/ {
-        proxy_pass http://localhost:8443;
+        proxy_pass http://127.0.0.1:8443;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Timeouts for long-running LLM requests
+        # Timeouts for long-running LLM requests; the read timeout allows
+        # maintenance SQL run from Ask Ellie up to four minutes
         proxy_connect_timeout 90s;
         proxy_send_timeout 90s;
-        proxy_read_timeout 90s;
+        proxy_read_timeout 300s;
     }
 
-    # Proxy MCP endpoint
+    # Proxy MCP endpoint (127.0.0.1 rather than localhost, as above)
     location /mcp/ {
-        proxy_pass http://localhost:8443;
+        proxy_pass http://127.0.0.1:8443;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -66,16 +72,32 @@ server {
 
 # HTTPS configuration (uncomment and configure for production)
 # server {
-#     listen 443 ssl http2;
+#     listen 443 ssl;
+#     # The http2 directive needs nginx 1.25.1 or later; on older nginx,
+#     # drop it and use "listen 443 ssl http2;" instead.
+#     http2 on;
 #     server_name ai-dba.example.com;
 #
 #     ssl_certificate /etc/ssl/certs/ai-dba.example.com.crt;
 #     ssl_certificate_key /etc/ssl/private/ai-dba.example.com.key;
 #
-#     # Modern SSL configuration
-#     ssl_protocols TLSv1.2 TLSv1.3;
-#     ssl_ciphers HIGH:!aNULL:!MD5;
-#     ssl_prefer_server_ciphers on;
+#     # Modern TLS configuration: TLS 1.3 only. TLS 1.3 cipher suites are
+#     # all strong, so no ssl_ciphers list is needed and the client may
+#     # choose among them.
+#     ssl_protocols TLSv1.3;
+#     ssl_prefer_server_ciphers off;
+#
+#     # Hybrid post-quantum key exchange, falling back to classical
+#     # curves (including P-384) for older clients. Requires the OpenSSL
+#     # that nginx loads at runtime to be 3.5 or later, which can differ
+#     # from the version nginx was built against; omit this line on older
+#     # OpenSSL, because nginx refuses to start with an unknown group.
+#     # ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1:prime256v1;
+#
+#     add_header Strict-Transport-Security "max-age=31536000" always;
 #
 #     # ... rest of config same as HTTP block above ...
+#     # If the server's own TLS listener is enabled, change each
+#     # "proxy_pass http://127.0.0.1:8443" to https://127.0.0.1:8443; see
+#     # docs/admin-guide/upgrading-to-2.0.md.
 # }

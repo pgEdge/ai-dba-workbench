@@ -9,6 +9,7 @@
  */
 
 import type { ToolDefinition } from './chatTypes';
+import { DIAGNOSIS_GUIDANCE } from '../../utils/analysisPrompts';
 
 // ---------------------------------------------------------------
 // Compaction thresholds
@@ -114,6 +115,7 @@ RESPONSE GUIDELINES:
 - When showing query results, format them clearly
 - If a tool call fails, explain the error and suggest alternatives
 - When reporting database-specific metrics, always quote the database name (e.g., "The **ecommerce** database has 55 GB of data")
+${DIAGNOSIS_GUIDANCE}
 
 WORKBENCH COMPONENTS AND RESTARTING THEM:
 The pgEdge AI DBA Workbench is itself composed of four services: the server, the collector, the alerter, and the web client. Their binaries/images are named ai-dba-server, ai-dba-collector, ai-dba-alerter, and ai-dba-client. The collector (ai-dba-collector) is the component that gathers metrics from the monitored PostgreSQL servers.
@@ -172,7 +174,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
     {
         name: 'query_database',
         description:
-            'Execute a read-only SQL query on a monitored database connection',
+            'Execute a read-only SQL query on a monitored database connection. The Result line at the top states the rows shown and whether more exist. Values over 200 characters are truncated and output stops at 20,000 characters, so select only the columns you need.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -182,7 +184,11 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                 },
                 limit: {
                     type: 'integer',
-                    description: 'Max rows to return (default 100)',
+                    description: 'Max rows to return (default 100, max 1000)',
+                },
+                offset: {
+                    type: 'integer',
+                    description: 'Rows to skip, for paging (default 0)',
                 },
                 connection_id: {
                     type: 'integer',
@@ -255,7 +261,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
     {
         name: 'get_schema_info',
         description:
-            'List the schemas, tables, views and columns inside one monitored database. It never lists the databases on a server; use query_database on pg_database for that',
+            'List the schemas, tables, views and columns inside one monitored database. It never lists the databases on a server; use query_database on pg_database for that. Columns are returned only when 10 or fewer tables match; narrow with table_filter or schema_name plus table_name',
         inputSchema: {
             type: 'object',
             properties: {
@@ -263,6 +269,16 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                     type: 'string',
                     description:
                         'Schema name to inspect (default: all schemas)',
+                },
+                table_name: {
+                    type: 'string',
+                    description:
+                        'Exact table whose columns to return. Requires schema_name',
+                },
+                table_filter: {
+                    type: 'string',
+                    description:
+                        'Case-insensitive part of a table name',
                 },
             },
             required: [],
@@ -390,7 +406,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
         // (queryDatastoreInputSchema). Change both together.
         name: 'query_datastore',
         description:
-            'Query one DATASTORE source (a metrics probe, or alerts, blackouts, connections and other configuration) with structured parameters; SQL is not accepted. Call describe_datastore first to list sources and columns. Use query_metrics for counter rates.',
+            'Query one DATASTORE source (a metrics probe, or alerts, blackouts, connections and other configuration) with structured parameters; SQL is not accepted. Call describe_datastore first to list sources and columns. Name the columns you need and filter or order_by so page 1 answers; long values are cut unless you name their columns, and the line before the rows gives the total and the next page. Use query_metrics for counter rates.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -403,7 +419,7 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                     type: 'array',
                     items: { type: 'string' },
                     description:
-                        'Columns to return. Defaults to every column of the source; with shape aggregate, the columns to aggregate.',
+                        'Columns to return. Defaults to every column of the source, with text and JSON values over 200 characters cut; with shape aggregate, the columns to aggregate.',
                 },
                 connection_ids: {
                     type: 'array',
@@ -502,9 +518,9 @@ export const CHAT_TOOLS: ToolDefinition[] = [
                 page_size: {
                     type: 'integer',
                     minimum: 1,
-                    maximum: 1000,
-                    default: 100,
-                    description: 'Rows per page. Keep it small to save tokens.',
+                    maximum: 200,
+                    default: 50,
+                    description: 'Rows per page; default 50, at most 200.',
                 },
                 explain: {
                     type: 'boolean',

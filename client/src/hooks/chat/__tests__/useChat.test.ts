@@ -11,6 +11,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useChat } from '../useChat';
+import { ChatLoopError } from '../chatLoopError';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -394,6 +395,57 @@ describe('useChat', () => {
             expect(result.current.error).toBe('LLM error');
             expect(result.current.messages.length).toBe(2); // user + error
             expect(result.current.messages[1].isError).toBe(true);
+
+            consoleSpy.mockRestore();
+        });
+
+        it('shows text written before a loop error ahead of it', async () => {
+            mockRunAgenticLoop.mockRejectedValue(
+                new ChatLoopError('LLM error', 'Found the outlier.'),
+            );
+            const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+            const { result } = renderHook(() => useChat());
+
+            await act(async () => {
+                await result.current.sendMessage('Hello');
+            });
+
+            expect(result.current.error).toBe('LLM error');
+            expect(result.current.messages[1]).toMatchObject({
+                content: [
+                    { type: 'text', text: 'Found the outlier.' },
+                    {
+                        type: 'text',
+                        text: 'Sorry, an error occurred: LLM error',
+                    },
+                ],
+                isError: true,
+            });
+
+            consoleSpy.mockRestore();
+        });
+
+        it('keeps the tool targets of a loop error for its SQL', async () => {
+            const activity = [{
+                name: 'query_database',
+                status: 'completed' as const,
+                connectionId: 3,
+                databaseName: 'app',
+            }];
+            mockRunAgenticLoop.mockRejectedValue(
+                new ChatLoopError('LLM error', 'Found the outlier.', activity),
+            );
+            const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+            const { result } = renderHook(() => useChat());
+
+            await act(async () => {
+                await result.current.sendMessage('Hello');
+            });
+
+            expect(result.current.messages[1].isError).toBe(true);
+            expect(result.current.messages[1].activity).toEqual(activity);
 
             consoleSpy.mockRestore();
         });

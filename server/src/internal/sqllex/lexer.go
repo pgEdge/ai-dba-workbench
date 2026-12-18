@@ -17,6 +17,13 @@
 // session or database state (see CallsSideEffectingFunction). The query
 // endpoint in package api and the MCP tools in package tools both
 // classify statements with it, so a statement reads the same to both.
+//
+// The read-only checks built on it are guardrails, not a security
+// boundary: SQL built at runtime, for example by a user-defined function
+// using PL/pgSQL EXECUTE, cannot be caught by any check on the statement
+// text. The real control is the monitored connection's role, which
+// should hold no write privileges and no EXECUTE on dblink, tablefunc
+// or the server-side file functions.
 package sqllex
 
 import "strings"

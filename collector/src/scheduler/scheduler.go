@@ -64,7 +64,46 @@ type ProbeScheduler struct {
 	// startupJitter bounds the random delay applied before the first
 	// execution of a past-due probe.
 	startupJitter time.Duration
+
+	// failedConnectFloor is the least time after a probe starts at which
+	// it stores a failed connect in connections.connection_error; see
+	// scheduleFailedConnect. now and afterFunc are its clock, replaceable
+	// so that tests need not wait in real time.
+	failedConnectFloor time.Duration
+	now                func() time.Time
+	afterFunc          func(d time.Duration, f func()) (stop func() bool)
+
+	// pendingFailures holds, by connection ID, the failed-connect write
+	// scheduleFailedConnect has deferred and not yet made. A connection
+	// has at most one, so the probes that fail on it whilst one waits add
+	// nothing, and a probe that connects cancels it.
+	pendingFailures      map[int]*pendingFailure
+	pendingFailuresMutex sync.Mutex
 }
+
+// pendingFailure is a failed-connect write waiting on its timer.
+type pendingFailure struct {
+	stop func() bool
+}
+
+// failedConnectMargin is added to MonitoredLookupTimeout and
+// MonitoredConnectTimeout to give the failed-connect floor. pgx resolves
+// the host name, within MonitoredLookupTimeout, and only then starts
+// connect_timeout, so a filtered port fails at most that sum after pgx
+// starts to connect, which is after the probe started: the probe still
+// has to open its pool, build and parse the connection string and take
+// the connection's slot and lock first, which takes milliseconds unless
+// another probe on the same connection holds them. Without the margin a
+// refused port would be stored at exactly the floor whilst a filtered
+// one behind the slowest permitted lookup is stored that much later.
+const failedConnectMargin = time.Second
+
+// defaultFailedConnectFloor is the failedConnectFloor NewProbeScheduler
+// sets. It is a variable so that the package's tests can lower it for
+// every scheduler they build, rather than wait it out on each failed
+// connect.
+var defaultFailedConnectFloor = database.MonitoredLookupTimeout +
+	database.MonitoredConnectTimeout + failedConnectMargin
 
 // defaultMaxConcurrentProbes is used when the supplied configuration
 // reports a non-positive cap, which would otherwise deadlock every
@@ -123,6 +162,121 @@ func NewProbeScheduler(datastore *database.Datastore, poolManager *database.Moni
 		connSlots:        make(map[int]chan struct{}),
 		maxProbesPerConn: perConn,
 		startupJitter:    jitter,
+
+		failedConnectFloor: defaultFailedConnectFloor,
+		now:                time.Now,
+		afterFunc:          timerAfterFunc,
+		pendingFailures:    make(map[int]*pendingFailure),
+	}
+}
+
+// timerAfterFunc runs f in its own goroutine after d, returning the
+// timer's Stop.
+func timerAfterFunc(d time.Duration, f func()) func() bool {
+	return time.AfterFunc(d, f).Stop
+}
+
+// failedConnectDelay returns how long a failed connect found by a probe
+// that started at startTime must wait before it is stored, so that it
+// is written failedConnectFloor after the probe started and no sooner.
+// The server returns connections.connection_error, so the moment it is
+// written is visible to anyone who can save a connection and poll it. A
+// refused port, a failed password or a peer that closes fails within
+// milliseconds, whilst a filtered port or a silent host fails only when
+// connect_timeout expires, so writing at once would tell them apart and
+// let such a user scan the hosts and ports the collector can reach.
+// Holding every failure to the floor makes them look alike.
+func (ps *ProbeScheduler) failedConnectDelay(startTime time.Time) time.Duration {
+	return ps.failedConnectFloor - ps.now().Sub(startTime)
+}
+
+// scheduleFailedConnect stores msg as the connection's error once
+// failedConnectDelay has passed, or at once if it already has. The wait
+// runs on a timer rather than in the probe, so that the probe gives its
+// global and per-connection slots back as soon as it has failed instead
+// of keeping them from probes on reachable servers. A connection already
+// waiting on a write keeps that one. The timer is tracked in ps.wg and
+// Stop cancels it, so it neither outlives the scheduler nor writes
+// during shutdown.
+func (ps *ProbeScheduler) scheduleFailedConnect(connectionID int, startTime time.Time, msg string) {
+	delay := ps.failedConnectDelay(startTime)
+	if delay <= 0 {
+		ps.storeConnectionError(connectionID, &msg)
+		return
+	}
+
+	ps.pendingFailuresMutex.Lock()
+	defer ps.pendingFailuresMutex.Unlock()
+	if _, waiting := ps.pendingFailures[connectionID]; waiting || ps.stopping() {
+		return
+	}
+	pending := &pendingFailure{}
+	ps.pendingFailures[connectionID] = pending
+	ps.wg.Add(1)
+	pending.stop = ps.afterFunc(delay, func() {
+		defer ps.wg.Done()
+		ps.pendingFailuresMutex.Lock()
+		current := ps.pendingFailures[connectionID] == pending
+		if current {
+			delete(ps.pendingFailures, connectionID)
+		}
+		ps.pendingFailuresMutex.Unlock()
+		if !current || ps.stopping() {
+			return
+		}
+		ps.storeConnectionError(connectionID, &msg)
+	})
+}
+
+// cancelFailedConnect drops the failed-connect write waiting for
+// connectionID, if there is one, because a later probe has connected.
+func (ps *ProbeScheduler) cancelFailedConnect(connectionID int) {
+	ps.pendingFailuresMutex.Lock()
+	defer ps.pendingFailuresMutex.Unlock()
+	ps.dropPendingFailure(connectionID)
+}
+
+// dropPendingFailure removes connectionID's pending write and stops its
+// timer, releasing the timer's hold on ps.wg if it had not yet fired; a
+// timer that has already fired finds itself removed and returns without
+// writing. The caller holds pendingFailuresMutex.
+func (ps *ProbeScheduler) dropPendingFailure(connectionID int) {
+	pending, ok := ps.pendingFailures[connectionID]
+	if !ok {
+		return
+	}
+	delete(ps.pendingFailures, connectionID)
+	if pending.stop() {
+		ps.wg.Done()
+	}
+}
+
+// storeConnectionError writes msg to the connection's connection_error,
+// or clears it when msg is nil. Writing an error also drops the cached
+// pool, so that the next probe dials afresh.
+func (ps *ProbeScheduler) storeConnectionError(connectionID int, msg *string) {
+	dsCtx, dsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dsCancel()
+
+	dsConn, dsErr := ps.datastore.GetConnectionWithContext(dsCtx)
+	if dsErr != nil {
+		logger.Errorf("Failed to get datastore connection for connection error update: %v", dsErr)
+		return
+	}
+	defer ps.datastore.ReturnConnection(dsConn)
+
+	if msg == nil {
+		if setErr := database.SetConnectionError(dsCtx, dsConn, connectionID, nil); setErr != nil {
+			logger.Errorf("Failed to clear connection error for connection %d: %v", connectionID, setErr)
+		}
+		return
+	}
+	if setErr := database.SetConnectionError(dsCtx, dsConn, connectionID, msg); setErr != nil {
+		logger.Errorf("Failed to set connection error for connection %d: %v", connectionID, setErr)
+	}
+	// Remove the cached pool so the next probe cycle creates a fresh one
+	if removeErr := ps.poolManager.RemovePool(connectionID); removeErr != nil {
+		logger.Errorf("Failed to remove cached pool for connection %d: %v", connectionID, removeErr)
 	}
 }
 
@@ -647,6 +801,14 @@ func classifyProbeResult(metrics []map[string]any, err error) extensionStatus {
 	}
 }
 
+// logSlotWait logs a probe skipped because its context ended whilst it
+// waited for one of the connection's pool slots, which every other probe
+// on that server was holding; it is not a connection failure.
+func logSlotWait(probeName, connName string, maxWaitSeconds int) {
+	logger.Errorf("Skipping probe %s on %s: no connection slot became free within %d seconds; consider raising pool.max_connections_per_server or pool.monitored_max_wait_seconds",
+		probeName, connName, maxWaitSeconds)
+}
+
 // executeProbeForConnection executes a probe against a single monitored connection
 func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) {
 	config := probe.GetConfig()
@@ -664,7 +826,7 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		logger.Infof("Connection %d (%s) was updated, invalidated cached pool", conn.ID, conn.Name)
 	}
 
-	startTime := time.Now()
+	startTime := ps.now()
 
 	// Create a timeout context for this probe execution using configured timeout
 	// This ensures that if a connection hangs, we don't wait forever
@@ -680,38 +842,52 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 	var connectionError bool
 	var connectionErrorMsg string
 	var extStatus extensionStatus
+	var executed bool
 	if probe.IsDatabaseScoped() {
 		// Execute probe for each database and collect metrics
-		allMetrics, databases, connectionError, connectionErrorMsg, extStatus = ps.executeProbeForAllDatabases(execCtx, probe, conn)
+		allMetrics, databases, connectionError, connectionErrorMsg, extStatus, executed = ps.executeProbeForAllDatabases(execCtx, probe, conn)
 	} else {
 		// Execute probe once for the connection
-		allMetrics, connectionError, connectionErrorMsg, extStatus = ps.executeProbeForServerWide(execCtx, probe, conn)
+		allMetrics, connectionError, connectionErrorMsg, extStatus, executed = ps.executeProbeForServerWide(execCtx, probe, conn)
 	}
 
-	// Check if we hit the timeout
+	// Check if we hit the timeout. A probe that timed out after it had
+	// connected is recorded as unavailable. One that timed out before any
+	// connection was established, which happens when
+	// monitored_max_wait_seconds is shorter than the time the dial takes
+	// to fail, has failed to connect like any other, so it falls through
+	// to store StoredConnectionError; returning here would leave the
+	// connection shown as initializing rather than offline.
 	if execCtx.Err() == context.DeadlineExceeded {
 		logger.Errorf("Probe %s execution timed out for connection %s (timeout: %d seconds)",
 			config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
-		// Record timeout as unavailable
-		var extName *string
-		if ep, ok := probe.(probes.ExtensionProbe); ok {
-			name := ep.GetExtensionName()
-			extName = &name
+		if !connectionError {
+			// Record timeout as unavailable
+			var extName *string
+			if ep, ok := probe.(probes.ExtensionProbe); ok {
+				name := ep.GetExtensionName()
+				extName = &name
+			}
+			reason := "probe execution timed out"
+			ps.recordAvailability(conn.ID, config.Name, extName, false, &reason)
+			return
 		}
-		reason := "probe execution timed out"
-		ps.recordAvailability(conn.ID, config.Name, extName, false, &reason)
-		return
 	}
 
 	// If we have metrics, store them all at once
 	metricsStored := 0
+	var storeErr error
 	if len(allMetrics) > 0 {
-		metricsStored = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
+		metricsStored, storeErr = ps.storeMetrics(ctx, probe, conn.ID, timestamp, allMetrics)
 	}
 
 	// Log a single comprehensive message
 	duration := time.Since(startTime)
-	if metricsStored > 0 {
+	switch {
+	case storeErr != nil:
+		logger.Infof("Probe %s on %s completed in %.2fms (%d metrics collected, none stored)",
+			config.Name, conn.Name, float64(duration.Microseconds())/1000.0, len(allMetrics))
+	case metricsStored > 0:
 		if probe.IsDatabaseScoped() && len(databases) > 0 {
 			logger.Infof("Probe %s on %s in databases %v stored %d metrics in %.2fms",
 				config.Name, conn.Name, databases, metricsStored, float64(duration.Microseconds())/1000.0)
@@ -719,7 +895,7 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 			logger.Infof("Probe %s on %s stored %d metrics in %.2fms",
 				config.Name, conn.Name, metricsStored, float64(duration.Microseconds())/1000.0)
 		}
-	} else {
+	default:
 		logger.Infof("Probe %s on %s completed in %.2fms (no metrics collected)",
 			config.Name, conn.Name, float64(duration.Microseconds())/1000.0)
 	}
@@ -738,41 +914,61 @@ func (ps *ProbeScheduler) executeProbeForConnection(ctx context.Context, probe p
 		}
 	}
 
-	if errorChanged {
-		dsCtx, dsCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dsCancel()
-
-		dsConn, dsErr := ps.datastore.GetConnectionWithContext(dsCtx)
-		if dsErr != nil {
-			logger.Errorf("Failed to get datastore connection for connection error update: %v", dsErr)
-		} else {
-			if connectionError {
-				if setErr := database.SetConnectionError(dsCtx, dsConn, conn.ID, &connectionErrorMsg); setErr != nil {
-					logger.Errorf("Failed to set connection error for connection %d: %v", conn.ID, setErr)
-				}
-				// Remove the cached pool so the next probe cycle creates a fresh one
-				if removeErr := ps.poolManager.RemovePool(conn.ID); removeErr != nil {
-					logger.Errorf("Failed to remove cached pool for connection %d: %v", conn.ID, removeErr)
-				}
-			} else {
-				if setErr := database.SetConnectionError(dsCtx, dsConn, conn.ID, nil); setErr != nil {
-					logger.Errorf("Failed to clear connection error for connection %d: %v", conn.ID, setErr)
-				}
-			}
-			ps.datastore.ReturnConnection(dsConn)
+	// Only a probe that ran on the server cancels a failed-connect write
+	// still waiting; one skipped for want of a slot or a pool says
+	// nothing about whether the server can be reached.
+	switch {
+	case connectionError && errorChanged:
+		ps.scheduleFailedConnect(conn.ID, startTime, connectionErrorMsg)
+	case !connectionError:
+		if executed {
+			ps.cancelFailedConnect(conn.ID)
+		}
+		if errorChanged {
+			ps.storeConnectionError(conn.ID, nil)
 		}
 	}
 
-	// Record probe availability (skip if we already recorded a connection error)
-	if !connectionError {
-		var extName *string
-		if ep, ok := probe.(probes.ExtensionProbe); ok {
-			name := ep.GetExtensionName()
-			extName = &name
-		}
-
+	var extName *string
+	if ep, ok := probe.(probes.ExtensionProbe); ok {
+		name := ep.GetExtensionName()
+		extName = &name
+	}
+	if shouldRecordAvailability(connectionError, executed, storeErr, extName) {
 		available, reason := availabilityVerdict(metricsStored, extName, extStatus)
 		ps.recordAvailability(conn.ID, config.Name, extName, available, reason)
+	}
+}
+
+// shouldRecordAvailability decides whether a probe run that did not time
+// out is recorded in probe_availability at all, from whether it hit a
+// connection error, whether any execution of the probe completed (see
+// executeProbeForServerWide and executeProbeForAllDatabases), the error
+// from storing its metrics, and the extension the probe depends on (nil
+// when it depends on none).
+//
+// A connection error has already been recorded on the connection. For
+// the rest, recording a run as available advances
+// probe_availability.last_collected, which the alerter reads as "this
+// probe's data is current": the staleness check and the absence-driven
+// recoveries rely on it, and the pg_settings TLS flags read it as the
+// newest snapshot being re-confirmed. A run whose metrics could not be
+// stored, or in which no execution of a probe without an extension
+// completed, collected nothing current and so is not recorded. Nor is it
+// recorded as unavailable: probe_unavailable fires on the first such
+// record, and a failed store or query is more often a transient fault
+// than the probe going away for good. Leaving the row as it was lets the
+// staleness check report a failure that persists. An ExtensionProbe
+// whose every execution failed is still recorded, as unavailable, by
+// availabilityVerdict, which leaves last_collected alone.
+func shouldRecordAvailability(connectionError, executed bool, storeErr error, extName *string) bool {
+	switch {
+	case connectionError, storeErr != nil:
+		return false
+	case !executed && extName == nil:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -843,28 +1039,37 @@ func isClosedPoolError(err error) bool {
 
 // executeProbeForAllDatabases executes a database-scoped probe for all
 // databases and returns all collected metrics, the database list, whether
-// the connection failed along with the message describing it, and what the
-// run learned about the probe's required extension.
-func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, []string, bool, string, extensionStatus) {
+// the connection failed along with the message describing it, what the
+// run learned about the probe's required extension, and whether the run
+// executed: true when the probe ran without error (or found its extension
+// missing) in at least one database, or the server had no database to
+// run it in, and false when every attempt failed. A probe that reads a
+// server-wide view (probes.ServerWideViewProbe) is executed only until one
+// database reports its extension present, default database first.
+func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, []string, bool, string, extensionStatus, bool) {
 	config := probe.GetConfig()
 	var allMetrics []map[string]any
 	extStatus := extensionUnknown
+	// A probe reading a server-wide view needs only one database that
+	// has its extension, so the visit ends at the first one that does
+	// and returns successfully (GitHub issue #762).
+	serverWideView := probes.ReadsServerWideView(probe)
 
 	// Acquire a connection to the monitored server, detect its PostgreSQL
 	// version and list the databases the probe should visit.
 	monitoredDB, pgVersion, databases, connFailed, errMsg, ok := ps.prepareDatabaseScopedProbe(ctx, config, conn)
 	if !ok {
-		return allMetrics, databases, connFailed, errMsg, extStatus
+		return allMetrics, databases, connFailed, errMsg, extStatus, false
 	}
 
 	// Execute the probe on the database the existing connection is already
 	// attached to, which also returns that connection to the pool.
-	defaultMetrics, currentDB, defaultStatus, ok := ps.executeProbeOnDefaultDatabase(
+	defaultMetrics, currentDB, defaultStatus, executed, ok := ps.executeProbeOnDefaultDatabase(
 		ctx, probe, conn, monitoredDB, databases, pgVersion)
 	extStatus = extStatus.merge(defaultStatus)
 	allMetrics = append(allMetrics, defaultMetrics...)
-	if !ok {
-		return allMetrics, databases, false, "", extStatus
+	if !ok || (serverWideView && defaultStatus == extensionPresent) {
+		return allMetrics, databases, false, "", extStatus, executed
 	}
 
 	// Execute probe for remaining databases (skip the one we already did)
@@ -880,12 +1085,16 @@ func (ps *ProbeScheduler) executeProbeForAllDatabases(ctx context.Context, probe
 			break
 		}
 
-		metrics, status := ps.executeProbeOnDatabase(ctx, probe, conn, dbName, pgVersion)
+		metrics, status, dbExecuted := ps.executeProbeOnDatabase(ctx, probe, conn, dbName, pgVersion)
 		extStatus = extStatus.merge(status)
+		executed = executed || dbExecuted
 		allMetrics = append(allMetrics, metrics...)
+		if serverWideView && status == extensionPresent {
+			break
+		}
 	}
 
-	return allMetrics, databases, false, "", extStatus
+	return allMetrics, databases, false, "", extStatus, executed
 }
 
 // prepareDatabaseScopedProbe acquires a connection to a monitored server
@@ -916,16 +1125,20 @@ func (ps *ProbeScheduler) prepareDatabaseScopedProbe(ctx context.Context, config
 				config.Name, conn.Name)
 			return nil, 0, nil, false, "", false
 		}
+		if errors.Is(err, database.ErrNoConnectionSlot) {
+			logSlotWait(config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			return nil, 0, nil, false, "", false
+		}
 
 		// Check if this was a timeout/cancellation
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to monitored database %s for probe %s: %v",
 				conn.Name, config.Name, err)
 		}
-		return nil, 0, nil, true, fmt.Sprintf("connection error: %v", err), false
+		return nil, 0, nil, true, database.StoredConnectionError, false
 	}
 
 	// Detect and cache PostgreSQL version
@@ -961,9 +1174,11 @@ func (ps *ProbeScheduler) prepareDatabaseScopedProbe(ctx context.Context, config
 // connection may not match databases[0] (the sorted list), so
 // current_database() is queried to avoid labeling results with the wrong
 // name. It returns the metrics collected, the name of that database, what
-// the execution learned about the probe's required extension, and whether
-// the caller should carry on with the remaining databases.
-func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, monitoredDB *pgxpool.Conn, databases []string, pgVersion int) ([]map[string]any, string, extensionStatus, bool) {
+// the execution learned about the probe's required extension, whether the
+// execution completed (see executedOK; true when there is no database to
+// run in), and whether the caller should carry on with the remaining
+// databases.
+func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, monitoredDB *pgxpool.Conn, databases []string, pgVersion int) ([]map[string]any, string, extensionStatus, bool, bool) {
 	config := probe.GetConfig()
 	var allMetrics []map[string]any
 	var currentDB string
@@ -971,14 +1186,14 @@ func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, pro
 
 	if len(databases) == 0 {
 		ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
-		return allMetrics, currentDB, extStatus, true
+		return allMetrics, currentDB, extStatus, true, true
 	}
 
-	if err := monitoredDB.QueryRow(ctx, "SELECT current_database()").Scan(&currentDB); err != nil {
+	if err := monitoredDB.QueryRow(ctx, sqlmarker.Tag("SELECT current_database()")).Scan(&currentDB); err != nil {
 		ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
 		logger.Errorf("Error querying current_database() for probe %s on %s: %v",
 			config.Name, conn.Name, err)
-		return allMetrics, currentDB, extStatus, false
+		return allMetrics, currentDB, extStatus, false, false
 	}
 
 	// Execute probe on the current database using the existing connection
@@ -1003,16 +1218,23 @@ func (ps *ProbeScheduler) executeProbeOnDefaultDatabase(ctx context.Context, pro
 	// Return the connection now that we're done with the default database
 	ps.poolManager.ReturnConnection(conn.ID, monitoredDB)
 
-	return allMetrics, currentDB, extStatus, true
+	return allMetrics, currentDB, extStatus, executedOK(err), true
+}
+
+// executedOK reports whether one probe.Execute call completed: it
+// returned without error, or found the probe's extension missing, which
+// is a definite answer rather than a failure.
+func executedOK(err error) bool {
+	return err == nil || errors.Is(err, probes.ErrExtensionNotInstalled)
 }
 
 // executeProbeOnDatabase executes a database-scoped probe against one named
 // database on a monitored connection, acquiring and returning its own
-// connection, and reports the metrics collected along with what the
-// execution learned about the probe's required extension. Every failure is
-// logged and yields no metrics, so that the caller can move on to the next
-// database.
-func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, dbName string, pgVersion int) ([]map[string]any, extensionStatus) {
+// connection, and reports the metrics collected, what the execution
+// learned about the probe's required extension, and whether it completed
+// (see executedOK). Every failure is logged and yields no metrics, so that
+// the caller can move on to the next database.
+func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection, dbName string, pgVersion int) ([]map[string]any, extensionStatus, bool) {
 	config := probe.GetConfig()
 	extStatus := extensionUnknown
 
@@ -1024,17 +1246,17 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		if isClosedPoolError(err) {
 			logger.Debugf("Skipping closed pool error for probe %s on %s/%s (another probe already reported the connection failure)",
 				config.Name, conn.Name, dbName)
-			return nil, extStatus
+			return nil, extStatus, false
 		}
 
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s/%s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, dbName, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s/%s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, dbName, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to %s/%s for probe %s: %v",
 				conn.Name, dbName, config.Name, err)
 		}
-		return nil, extStatus
+		return nil, extStatus, false
 	}
 
 	// Execute probe
@@ -1050,13 +1272,13 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		// this database, and the scheduler records that separately.
 		logger.Debugf("Probe %s skipped on %s/%s: %v",
 			config.Name, conn.Name, dbName, err)
-		return nil, extStatus
+		return nil, extStatus, true
 	}
 
 	if err != nil {
 		logger.Errorf("Error executing probe %s on database %s/%s: %v",
 			config.Name, conn.Name, dbName, err)
-		return nil, extStatus
+		return nil, extStatus, false
 	}
 
 	if len(metrics) > 0 {
@@ -1064,10 +1286,10 @@ func (ps *ProbeScheduler) executeProbeOnDatabase(ctx context.Context, probe prob
 		for j := range metrics {
 			metrics[j]["_database_name"] = dbName
 		}
-		return metrics, extStatus
+		return metrics, extStatus, true
 	}
 
-	return nil, extStatus
+	return nil, extStatus, true
 }
 
 // databaseListQuery lists the databases the collector should visit on a
@@ -1115,8 +1337,11 @@ func (ps *ProbeScheduler) getDatabaseList(ctx context.Context, conn *pgxpool.Con
 	return databases, nil
 }
 
-// executeProbeForServerWide executes a server-wide probe and returns collected metrics
-func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, bool, string, extensionStatus) {
+// executeProbeForServerWide executes a server-wide probe and returns the
+// collected metrics, whether the connection failed along with the message
+// describing it, what the run learned about the probe's required
+// extension, and whether the execution completed (see executedOK).
+func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe probes.MetricsProbe, conn database.MonitoredConnection) ([]map[string]any, bool, string, extensionStatus, bool) {
 	config := probe.GetConfig()
 	var metrics []map[string]any
 	extStatus := extensionUnknown
@@ -1125,7 +1350,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 	if ctx.Err() != nil {
 		logger.Errorf("Error getting connection for probe %s on %s: context already canceled",
 			config.Name, conn.Name)
-		return metrics, false, "", extStatus
+		return metrics, false, "", extStatus, false
 	}
 
 	// Get connection to the monitored server
@@ -1138,19 +1363,22 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 		if isClosedPoolError(err) {
 			logger.Debugf("Skipping closed pool error for probe %s on %s (another probe already reported the connection failure)",
 				config.Name, conn.Name)
-			return metrics, false, "", extStatus
+			return metrics, false, "", extStatus, false
+		}
+		if errors.Is(err, database.ErrNoConnectionSlot) {
+			logSlotWait(config.Name, conn.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			return metrics, false, "", extStatus, false
 		}
 
 		// Check if this was a timeout/cancellation
 		if ctx.Err() != nil {
-			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool",
-				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds())
+			logger.Errorf("Error getting connection to %s for probe %s: timed out after %d seconds while waiting for a connection from the monitored connection pool: %v",
+				conn.Name, config.Name, ps.config.GetMonitoredPoolMaxWaitSeconds(), err)
 		} else {
 			logger.Errorf("Error getting connection to monitored database %s for probe %s: %v",
 				conn.Name, config.Name, err)
 		}
-		errMsg := fmt.Sprintf("connection error: %v", err)
-		return metrics, true, errMsg, extStatus
+		return metrics, true, database.StoredConnectionError, extStatus, false
 	}
 
 	// Detect and cache PostgreSQL version
@@ -1172,7 +1400,7 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 		// Not a failure: the extension is not installed on this server,
 		// and the scheduler records that separately.
 		logger.Debugf("Probe %s skipped on %s: %v", config.Name, conn.Name, err)
-		return nil, false, "", extStatus
+		return nil, false, "", extStatus, true
 	}
 
 	if err != nil {
@@ -1184,14 +1412,17 @@ func (ps *ProbeScheduler) executeProbeForServerWide(ctx context.Context, probe p
 			logger.Errorf("Error executing probe %s on connection %s: %v",
 				config.Name, conn.Name, err)
 		}
-		return nil, false, "", extStatus
+		return nil, false, "", extStatus, false
 	}
 
-	return metrics, false, "", extStatus
+	return metrics, false, "", extStatus, true
 }
 
-// storeMetrics stores collected metrics to the datastore and returns the number of metrics stored
-func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) int {
+// storeMetrics stores collected metrics to the datastore and returns the
+// number of metrics stored. It returns an error, already logged, when no
+// datastore connection could be had or the probe's Store failed, so that
+// the caller can tell a failed store from a run with nothing to store.
+func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.MetricsProbe, connectionID int, timestamp time.Time, metrics []map[string]any) (int, error) {
 	config := probe.GetConfig()
 
 	// Get datastore connection with configured timeout
@@ -1210,7 +1441,7 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 		} else {
 			logger.Errorf("Error getting datastore connection for probe %s: %v", config.Name, err)
 		}
-		return 0
+		return 0, fmt.Errorf("get datastore connection for probe %s: %w", config.Name, err)
 	}
 	defer ps.datastore.ReturnConnection(datastoreDB)
 
@@ -1218,10 +1449,10 @@ func (ps *ProbeScheduler) storeMetrics(ctx context.Context, probe probes.Metrics
 	err = probe.Store(ctx, datastoreDB, connectionID, timestamp, metrics)
 	if err != nil {
 		logger.Errorf("Error storing metrics for probe %s: %v", config.Name, err)
-		return 0
+		return 0, fmt.Errorf("store metrics for probe %s: %w", config.Name, err)
 	}
 
-	return len(metrics)
+	return len(metrics), nil
 }
 
 // createProbe creates a probe instance based on the configuration
@@ -1320,6 +1551,13 @@ func (ps *ProbeScheduler) Stop() {
 	ps.cancel()
 	// Close the shutdown channel to signal goroutines
 	close(ps.shutdownChan)
+	// Drop failed-connect writes still waiting on their timers; the next
+	// start probes those servers again.
+	ps.pendingFailuresMutex.Lock()
+	for connectionID := range ps.pendingFailures {
+		ps.dropPendingFailure(connectionID)
+	}
+	ps.pendingFailuresMutex.Unlock()
 	// Wait for all goroutines to finish
 	ps.wg.Wait()
 	logger.Startup("Probe scheduler stopped")

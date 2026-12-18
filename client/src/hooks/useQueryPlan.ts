@@ -117,6 +117,13 @@ export const NON_EXPLAINABLE_PLAN_MESSAGE =
     + 'utility commands such as VACUUM, ANALYZE, or REINDEX.';
 
 /**
+ * Line appended to a text plan when the server returned only the
+ * first rows of it, because the query endpoint caps every result.
+ */
+export const TRUNCATED_PLAN_NOTICE =
+    '... (plan truncated: the server returns at most 500 lines)';
+
+/**
  * Message shown when PostgreSQL's EXPLAIN accepts the statement
  * but reports no plan structure for it.
  */
@@ -330,6 +337,16 @@ function extractJsonPlan(parsed: unknown): PlanNode[] | null {
 }
 
 /**
+ * Comment marking an EXPLAIN as the Workbench's own, so that the Top
+ * Queries panel's "Hide monitoring queries" filter hides it (issue
+ * #960). The token must match Marker in pkg/sqlmarker, which the
+ * server filters on. It goes straight after the EXPLAIN keyword
+ * because pg_stat_statements drops a comment that precedes the
+ * statement; see Tag in pkg/sqlmarker.
+ */
+export const WORKBENCH_SQL_MARKER = '/* ai_dba_wb_internal */';
+
+/**
  * Execute an EXPLAIN query via the standard query endpoint.
  */
 async function fetchExplain(
@@ -343,12 +360,12 @@ async function fetchExplain(
         // GENERIC_PLAN (PG 16+) plans parameterized queries
         // without needing actual parameter values.
         explainQuery = format === 'json'
-            ? `EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`
-            : `EXPLAIN (GENERIC_PLAN) ${query}`;
+            ? `EXPLAIN ${WORKBENCH_SQL_MARKER} (VERBOSE, GENERIC_PLAN, FORMAT JSON) ${query}`
+            : `EXPLAIN ${WORKBENCH_SQL_MARKER} (GENERIC_PLAN) ${query}`;
     } else {
         explainQuery = format === 'json'
-            ? `EXPLAIN (VERBOSE, FORMAT JSON) ${query}`
-            : `EXPLAIN ${query}`;
+            ? `EXPLAIN ${WORKBENCH_SQL_MARKER} (VERBOSE, FORMAT JSON) ${query}`
+            : `EXPLAIN ${WORKBENCH_SQL_MARKER} ${query}`;
     }
 
     const response = await apiFetch(
@@ -378,7 +395,48 @@ async function fetchExplain(
         throw new Error(result.results[0].error);
     }
 
-    return result.results[0].rows.map(r => r[0]).join('\n');
+    const lines = result.results[0].rows.map(r => r[0]);
+    if (format === 'text' && result.results[0].truncated) {
+        lines.push(TRUNCATED_PLAN_NOTICE);
+    }
+    return lines.join('\n');
+}
+
+/**
+ * Fetch the text EXPLAIN plan for a statement, for callers that
+ * only need the plan as context (such as the AI overview) rather
+ * than for display.  Reuses a text plan already cached by
+ * useQueryPlan, and resolves to null instead of rejecting when
+ * the statement cannot be explained or the request fails, so the
+ * caller can carry on without a plan.
+ */
+export async function fetchTextPlan(
+    query: string,
+    connectionId: number,
+    databaseName: string,
+): Promise<string | null> {
+    if (classifyExplainSupport(query) !== 'plan') {
+        return null;
+    }
+
+    const cached = planCache.get(
+        computeCacheKey(query, connectionId, databaseName),
+    );
+    if (
+        cached?.textPlan
+        && (Date.now() - cached.timestamp) < CACHE_TTL_MS
+    ) {
+        return cached.textPlan;
+    }
+
+    try {
+        const plan = await fetchExplain(
+            query, 'text', connectionId, databaseName,
+        );
+        return plan === '' ? null : plan;
+    } catch {
+        return null;
+    }
 }
 
 /**

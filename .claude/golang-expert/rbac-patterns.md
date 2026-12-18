@@ -30,6 +30,24 @@ Placing the gate first prevents denied callers from probing payload
 shape via validation error messages, and avoids needless datastore
 load on rejected requests.
 
+Before any handler runs, `sessionWriteGuard`
+(`internal/mcp/session_write_guard.go`, installed in
+`buildHTTPHandler` when auth is enabled) checks every
+non-GET/HEAD/OPTIONS request whose credential is the session cookie
+(`auth.CredentialFromCookie`), on any path including `/mcp/v1`, and
+every unsafe request to `auth.LoginPath`. It answers 403 when
+`Sec-Fetch-Site`, or failing that `Origin`, places the request off the
+server's own origin (from `Host`/`X-Forwarded-Host` and
+`X-Forwarded-Proto`) and the configured `cors_origin` (`*` matches
+nothing), and 415 when its body is not `application/json`.
+Bearer-token requests skip it elsewhere. Handlers therefore never see
+a cross-site cookie write, but the guard skips safe methods, so a
+handler must never write on GET or HEAD. A test that drives the chain
+with a cookie sets `Content-Type: application/json` and
+`Sec-Fetch-Site: same-origin`; `mcp.Server.HTTPHandlerForTesting`
+returns the chain, and `cmd/mcp-server/session_write_guard_chain_test.go`
+wires it with the production `SetupHandlers`.
+
 GET handlers gate on visibility (`resolveVisibleConnections` +
 `clusterMembersVisible` / `clusterHasVisibleConnection`) rather than
 admin permission; that is a different surface and is documented in
@@ -191,7 +209,7 @@ if !requireAllConnectionsInTokenScope(w, r, h.rbacChecker,
     return
 }
 
-ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 defer cancel()
 
 // Runs the same queries whether or not the row exists.
@@ -371,9 +389,17 @@ connection-restricted result, and `SystemOnly` returns system alerts
 alone, which `handleAlerts` uses for a zero-grant caller instead of
 the old early empty response (so such a caller now reaches the
 datastore). `GetAlertCounts` takes an `includeSystem` bool and reports
-system alerts under `system`, never in `by_server`. An explicit
-`connection_id` or `connection_ids` query parameter always excludes
-system alerts. Seeing a system alert and acting on one are separate
+system alerts under `system`, never in `by_server`, but does count them
+in `by_severity` (one `GROUP BY connection_id, severity` query, so
+`by_severity` always sums to `total`). An explicit `connection_id` or
+`connection_ids` query parameter always excludes system alerts; on
+`/api/v1/alerts/counts` (issue #901) `connection_ids` is parsed with
+`ParseQueryIntListSilent` like `/api/v1/alerts`, intersected with
+`VisibleConnectionIDs` through `intersectConnectionIDs` (shared by both
+handlers), and an empty intersection answers zeros without a query.
+`TestAlertHandler_HandleAlertCounts_ConnectionFilter` also pins that
+each severity's count equals the `/api/v1/alerts?status=active&severity=`
+total for the same IDs. Seeing a system alert and acting on one are separate
 decisions. Acknowledge and unacknowledge go through
 `AlertHandler.canActOnAlert`, which sends a nil connection to
 `RBACChecker.CanManageSystemAlerts` (the same file; it is
@@ -676,6 +702,110 @@ and says nothing about tools; every caller goes through the per-item
 filter, which already admits sessions, unscoped tokens and wildcard
 scopes (a nil auth store denies, as above), and `rbacExemptTools` and
 `rbacCompanionTools` (through `canAccessTool`) are still applied.
+
+A new MCP tool needs an entry in `registerMCPPrivileges`
+(`cmd/mcp-server/privileges.go`) as well as in the provider: an
+unregistered identifier is denied to every non-superuser, even a
+holder of the `*` grant, and can be neither granted nor put in a token
+scope. `TestRegisteredToolsHaveMCPPrivileges` fails for any tool the
+provider can register without one (`get_blackouts` was missed until
+then); it builds the provider with and without a datastore, memory
+on and a knowledgebase file, so a tool behind a new path needs that
+path enabled there too. A deliberately ungated tool goes in
+`rbacExemptTools`, which the test reads through `tools.IsRBACExempt`.
+Group MCP grants and revokes go through `GrantMCPPrivilegeByName` /
+`RevokeMCPPrivilegeByName` in both the REST handler
+(`rbac_group_privilege_handlers.go`) and the CLI
+(`cmd/mcp-server/privileges.go`); only they map `*` to
+`MCPPrivilegeIDWildcard`, so a front end that resolves the identifier
+with `GetMCPPrivilege` first refuses the wildcard (finding C9). Branch on
+`ErrMCPPrivilegeNotFound` / `ErrMCPPrivilegeGrantNotFound` with
+`errors.Is`, not on the message. Pinned by
+`TestMCPPrivilegeCommandsIdentifiers`. A `*` grant deletes the group's
+individual rows, so on `ErrMCPPrivilegeGrantNotFound` the CLI revoke asks
+`groupHoldsMCPWildcard` and says the privilege is held through `*`
+(`TestRevokeMCPPrivilegeHeldThroughWildcard`).
+`ContextAwareProvider.Execute` checks, in order: the builtins switch,
+the token hash, then `canAccessTool`; only after those does it dispatch,
+and the hidden registry (tools left out of every listing) is the first
+place it looks. A hidden tool therefore needs a privilege or an
+`rbacExemptTools` entry like any other; nothing registers one in
+production, and `TestExecute_HiddenToolsFollowToolAuthorization` locks
+in the order. `canAccessTool` reads exemptions through
+`ContextAwareProvider.isExempt`, which uses the provider's
+`exemptTools` when set and `rbacExemptTools` otherwise; a test that
+needs an extra exempt tool sets `exemptTools` on its own provider and
+never writes the package-global map, which would race any parallel
+test reaching `canAccessTool`.
+Both tool listings go through
+`ListForContext`: the REST bridge (`/api/v1/mcp/tools`, the chat's
+source) and the MCP JSON-RPC `tools/list`, which passes the request
+context because `mcp.ToolProvider` has no unfiltered `List()`, and
+neither does `api.ContextAwareToolProvider`. Keep it that way, so a
+new transport cannot list unfiltered by accident. The one unfiltered
+accessor left is `ContextAwareProvider.AllToolsUnfiltered`; production
+uses it only in `CompactDescriptions`, which `setupLLMHandlers`
+(`cmd/mcp-server/handlers.go`) consumes through the narrow
+`compactDescriptionSource` interface to build the LLM proxy's
+name-to-compact-description map. Anywhere else, use it in tests only.
+`TestToolsListMatchesCallPrivileges` (`internal/mcp`) checks, per
+principal (including a scoped token naming a tool its owner lacks),
+that `tools/list` names exactly the tools `tools/call` admits, and
+that `tools/list` with no Authorization header returns 401 naming no
+tool; it reads the public tool set from
+`registerMCPPrivileges`' source with `go/parser`, since package main
+cannot be imported.
+
+Resource listings follow the same rule. `mcp.ResourceProvider` and
+`tools.ResourceReader` expose only `ListForContext`, so the MCP
+`resources/list` (HTTP passes the request context, stdio the
+background context its read uses) and `read_resource(list=true)` list
+exactly what `ContextAwareRegistry.Read` admits; both go through
+`CanAccessMCPItem` on the resource URI. The registry's unfiltered
+listing is the unexported `all()`. `prompts/get` has no privilege
+check (`prompts.Registry.Execute` takes no context, and the server
+registers no prompts), so `prompts/list` is deliberately unfiltered and
+matches it; a prompt gate must add a context to `Execute` and filter
+the list in the same change. Production prompts belong in
+`newPromptRegistry` (`cmd/mcp-server/server.go`), the only provider
+`initMCPServer` installs. `TestProductionRegistersNoUngatedPrompts`
+(`cmd/mcp-server/prompts_guard_test.go`) fails while prompts stay
+ungated if that registry lists any prompt, if non-test source anywhere
+under `server/src` builds a `prompts.Prompt`, or if any
+`SetPromptProvider` call passes something other than
+`newPromptRegistry()`; relax it only in the change that adds the gate.
+`TestResourcesAndPromptsListMatchReadPrivileges` (`internal/mcp`)
+checks listed == readable per principal for all three, reusing the
+`tools/list` fixture, which registers resource privileges from the
+same `registerMCPPrivileges` source.
+
+`RegisterMCPPrivilege`, the one
+writer of `mcp_privilege_identifiers` (CLI `-register-privilege` and
+startup `registerMCPPrivileges`), refuses `*` with
+`ErrMCPPrivilegeReserved`. Schema v7 (`migrateV6ToV7`,
+`store_migrate_wildcard.go`) replaces each group grant of a legacy row
+named `*` with the ID-0 grant, removing the group's other MCP grants and
+auditing one `privilege.mcp.grant` per group. It writes audit rows, so
+`initSchema` runs it after the audit gates and skips it on a re-chain
+open, leaving the database at v6 until the next ordinary open. After it,
+on every ordinary open, `pruneLegacyWildcardRow` deletes the row once no
+group grant or `token_mcp_scope` row names it, and otherwise WARNs on
+each start, naming each such token by id, owner and annotation
+(truncated to `maxLoggedAnnotation`); those scope rows are left for a
+later decision. The wildcard is ID 0 only, on every reader:
+`GetUserMCPPrivileges`, `ListGroupMCPPrivileges`,
+`GetGroupEffectiveMCPPrivileges`, `GetTokenMCPScope`,
+`tokenMCPScopeNamesTx` and `IsMCPItemInTokenScope` skip a row named
+`*`, omitting it as a deleted identifier is omitted, so the raw-row
+count keeps such a token scope restricted (as `newStoredTokenScope`'s
+`hasMCPRows` does for the owner guard) and `actorMCPScope`,
+`holdsAllMCP` and `TokenHoldsEverything` do not read it as unrestricted;
+`GetEffectivePrivileges` skips it via `isLegacyWildcardRow`; and the
+audit renderers (`mcpPrivilegeAuditName`, `groupMCPPrivilegesTx`) name it
+`mcpLegacyWildcardName`. `RevokeMCPPrivilegeByName(g, "*")` also removes
+a grant of it and records `legacy_privilege_id`. Pinned by
+`TestLegacyWildcardTokenScopeEffectiveAccess` and the other tests in
+`store_migrate_wildcard_test.go`.
 
 A token may change its own scope, under the same ceiling rule as any
 other scope change (below): narrowing is allowed, widening or clearing
@@ -1018,7 +1148,10 @@ SQL-masked text, an accepted risk;
 `MaskedProbeColumn` and the timeline use `metrics.RedactedSetting`,
 which returns a connection string setting such as `primary_conninfo`
 as stored when the patterns leave it unchanged (as they leave a value
-the collector redacted) and whole as `********` otherwise, never partly
+the collector redacted) and whole as `********` otherwise, and a
+shell-command setting such as `archive_command` as stored only when it
+matches `redactedShellCommandPattern` (already in
+`pgsettings.RedactShellCommand`'s output form, #911), never partly
 rewritten, because the Go `pgsettings.RedactValue` post-pass sees the
 SQL's output and a rewritten quote can hide a password from it; the
 latest routes refuse `order_by` on setting value columns
@@ -1496,7 +1629,8 @@ than joining with a separator, so a value containing the separator
 cannot render identically to a different pair of columns.
 
 The audit DDL is not gated on the schema version. `initSchema` in
-`store.go` ends by calling `ensureAuditSchema`, which re-runs the
+`store.go` calls `ensureAuditSchema` after the schema migrations (only
+the v7 data step follows the audit gates), which re-runs the
 `IF NOT EXISTS` table, trigger and unique-index statements on every
 open; the version gate alone left a database stamped with the current
 version but created before the index existed without it for good.

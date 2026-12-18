@@ -41,9 +41,67 @@ The following table describes the settings on the `SETTINGS` tab:
 | SMTP Password | No | - | The password for SMTP authentication. |
 | From Address | Yes | - | The sender email address. |
 | From Name | No | - | The sender display name. |
-| Use TLS | No | On | Enables TLS encryption for the connection. |
+| Use TLS | No | On | Requires TLS encryption for the connection; see [Use TLS and STARTTLS](#use-tls-and-starttls). |
 | Enabled | No | On | Toggles the channel on or off. |
 | Estate Default | No | Off | Makes the channel active for every server that has no override; see [Estate Defaults](index.md#estate-defaults). |
+
+## Use TLS and STARTTLS
+
+The `Use TLS` setting decides whether a message may be sent without
+encryption. The alerter and the test send apply the same rules:
+
+- With `Use TLS` on and port 465, the connection uses implicit TLS.
+- With `Use TLS` on and any other port, the SMTP server must offer
+  STARTTLS; the delivery fails if the server does not offer STARTTLS or
+  the upgrade fails, rather than sending the message unencrypted. This
+  applies to a relay on a loopback address too.
+- With `Use TLS` off, the connection is upgraded with STARTTLS when the
+  server offers it; otherwise the message is sent unencrypted, and any
+  credentials follow the rules in
+  [Protecting SMTP Credentials](#protecting-smtp-credentials).
+
+Every TLS connection verifies the mail server's certificate against the
+SMTP host name, with or without `Use TLS`.
+
+!!! note "Check email channels before upgrading"
+
+    Releases after 2.0.0-beta1 enforce these rules. A channel with
+    `Use TLS` on that points at a server on port 25 or 587 without
+    STARTTLS delivered mail in plaintext before the upgrade, and fails
+    afterwards, recording `SMTP server does not offer STARTTLS, and
+    the channel requires TLS` in the alert's notification history; the
+    failure is intended behaviour, not an alerter fault. Enable
+    STARTTLS on the server, or, for a local relay on a
+    loopback address that cannot offer it, turn `Use TLS` off; the
+    relay's credentials are then still sent only to the loopback
+    address.
+
+## Protecting SMTP Credentials
+
+When a channel has an SMTP username and password, the Workbench sends them
+with the SMTP `PLAIN` mechanism only over an encrypted connection: implicit
+TLS when the port is 465 and `Use TLS` is on, or a connection that the
+Workbench upgrades with STARTTLS because the server advertises it. Both forms
+accept TLS 1.2 or later for compatibility with mail servers, and negotiate
+TLS 1.3 when the mail server supports it.
+
+If the connection is not encrypted, which is only possible with `Use TLS`
+off, the Workbench sends the credentials only when the address it actually
+connected to is a loopback address (`127.0.0.0/8` or `::1`), so that they
+cannot leave the host; a local mail relay with `Use TLS` off therefore still
+works without TLS. The decision rests on the connected address rather
+than the host name, so a host named `localhost` that resolves to any other
+address is treated like a remote server. In every other case the delivery or
+test send fails before the credentials are sent. A failed delivery records an
+`SMTP authentication failed` error in the alert's
+[notification history](index.md#retrying-failed-deliveries); a failed test
+send reports only `Failed to send test email`, and the server log records
+the `SMTP authentication failed` reason. A loopback SMTP server is only
+reachable when the alerter's
+[delivery address checks](../../configuration/alerter/configuration_file.md#delivery-address-checks)
+permit it for deliveries, and the server's
+[connection security properties](../../configuration/server/configuration_file.md#connection-security-properties)
+permit it for test sends.
 
 ## Managing Recipients
 

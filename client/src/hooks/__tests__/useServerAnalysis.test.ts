@@ -141,7 +141,7 @@ describe('useServerAnalysis', () => {
         mockLoading = false;
         mockError = null;
         clearAnalysisCache();
-        mockRunAgenticLoop.mockResolvedValue('Server analysis complete.');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Server analysis complete.', complete: true });
         mockApiGet.mockResolvedValue({});
     });
 
@@ -208,7 +208,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('analyze sets analysis result on success', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('The server is healthy.');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'The server is healthy.', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -243,7 +243,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('uses cache on second call with same server id', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Cached analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Cached analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -267,7 +267,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('clearAnalysisCache clears the cache', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -292,7 +292,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('hasCachedServerAnalysis returns true when cache exists', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -308,8 +308,21 @@ describe('useServerAnalysis', () => {
         expect(hasCachedServerAnalysis('server', 300)).toBe(true);
     });
 
+    it('shows but does not cache a cut-off analysis', async () => {
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Partial', complete: false });
+
+        const { result } = renderHook(() => useServerAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(makeServerInput({ type: 'server', id: 350 }));
+        });
+
+        expect(mockSetAnalysis).toHaveBeenCalledWith('Partial');
+        expect(hasCachedServerAnalysis('server', 350)).toBe(false);
+    });
+
     it('hasCachedServerAnalysis returns false for different id', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -322,7 +335,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('hasCachedServerAnalysis returns false for different type', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -493,7 +506,7 @@ describe('useServerAnalysis', () => {
 
     it('handles apiGet failure gracefully', async () => {
         mockApiGet.mockRejectedValue(new Error('Context fetch failed'));
-        mockRunAgenticLoop.mockResolvedValue('Analysis without context');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis without context', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 
@@ -509,7 +522,7 @@ describe('useServerAnalysis', () => {
     });
 
     it('caches server and cluster analyses separately', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useServerAnalysis());
 

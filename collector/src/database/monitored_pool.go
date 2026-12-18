@@ -12,14 +12,19 @@ package database
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -92,7 +97,7 @@ func (m *MonitoredConnectionPoolManager) DetectAndCacheVersion(ctx context.Conte
 
 	// Query the server version
 	var serverVersion int
-	err := conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::int / 10000").Scan(&serverVersion)
+	err := conn.QueryRow(ctx, sqlmarker.Tag("SELECT current_setting('server_version_num')::int / 10000")).Scan(&serverVersion)
 	if err != nil {
 		return 0, fmt.Errorf("failed to detect PostgreSQL version: %w", err)
 	}
@@ -186,6 +191,14 @@ func (m *MonitoredConnectionPoolManager) openConnections(connectionID int) int {
 	return total
 }
 
+// ErrNoConnectionSlot is wrapped by the error GetConnection and
+// GetConnectionForDatabase return when the context ends whilst they wait
+// for one of the connection's pool.max_connections_per_server slots.
+// Every slot is then held by another probe on a server the collector has
+// already reached, so the failure says nothing about whether that server
+// can be reached and must not be recorded as a connection failure.
+var ErrNoConnectionSlot = errors.New("no connection slot became free")
+
 // GetConnection retrieves a connection for a monitored database
 func (m *MonitoredConnectionPoolManager) GetConnection(ctx context.Context, conn MonitoredConnection, serverSecret string) (*pgxpool.Conn, error) {
 	return m.GetConnectionForDatabase(ctx, conn, "", serverSecret)
@@ -196,7 +209,7 @@ func (m *MonitoredConnectionPoolManager) GetConnection(ctx context.Context, conn
 func (m *MonitoredConnectionPoolManager) GetConnectionForDatabase(ctx context.Context, conn MonitoredConnection, databaseName string, serverSecret string) (*pgxpool.Conn, error) {
 	// Acquire a slot from the semaphore (blocks if all slots are in use)
 	if err := m.acquireSlot(ctx, conn.ID); err != nil {
-		return nil, fmt.Errorf("failed to acquire connection slot: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrNoConnectionSlot, err)
 	}
 
 	pgxConn, pending, err := m.acquireWithinCap(ctx, conn, databaseName, serverSecret)
@@ -702,9 +715,10 @@ func describeParseConfigError(err error) string {
 // parseMonitoredConnString parses a monitored connection string into a
 // pool configuration, refusing any key the builder does not emit before
 // pgx acts on it. pgx honors servicefile and service (whose entries
-// supply host, port and sslmode wherever the string omits them) and
-// reads passfile from disk, so a key slipped in by an escaping bug or a
-// future caller must not get that far. pgxpool (v5.12.0) has no
+// supply host, port and sslmode wherever the string omits them), so a
+// key slipped in by an escaping bug or a future caller must not get
+// that far. passfile is allowed because the builder always names an
+// empty one (connstring.EmptyPassfile). pgxpool (v5.12.0) has no
 // ParseConfigWithOptions, so pgconn checks the keys first, which it does
 // before touching the filesystem; every key pgx or pgxpool handle beyond
 // pgconn's is outside the allow-list, so the second parse fails only
@@ -739,17 +753,12 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 	// startup parameter. Take it out and dial that address for the host
 	// instead, so that sslmode=verify-full still checks the certificate
 	// against the host name (pgx's TLS ServerName) rather than the IP.
-	if raw, ok := config.ConnConfig.RuntimeParams["hostaddr"]; ok {
-		delete(config.ConnConfig.RuntimeParams, "hostaddr")
-		ip, err := hostvalidation.ParseHostAddr(raw)
+	if lookup, ok, err := hostvalidation.TakeHostAddr(config.ConnConfig.RuntimeParams); ok {
 		if err != nil {
 			logger.Errorf("Monitored connection string carries a hostaddr that is not an IP address")
 			return nil, ErrInvalidMonitoredConnString
 		}
-		addr := ip.String()
-		config.ConnConfig.LookupFunc = func(context.Context, string) ([]string, error) {
-			return []string{addr}, nil
-		}
+		config.ConnConfig.LookupFunc = lookup
 	}
 
 	// Check the addresses pgx actually dials, not only the host name the
@@ -761,8 +770,23 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 	// and cloud metadata addresses), leaving private and loopback
 	// targets, which collectors routinely monitor, to the server's
 	// save-time check.
-	config.ConnConfig.LookupFunc = hostvalidation.GuardedLookup(
-		hostvalidation.CheckAlwaysBlocked, config.ConnConfig.LookupFunc)
+	config.ConnConfig.LookupFunc = firstAddressOnly(hostvalidation.GuardedLookup(
+		hostvalidation.CheckAlwaysBlocked, config.ConnConfig.LookupFunc))
+
+	// pgx looks the host up once for each of its attempts, and
+	// sslmode=prefer (what an unset sslmode becomes) makes two: TLS,
+	// then plain text. A name whose records rotate could give the two
+	// attempts different addresses, and pgx starts connect_timeout
+	// afresh when the address changes, so give every connect its own
+	// lookup that resolves each host name once (see resolveOnce).
+	// pgx also runs the lookup before connect_timeout starts, so bound
+	// it separately (see lookupWithin). pgxpool hands BeforeConnect a
+	// copy of the config for that connect alone, so wrapping its
+	// LookupFunc leaves the pool's own untouched.
+	config.BeforeConnect = func(_ context.Context, connConfig *pgx.ConnConfig) error {
+		connConfig.LookupFunc = resolveOnce(lookupWithin(MonitoredLookupTimeout, connConfig.LookupFunc))
+		return nil
+	}
 
 	// Set max connection lifetime (use maxIdleSeconds as max conn lifetime)
 	// pgxpool will close connections that have been idle for this duration
@@ -770,6 +794,92 @@ func monitoredPoolConfig(connStr string, maxConns int, maxIdleSeconds int) (*pgx
 		config.MaxConnIdleTime = time.Duration(maxIdleSeconds) * time.Second
 	}
 	return config, nil
+}
+
+// firstAddressOnly returns a lookup that keeps only the first address
+// lookup returns. pgx (v5.12.0) gives every resolved address its own
+// connect_timeout, so a name with several addresses could take a
+// multiple of MonitoredConnectTimeout to fail, and how long it took
+// would tell a refused address from a filtered one however the
+// scheduler holds the stored error (see MonitoredConnectTimeout).
+// Trying one address bounds every connect failure by that timeout;
+// the cost is that a name whose first address does not answer is not
+// retried at the next, so a server with several addresses should be
+// saved with hostaddr set to the one to use.
+func firstAddressOnly(lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	return func(ctx context.Context, host string) ([]string, error) {
+		addrs, err := lookup(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) > 1 {
+			addrs = addrs[:1]
+		}
+		return addrs, nil
+	}
+}
+
+// resolveOnce returns a lookup that calls lookup once for each host
+// name and repeats that answer, or error, for every later call with the
+// same name. pgx (v5.12.0) calls LookupFunc once for the primary config
+// and once for each fallback, and starts a new connect_timeout whenever
+// the next attempt's address differs from the last one, so if the name's
+// records rotate between those calls, a sslmode=prefer connect to a
+// filtered address would take twice MonitoredConnectTimeout to fail
+// whilst a refused one fails at once, telling the two apart however the
+// scheduler holds the stored error. Repeating the first answer keeps
+// every attempt of one connect on the same address under one timeout.
+// The result is meant to serve a single connect: monitoredPoolConfig
+// installs a fresh one from BeforeConnect, so each new connection
+// resolves the name again.
+func resolveOnce(lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	type answer struct {
+		addrs []string
+		err   error
+	}
+	var mu sync.Mutex
+	answers := make(map[string]answer)
+	return func(ctx context.Context, host string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if a, ok := answers[host]; ok {
+			return slices.Clone(a.addrs), a.err
+		}
+		addrs, err := lookup(ctx, host)
+		answers[host] = answer{addrs: slices.Clone(addrs), err: err}
+		return addrs, err
+	}
+}
+
+// lookupWithin returns a lookup that gives up after timeout, returning
+// an error wrapping context.DeadlineExceeded. pgx (v5.12.0) resolves the
+// host name on the caller's context before its connect_timeout starts,
+// so without this a name whose DNS answers slowly would add its delay
+// to a filtered port's connect_timeout but not to a refused port's
+// immediate failure, which the scheduler's fixed hold would then not
+// hide (see MonitoredLookupTimeout). The lookup runs in its own
+// goroutine, so the bound holds even for a resolver that ignores the
+// context; such a lookup's late answer is discarded.
+func lookupWithin(timeout time.Duration, lookup pgconn.LookupFunc) pgconn.LookupFunc {
+	type answer struct {
+		addrs []string
+		err   error
+	}
+	return func(ctx context.Context, host string) ([]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		done := make(chan answer, 1)
+		go func() {
+			addrs, err := lookup(ctx, host)
+			done <- answer{addrs: addrs, err: err}
+		}()
+		select {
+		case a := <-done:
+			return a.addrs, a.err
+		case <-ctx.Done():
+			return nil, fmt.Errorf("lookup %s: %w", host, ctx.Err())
+		}
+	}
 }
 
 // createMonitoredPool creates a pgxpool.Pool for a monitored connection
@@ -816,13 +926,33 @@ var monitoredConnStringKeys = []string{
 	"dbname",
 	"user",
 	"password",
+	"passfile",
 	"sslmode",
 	"sslcert",
 	"sslkey",
 	"sslrootcert",
+	"sslcertmode",
 	"application_name",
 	"connect_timeout",
 }
+
+// MonitoredConnectTimeout is the connect_timeout of every monitored
+// connection: the longest a connect attempt to one address of a
+// monitored server takes to fail once its host name is resolved and,
+// since only one address is tried (see firstAddressOnly), the longest
+// any connect takes to fail after its lookup. The scheduler defers
+// the write of a failed connect to connections.connection_error until
+// MonitoredLookupTimeout plus this long, plus a fixed margin covering
+// the probe's setup before it dials, after the probe started, so that a
+// refused port and a filtered one are stored at the same time.
+const MonitoredConnectTimeout = 10 * time.Second
+
+// MonitoredLookupTimeout bounds the host name lookup of every connect
+// to a monitored server (see lookupWithin). pgx resolves the name
+// before connect_timeout starts, so this time is added to
+// MonitoredConnectTimeout to give the longest any connect takes to
+// fail, which is what the scheduler's failed-connect hold must cover.
+const MonitoredLookupTimeout = 5 * time.Second
 
 // buildMonitoredConnectionParams returns the libpq parameters for a
 // monitored connection, with an optional database name override.
@@ -877,25 +1007,39 @@ func buildMonitoredConnectionParams(conn MonitoredConnection, databaseName strin
 
 	params["user"] = conn.Username
 
-	// Decrypt password if encrypted
+	// The password is always set, empty when none is stored, and the
+	// password file is pinned to an empty one, so that pgx never takes a
+	// password from PGPASSWORD, PGSERVICE or the collector's ~/.pgpass
+	// (keyed on host, whilst the dial goes to hostaddr); see
+	// connstring.EmptyPassfile.
+	params[connstring.PasswordKey] = ""
+	params[connstring.PassfileKey] = connstring.EmptyPassfile
 	if conn.PasswordEncrypted.Valid && conn.PasswordEncrypted.String != "" {
 		decryptedPassword, err := crypto.DecryptPassword(conn.PasswordEncrypted.String, serverSecret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decrypt password for connection %d: %w", conn.ID, err)
 		}
-		params["password"] = decryptedPassword
+		params[connstring.PasswordKey] = decryptedPassword
 	}
 
 	if err := checkMonitoredSSLPaths(conn, sslCertDir); err != nil {
 		return nil, err
+	}
+	// A half pair would connect with no client certificate at all,
+	// because addMonitoredSSLParams then sets sslcertmode=disable, so it
+	// is refused rather than silently dropping the one the user chose.
+	// The error names the fields but no path.
+	if err := connstring.CheckClientCertPair(nullString(conn.SSLCert), nullString(conn.SSLKey)); err != nil {
+		logger.Errorf("Connection %d: refusing a client certificate without its key, or a key without its certificate", conn.ID)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMonitoredConnString, err)
 	}
 	addMonitoredSSLParams(params, conn)
 
 	// Set application name to identify monitoring connections
 	params["application_name"] = ApplicationName
 
-	// Set connection timeout (10 seconds)
-	params["connect_timeout"] = "10"
+	// Bound each address's connect attempt; see MonitoredConnectTimeout.
+	params["connect_timeout"] = strconv.Itoa(int(MonitoredConnectTimeout / time.Second))
 
 	return params, nil
 }
@@ -944,7 +1088,8 @@ func checkMonitoredSSLPaths(conn MonitoredConnection, sslCertDir string) error {
 }
 
 // addMonitoredSSLParams adds a monitored connection's TLS settings to
-// params, defaulting sslmode to prefer when none is configured.
+// params, defaulting sslmode to prefer when none is configured and
+// disabling the client certificate unless the connection names its own.
 func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if conn.SSLMode.Valid && conn.SSLMode.String != "" {
 		params["sslmode"] = conn.SSLMode.String
@@ -963,4 +1108,20 @@ func addMonitoredSSLParams(params map[string]string, conn MonitoredConnection) {
 	if conn.SSLRootCert.Valid && conn.SSLRootCert.String != "" {
 		params["sslrootcert"] = conn.SSLRootCert.String
 	}
+
+	// Without this pgx would complete a missing sslcert or sslkey from
+	// the service account's ~/.postgresql or PGSSLCERT/PGSSLKEY and send
+	// that certificate to the user-chosen host; see
+	// connstring.NeedsSSLCertModeDisable.
+	if connstring.NeedsSSLCertModeDisable(params["sslcert"], params["sslkey"]) {
+		params[connstring.SSLCertModeKey] = connstring.SSLCertModeDisable
+	}
+}
+
+// nullString returns the value of v, or "" when it is NULL.
+func nullString(v sql.NullString) string {
+	if v.Valid {
+		return v.String
+	}
+	return ""
 }

@@ -84,10 +84,12 @@ redaction to rows stored by earlier versions, and the
 server redacts these values again when it returns
 them in timeline configuration change events, from
 `GET /api/v1/metrics/latest` and in the latest-row
-mode of `GET /api/v1/metrics/query`. Those routes and
-the `query_datastore` tool return the archive and
-recovery commands as `********` in full; only the
-stored rows keep the program name.
+mode of `GET /api/v1/metrics/query`. Those routes
+return an archive or recovery command with its
+program name when the stored value is already in the
+redacted form, and as `********` in full otherwise;
+the `query_datastore` tool always returns these
+commands as `********` in full.
 
 ## Common Queries
 

@@ -11,7 +11,9 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/pgedge/ai-workbench/server/internal/auth"
@@ -34,7 +36,16 @@ type ContextAwareRegistry struct {
 	datastore       *database.Datastore      // Datastore for monitored connection info
 	rbacChecker     *auth.RBACChecker        // RBAC checker for privilege-based access control
 	clientResolver  *database.ClientResolver // Resolver for per-token database clients
+
+	// connectionDenied is called with the selected connection's ID when
+	// the caller can no longer access it; see SetConnectionDenied.
+	connectionDenied func(context.Context, int)
 }
+
+// connectionNoLongerAccessibleMessage is the connection_info message for
+// a selected connection the caller can no longer access.
+const connectionNoLongerAccessibleMessage = "The selected connection is no longer accessible. " +
+	"Please select a permitted connection."
 
 // customResource represents a user-defined resource
 type customResource struct {
@@ -93,21 +104,22 @@ func NewContextAwareRegistry(clientManager *database.ClientManager, cfg *config.
 	}
 }
 
-// SetConnectionDenied sets the hook the registry's client resolver
-// calls when a token's selected connection is no longer accessible, so
-// that read_resource audits the refusal as the tools do. Call it while
-// the registry is being built, before it serves any request; it does
-// nothing when the registry resolves no sessions.
+// SetConnectionDenied sets the hook the registry calls when a token's
+// selected connection is no longer accessible, both from its client
+// resolver and from the connection_info resource, so that resource
+// reads audit the refusal as the tools do. Call it while the registry
+// is being built, before it serves any request.
 func (r *ContextAwareRegistry) SetConnectionDenied(denied func(context.Context, int)) {
+	r.connectionDenied = denied
 	if r.clientResolver == nil || r.clientResolver.Sessions == nil {
 		return
 	}
 	r.clientResolver.Denied = denied
 }
 
-// List returns all available resource definitions
-// Note: This returns ALL resources without RBAC filtering. Use ListForContext for filtered results.
-func (r *ContextAwareRegistry) List() []mcp.Resource {
+// all returns every enabled resource definition, unfiltered; callers
+// outside the package list through ListForContext.
+func (r *ContextAwareRegistry) all() []mcp.Resource {
 	// Start with static built-in resources (only include enabled ones)
 	resources := []mcp.Resource{}
 
@@ -135,7 +147,7 @@ func (r *ContextAwareRegistry) List() []mcp.Resource {
 // ListForContext returns resource definitions filtered by the user's RBAC privileges
 // This is the RBAC-aware version of List() that should be used in authenticated contexts
 func (r *ContextAwareRegistry) ListForContext(ctx context.Context) []mcp.Resource {
-	allResources := r.List()
+	allResources := r.all()
 
 	// Every caller goes through the per-resource filter, superuser or
 	// not. The old superuser short-circuit read the admin scope, which
@@ -216,7 +228,7 @@ func (r *ContextAwareRegistry) Read(ctx context.Context, uri string) (mcp.Resour
 				Contents: []mcp.ContentItem{
 					{
 						Type: "text",
-						Text: fmt.Sprintf("Error: %v", err),
+						Text: clientErrorText(err),
 					},
 				},
 			}, nil)
@@ -269,7 +281,7 @@ func (r *ContextAwareRegistry) Read(ctx context.Context, uri string) (mcp.Resour
 			Contents: []mcp.ContentItem{
 				{
 					Type: "text",
-					Text: fmt.Sprintf("Error: %v", err),
+					Text: clientErrorText(err),
 				},
 			},
 		}, nil)
@@ -304,11 +316,11 @@ func (r *ContextAwareRegistry) readConnectionInfo(ctx context.Context) (mcp.Reso
 	// Get the connection session for this token
 	session, err := r.authStore.GetConnectionSession(tokenHash)
 	if err != nil {
-		info := &ConnectionInfo{
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to get connection session for connection_info: %v\n", err)
+		return BuildConnectionInfoResponse(&ConnectionInfo{
 			Connected: false,
-			Message:   fmt.Sprintf("Error retrieving connection session: %v", err),
-		}
-		return BuildConnectionInfoResponse(info)
+			Message:   "Error retrieving connection session",
+		})
 	}
 
 	if session == nil {
@@ -316,14 +328,30 @@ func (r *ContextAwareRegistry) readConnectionInfo(ctx context.Context) (mcp.Reso
 		return BuildConnectionInfoResponse(NewNoConnectionInfo())
 	}
 
-	// Get connection details from datastore
-	conn, _, err := r.datastore.GetConnectionWithPassword(ctx, session.ConnectionID)
-	if err != nil {
-		info := &ConnectionInfo{
-			Connected: false,
-			Message:   fmt.Sprintf("Error retrieving connection details: %v", err),
+	// Access may have been withdrawn since the connection was selected,
+	// so check it again, and clear the selection as the client resolver
+	// does when it is gone.
+	if canAccess, _ := r.rbacChecker.CanAccessConnection(ctx, session.ConnectionID); !canAccess {
+		if r.connectionDenied != nil {
+			r.connectionDenied(ctx, session.ConnectionID)
 		}
-		return BuildConnectionInfoResponse(info)
+		if err := r.authStore.ClearConnectionSession(tokenHash); err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: Failed to clear connection session: %v\n", err)
+		}
+		return BuildConnectionInfoResponse(&ConnectionInfo{
+			Connected: false,
+			Message:   connectionNoLongerAccessibleMessage,
+		})
+	}
+
+	conn, err := r.datastore.GetConnection(ctx, session.ConnectionID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to get connection %d for connection_info: %v\n",
+			session.ConnectionID, err)
+		return BuildConnectionInfoResponse(&ConnectionInfo{
+			Connected: false,
+			Message:   "Error retrieving connection details",
+		})
 	}
 
 	// Determine the actual database name (session override or connection default)
@@ -344,6 +372,20 @@ func (r *ContextAwareRegistry) readConnectionInfo(ctx context.Context) (mcp.Reso
 	)
 
 	return BuildConnectionInfoResponse(info)
+}
+
+// clientErrorText is the reply to a resource read whose database client
+// could not be resolved. A failed connect to the selected server gets
+// fixed text, since the cause's text tells a refused port from a
+// filtered one (issue #850), and its cause goes to the log only; any
+// other failure, such as no connection being selected, does not depend
+// on the target and is shown as it is.
+func clientErrorText(err error) string {
+	if errors.Is(err, database.ErrConnectFailed) {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to get database client for resource: %v\n", err)
+		return database.FailedConnectText
+	}
+	return fmt.Sprintf("Error: %v", err)
 }
 
 // getClient returns the appropriate database client based on authentication state

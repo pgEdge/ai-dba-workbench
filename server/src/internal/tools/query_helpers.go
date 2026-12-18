@@ -14,13 +14,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
+	"github.com/pgedge/ai-workbench/server/internal/rowcap"
+	"github.com/pgedge/ai-workbench/server/internal/sqllex"
 	"github.com/pgedge/ai-workbench/server/internal/tsv"
 )
 
@@ -60,15 +62,51 @@ func parseLimitOffset(args map[string]any) (limit int, offset int) {
 	return limit, offset
 }
 
+// isShowStatement reports whether sqlQuery is a SHOW, which returns
+// rows but is a syntax error with a LIMIT or OFFSET clause.
+func isShowStatement(sqlQuery string) bool {
+	return sqllex.FirstKeyword(sqlQuery) == "SHOW"
+}
+
+// isExplainStatement reports whether sqlQuery is an EXPLAIN. A LIMIT
+// appended to one would limit the statement it explains, changing the
+// plan, rather than the plan's rows.
+func isExplainStatement(sqlQuery string) bool {
+	return sqllex.FirstKeyword(sqlQuery) == "EXPLAIN"
+}
+
+// isPagedInGo reports whether sqlQuery is paged with readCapWithOffset
+// and skipRows rather than an injected LIMIT and OFFSET.
+func isPagedInGo(sqlQuery string) bool {
+	return isShowStatement(sqlQuery) || isExplainStatement(sqlQuery)
+}
+
+// readCapWithOffset is the row cap for a statement paged in Go: the
+// offset rows to skip plus the limit, saturating rather than
+// overflowing.
+func readCapWithOffset(limit, offset int) int {
+	if offset > math.MaxInt-limit {
+		return math.MaxInt
+	}
+	return limit + offset
+}
+
+// skipRows drops the first offset rows of rows.
+func skipRows(rows [][]any, offset int) [][]any {
+	if offset >= len(rows) {
+		return nil
+	}
+	return rows[offset:]
+}
+
 // injectLimitOffset appends LIMIT and OFFSET clauses to sqlQuery when
-// the query is a SELECT-like statement and does not already contain
-// them. Non-SELECT queries (INSERT, UPDATE, DELETE, DDL, etc.) are
-// returned unchanged because LIMIT/OFFSET is not valid SQL for those
-// statement types. The injected LIMIT is limit+1 so the caller can
-// detect whether additional rows exist.
+// the query is a SELECT-like statement that isPagedInGo does not claim
+// and does not already contain them. Other statements are returned
+// unchanged, because LIMIT/OFFSET is not valid SQL for them or, for
+// EXPLAIN, would change the statement explained. The injected LIMIT
+// is limit+1 so the caller can detect whether additional rows exist.
 func injectLimitOffset(sqlQuery string, limit, offset int) (modified string, hadLimit, hadOffset bool) {
-	// Only inject LIMIT/OFFSET for SELECT-like statements.
-	if !isSelectQuery(sqlQuery) {
+	if !isSelectQuery(sqlQuery) || isPagedInGo(sqlQuery) {
 		return sqlQuery, false, false
 	}
 
@@ -81,11 +119,7 @@ func injectLimitOffset(sqlQuery string, limit, offset int) (modified string, had
 	injectLimit := limit > 0 && !hadLimit
 	injectOffset := offset > 0 && !hadOffset
 	if injectLimit || injectOffset {
-		// A clause appended after the statement's terminating semicolon
-		// is a syntax error, so drop trailing semicolons and whitespace
-		// first. A semicolon that ends a trailing -- comment is dropped
-		// with it, which leaves the comment's meaning unchanged.
-		modified = strings.TrimRight(modified, "; \t\r\n")
+		modified = rowcap.TrimTerminator(modified)
 	}
 	if injectLimit {
 		modified = fmt.Sprintf("%s\nLIMIT %d", modified, limit+1)
@@ -110,7 +144,6 @@ const (
 	queryStageExecute = "execute"
 	queryStageRow     = "row"
 	queryStageIterate = "iterate"
-	queryStageCommit  = "commit"
 )
 
 // queryErrorFormatter turns an error raised at one stage of running a
@@ -126,8 +159,6 @@ func defaultQueryErrorFormatter(errorPrefix string) queryErrorFormatter {
 			return fmt.Sprintf("Error reading row: %v", err)
 		case queryStageIterate:
 			return fmt.Sprintf("Error iterating rows: %v", err)
-		case queryStageCommit:
-			return fmt.Sprintf("Failed to commit transaction: %v", err)
 		default:
 			return safeToolQueryError(errorPrefix, err)
 		}
@@ -152,7 +183,7 @@ func executeQueryWith(
 	defer cleanup()
 
 	// The statement runs under its own context so that it can be stopped
-	// once the row cap is reached; see stopAfterCap.
+	// once the row cap is reached; see rowcap.Stop.
 	queryCtx, cancelQuery := context.WithCancel(ctx)
 	defer cancelQuery()
 
@@ -187,7 +218,7 @@ func executeQueryWith(
 		results = append(results, values)
 	}
 	if wasTruncated {
-		stopAfterCap(rows, cancelQuery)
+		rowcap.Stop(rows.Close, cancelQuery)
 	} else {
 		rows.Close()
 	}
@@ -195,27 +226,11 @@ func executeQueryWith(
 	// stoppedAtCap is true when the cap's cancellation, rather than the
 	// caller's context, ended the statement: the rows already read are
 	// the result, and the connection has been closed under the
-	// transaction, so there is nothing to commit and cleanup's rollback
-	// releases it to the pool to be discarded.
+	// transaction, so cleanup's rollback releases it to the pool to be
+	// discarded.
 	stoppedAtCap := wasTruncated && queryCtx.Err() != nil && ctx.Err() == nil
 	if err := rows.Err(); err != nil && !stoppedAtCap {
 		resp, _ := mcp.NewToolError(formatErr(queryStageIterate, err)) //nolint:errcheck // NewToolError always succeeds
-		return nil, &resp
-	}
-
-	resultsTSV := tsv.FormatResults(columnNames, results)
-
-	if stoppedAtCap {
-		return &queryResult{
-			ColumnNames:  columnNames,
-			Rows:         results,
-			WasTruncated: true,
-			ResultsTSV:   resultsTSV,
-		}, nil
-	}
-
-	if err := mt.Commit(); err != nil {
-		resp, _ := mcp.NewToolError(formatErr(queryStageCommit, err)) //nolint:errcheck // NewToolError always succeeds
 		return nil, &resp
 	}
 
@@ -223,28 +238,8 @@ func executeQueryWith(
 		ColumnNames:  columnNames,
 		Rows:         results,
 		WasTruncated: wasTruncated,
-		ResultsTSV:   resultsTSV,
+		ResultsTSV:   tsv.FormatResults(columnNames, results),
 	}, nil
-}
-
-// capDrainGrace is how long closing a capped result may spend reading
-// the rows beyond the cap before the statement is canceled. A statement
-// bounded by the LIMIT injectLimitOffset adds has at most the one extra
-// row the cap has already read, so it finishes well inside the grace
-// and keeps its pooled connection; one without, such as a caller's
-// LIMIT 50000000, is stopped rather than run to completion.
-var capDrainGrace = 200 * time.Millisecond
-
-// stopAfterCap closes rows once the row cap has been reached. pgx's
-// rows.Close reads every remaining row, so the statement's context is
-// canceled if closing has not finished within capDrainGrace. pgx
-// answers the cancellation by setting an immediate deadline on the
-// socket, which ends the read and closes the connection, and the
-// server abandons the statement when it can no longer send rows.
-func stopAfterCap(rows pgx.Rows, cancelQuery context.CancelFunc) {
-	timer := time.AfterFunc(capDrainGrace, cancelQuery)
-	rows.Close()
-	timer.Stop()
 }
 
 // executeReadOnlyQuery runs sqlQuery inside a read-only transaction on
@@ -253,7 +248,7 @@ func stopAfterCap(rows pgx.Rows, cancelQuery context.CancelFunc) {
 // on the LIMIT injectLimitOffset adds, which is absent when the caller
 // wrote their own (or when hasLimitClause matches the word LIMIT
 // anywhere else in the text); reading stops at the first row beyond the
-// cap, which marks the result truncated, and stopAfterCap then stops
+// cap, which marks the result truncated, and rowcap.Stop then stops
 // the statement rather than reading the rest of its rows. queryArgs are
 // bound to the statement's placeholders.
 func executeReadOnlyQuery(
@@ -268,45 +263,19 @@ func executeReadOnlyQuery(
 		defaultQueryErrorFormatter(errorPrefix), queryArgs...)
 }
 
-// formatPaginatedResults writes the results header with pagination
-// information into a string builder. The truncationHint is appended
-// to the truncation message (e.g. "or count_rows for total" vs
-// "or increase limit").
-func formatPaginatedResults(
-	sb *strings.Builder,
-	qr *queryResult,
-	sqlQuery string,
-	limit int,
-	offset int,
-	truncationHint string,
-) {
-	fmt.Fprintf(sb, "SQL Query:\n%s\n\n", sqlQuery)
-
-	if offset > 0 {
-		startRow := offset + 1
-		endRow := offset + len(qr.Rows)
-		if qr.WasTruncated {
-			fmt.Fprintf(sb, "Results (rows %d-%d, more available - use offset=%d for next page):\n%s",
-				startRow, endRow, offset+limit, qr.ResultsTSV)
-		} else {
-			fmt.Fprintf(sb, "Results (rows %d-%d):\n%s",
-				startRow, endRow, qr.ResultsTSV)
-		}
-	} else if qr.WasTruncated {
-		fmt.Fprintf(sb, "Results (%d rows shown, more available - use offset=%d for next page%s):\n%s",
-			len(qr.Rows), limit, truncationHint, qr.ResultsTSV)
-	} else {
-		fmt.Fprintf(sb, "Results (%d rows):\n%s",
-			len(qr.Rows), qr.ResultsTSV)
-	}
-}
-
 // safeToolQueryError sanitizes a query execution error for MCP tool
 // responses. For recognized PostgreSQL errors it returns the server
-// message; for known transient conditions it returns a descriptive
+// message, except for errors raised whilst connecting, which describe
+// whatever host the pool dialed and so are logged and replaced with
+// generic text; for known transient conditions it returns a descriptive
 // message. All other errors are logged and replaced with a generic
 // message to avoid leaking internal details.
 func safeToolQueryError(prefix string, err error) string {
+	if database.IsConnectFailure(err) {
+		log.Printf("Tool query connection error: %v", err)
+		return fmt.Sprintf("%sconnection error; the database may be unreachable", prefix)
+	}
+
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if pgErr.Detail != "" {

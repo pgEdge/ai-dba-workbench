@@ -174,6 +174,7 @@ const toAlertInput = (alert: AlertAnalysisAlert): AlertInput | null => {
         operator: alert.operator,
         thresholdValue: alert.thresholdValue,
         connectionId: alert.connectionId,
+        databaseName: alert.databaseName,
         triggeredAt: alert.triggeredAt,
         time: alert.time,
     };

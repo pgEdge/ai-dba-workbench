@@ -17,14 +17,19 @@ import {
     NO_MCP_PRIVILEGES_MESSAGE,
     UNKNOWN_TOOL_MESSAGE,
     MAX_REPEATED_TOOL_FAILURES,
+    NO_REPLY_MESSAGE,
+    NO_REPLY_TOKEN_BUDGET_MESSAGE,
+    REPLY_CUT_OFF_NOTE,
     buildRepeatedToolFailureMessage,
 } from '../chatAgenticLoop';
+import { ChatLoopError } from '../chatLoopError';
 import type { APIMessage, ToolDefinition } from '../chatTypes';
 import type {
     LLMContentBlock,
     LLMResponse,
     ToolCallResponse,
 } from '../../../types/llm';
+import { buildChatRequestInit } from '../../../utils/llmChat';
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -243,13 +248,18 @@ describe('chatAgenticLoop', () => {
                 expect(result.finalMessage.content).toBe('First line\nSecond line');
             });
 
-            it('handles empty text response', async () => {
+            it('shows an error rather than an empty reply', async () => {
                 const mockFetch = createMockFetch([{ content: [] }]);
                 const params = createLoopParams({ fetchFn: mockFetch });
 
                 const result = await runAgenticLoop(params);
 
-                expect(result.finalMessage.content).toBe('');
+                expect(result.finalMessage.content).toBe(NO_REPLY_MESSAGE);
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: NO_REPLY_MESSAGE,
+                });
             });
         });
 
@@ -1558,6 +1568,558 @@ describe('chatAgenticLoop', () => {
         // ---------------------------------------------------------------
         // Module-level constants exposed for the orchestrator (issue #188)
         // ---------------------------------------------------------------
+
+        // ---------------------------------------------------------------
+        // Replies that would otherwise be lost or blank
+        // ---------------------------------------------------------------
+
+        describe('replies that would otherwise be lost or blank', () => {
+            const thinkingOnly: LLMResponse = {
+                content: [{ type: 'thinking' }],
+                stop_reason: 'max_tokens',
+            };
+
+            /** A turn whose trailing query_database call was cut off. */
+            function cutOffCall(text?: string, complete = false): LLMResponse {
+                const content: LLMContentBlock[] = [];
+                if (text) {
+                    content.push({ type: 'text', text });
+                }
+                if (complete) {
+                    content.push({
+                        type: 'tool_use',
+                        tool_use: {
+                            id: 'done',
+                            name: 'query_database',
+                            input: { query: 'SELECT 1' },
+                        },
+                    });
+                }
+                content.push({
+                    type: 'tool_use',
+                    tool_use: { id: 'cut', name: 'query_database', input: {} },
+                });
+                return { content, stop_reason: 'max_tokens' };
+            }
+
+            function toolCalls(mockFetch: Mock<FetchFunction>): unknown[] {
+                return mockFetch.mock.calls
+                    .filter(([url]) => url === '/api/v1/mcp/tools/call')
+                    .map(([, init]) => JSON.parse(init?.body as string));
+            }
+
+            function llmCallCount(mockFetch: Mock<FetchFunction>): number {
+                return mockFetch.mock.calls
+                    .filter(([url]) => url === '/api/v1/llm/chat').length;
+            }
+
+            /** Text blocks the next request would send, as the server sees them. */
+            function nextRequestTexts(history: APIMessage[]): string[] {
+                const init = buildChatRequestInit({
+                    messages: [...history, { role: 'user', content: 'Next' }],
+                    tools: createSampleTools(),
+                    systemPrompt: 'system',
+                });
+                const body = JSON.parse(init.body as string) as {
+                    messages: { content: { type: string; text?: string }[] }[];
+                };
+                return body.messages.flatMap(m => m.content)
+                    .filter(b => b.type === 'text')
+                    .map(b => b.text ?? '');
+            }
+
+            it('retries a turn that spent its whole budget thinking', async () => {
+                const mockFetch = createMockFetch([
+                    thinkingOnly,
+                    createTextResponse('The answer.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(llmCallCount(mockFetch)).toBe(2);
+                expect(result.finalMessage.content).toBe('The answer.');
+                expect(result.finalMessage.isError).toBeUndefined();
+            });
+
+            it('shows an error, not a blank reply, when the retry is cut off too', async () => {
+                const mockFetch = createMockFetch([thinkingOnly, thinkingOnly]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(llmCallCount(mockFetch)).toBe(2);
+                expect(result.finalMessage.content).toBe(
+                    NO_REPLY_TOKEN_BUDGET_MESSAGE,
+                );
+                expect(result.finalMessage.isError).toBe(true);
+            });
+
+            it('never sends an empty text block on the next message', async () => {
+                const mockFetch = createMockFetch([thinkingOnly, thinkingOnly]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+                const texts = nextRequestTexts(result.updatedApiMessages);
+
+                expect(texts).toHaveLength(3);
+                expect(texts.every(t => t.trim() !== '')).toBe(true);
+            });
+
+            it('shows text written alongside tool calls in the reply', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'Found the outlier: hour 14.',
+                    ),
+                    createTextResponse('No alerts fired for it.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    'Found the outlier: hour 14.\n\nNo alerts fired for it.',
+                );
+                // The history already holds the earlier turn's blocks.
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'No alerts fired for it.',
+                });
+            });
+
+            it('shows the earlier text when the last turn has none', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'The write-up.',
+                    ),
+                    { content: [], stop_reason: 'end_turn' },
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe('The write-up.');
+                expect(result.finalMessage.isError).toBeUndefined();
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'The write-up.',
+                });
+            });
+
+            it('marks earlier text as unfinished when the last turn is cut off', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'The write-up.',
+                    ),
+                    thinkingOnly,
+                    thinkingOnly,
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    `The write-up.\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                expect(result.finalMessage.isError).toBeUndefined();
+            });
+
+            it('keeps the cut-off note out of the history sent to the model', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'The write-up.',
+                    ),
+                    thinkingOnly,
+                    thinkingOnly,
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+                const texts = nextRequestTexts(result.updatedApiMessages);
+
+                expect(result.finalMessage.content)
+                    .toContain(REPLY_CUT_OFF_NOTE);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'The write-up.',
+                });
+                expect(texts.some(t => t.includes(REPLY_CUT_OFF_NOTE)))
+                    .toBe(false);
+            });
+
+            it('notes a reply the output limit stopped mid-text', async () => {
+                const mockFetch = createMockFetch([{
+                    content: [{ type: 'text', text: 'The cause is the' }],
+                    stop_reason: 'max_tokens',
+                }]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                // The text is kept, not retried away.
+                expect(llmCallCount(mockFetch)).toBe(1);
+                expect(result.finalMessage.content).toBe(
+                    `The cause is the\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                expect(result.finalMessage.isError).toBeUndefined();
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'The cause is the',
+                });
+            });
+
+            it('closes an open sql fence before the cut-off note', async () => {
+                const cut = 'Run this:\n\n```sql\nSELECT relname\nFROM';
+                const mockFetch = createMockFetch([{
+                    content: [{ type: 'text', text: cut }],
+                    stop_reason: 'max_tokens',
+                }]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    `${cut}\n\`\`\`\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                // The model's own text goes back unchanged.
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: cut,
+                });
+            });
+
+            it('notes mid-text cut-off after text from earlier turns', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'Found the outlier.',
+                    ),
+                    {
+                        content: [{ type: 'text', text: 'It started at' }],
+                        stop_reason: 'max_tokens',
+                    },
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    'Found the outlier.\n\nIt started at\n\n'
+                        + REPLY_CUT_OFF_NOTE,
+                );
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'It started at',
+                });
+            });
+
+            it('adds no note to a reply that ended normally', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse(
+                        [{ id: 't1', name: 'list_connections', input: {} }],
+                        'Found the outlier.',
+                    ),
+                    createTextResponse('It started at 14:00.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(
+                    'Found the outlier.\n\nIt started at 14:00.',
+                );
+                expect(result.finalMessage.content)
+                    .not.toContain(REPLY_CUT_OFF_NOTE);
+            });
+
+            it('skips a trailing tool call cut off by max_tokens', async () => {
+                const mockFetch = createMockFetch([
+                    cutOffCall('Checking.', true),
+                    createTextResponse('Done.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(toolCalls(mockFetch)).toEqual([
+                    { name: 'query_database', arguments: { query: 'SELECT 1' } },
+                ]);
+                expect(result.finalMessage.content).toBe('Checking.\n\nDone.');
+                expect(result.finalMessage.activity).toHaveLength(1);
+                const assistantTurn = result.updatedApiMessages[1]
+                    .content as LLMContentBlock[];
+                expect(assistantTurn.map(b => b.tool_use?.id ?? b.type))
+                    .toEqual(['text', 'done']);
+            });
+
+            it('retries when a cut-off call leaves only lead-in text', async () => {
+                const mockFetch = createMockFetch([
+                    cutOffCall('Let me check.'),
+                    createTextResponse('The answer.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(toolCalls(mockFetch)).toEqual([]);
+                expect(llmCallCount(mockFetch)).toBe(2);
+                expect(result.finalMessage.content).toBe('The answer.');
+            });
+
+            it('keeps lead-in text and notes the cut-off when the retry fails too', async () => {
+                const mockFetch = createMockFetch([
+                    cutOffCall('Let me check.'),
+                    cutOffCall('Let me check.'),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(toolCalls(mockFetch)).toEqual([]);
+                expect(result.finalMessage.content).toBe(
+                    `Let me check.\n\n${REPLY_CUT_OFF_NOTE}`,
+                );
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: 'Let me check.',
+                });
+            });
+
+            it('does not count cut-off calls toward the repeated-failure breaker', async () => {
+                const llmFetch = createMockFetch([
+                    cutOffCall(undefined, true),
+                    cutOffCall(undefined, true),
+                    cutOffCall(undefined, true),
+                    createTextResponse('All done.'),
+                ]);
+                // An empty query is what the server rejects.
+                const mockFetch = vi.fn<FetchFunction>(async (url, init) => {
+                    if (url === '/api/v1/mcp/tools/call') {
+                        const body = JSON.parse(init?.body as string);
+                        const failed = !body.arguments?.query;
+                        return stubResponse({
+                            ok: true,
+                            json: () => Promise.resolve(createToolCallResponse(
+                                failed ? 'query is required' : 'ok', failed,
+                            )),
+                            text: () => Promise.resolve(''),
+                        });
+                    }
+                    return llmFetch(url, init);
+                });
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(toolCalls(mockFetch)).toHaveLength(3);
+                expect(result.finalMessage.isError).toBeUndefined();
+                expect(result.finalMessage.content).toBe('All done.');
+            });
+        });
+
+        describe('error replies keep text from earlier turns', () => {
+            const finding = 'Found the outlier: hour 14.';
+
+            /** A turn that writes a finding and calls a tool. */
+            function findingTurn(
+                name = 'list_connections',
+                input: Record<string, unknown> = {},
+            ): LLMResponse {
+                return createToolUseResponse(
+                    [{ id: 't1', name, input }],
+                    finding,
+                );
+            }
+
+            /** Fetch that serves the given LLM turns, then `rest`. */
+            function fetchThen(
+                turns: LLMResponse[],
+                rest: () => Promise<Response>,
+            ): Mock<FetchFunction> {
+                const served = createMockFetch(turns);
+                let llmCalls = 0;
+                return vi.fn<FetchFunction>(async (url, init) => {
+                    if (url === '/api/v1/llm/chat' && llmCalls++ >= turns.length) {
+                        return rest();
+                    }
+                    return served(url, init);
+                });
+            }
+
+            it('keeps the text before the unknown-tool message', async () => {
+                const mockFetch = createMockFetch([
+                    findingTurn(),
+                    createToolUseResponse(
+                        [{ id: 't2', name: 'drop_database', input: {} }],
+                        'Let me fix it.',
+                    ),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    { type: 'text', text: `${finding}\n\nLet me fix it.` },
+                    { type: 'text', text: UNKNOWN_TOOL_MESSAGE },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: UNKNOWN_TOOL_MESSAGE,
+                });
+            });
+
+            it('shows only the unknown-tool message when there is no text', async () => {
+                const mockFetch = createMockFetch([
+                    createToolUseResponse([
+                        { id: 't1', name: 'drop_database', input: {} },
+                    ]),
+                ]);
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.content).toBe(UNKNOWN_TOOL_MESSAGE);
+            });
+
+            it('keeps the text before the repeated-failure message', async () => {
+                const denied = 'Access denied';
+                const mockFetch = createMockFetch(
+                    Array(MAX_REPEATED_TOOL_FAILURES).fill(findingTurn(
+                        'query_database',
+                        { query: 'SELECT 1' },
+                    )),
+                    new Map([
+                        ['query_database', createToolCallResponse(denied, true)],
+                    ]),
+                );
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const result = await runAgenticLoop(params);
+                const breaker = buildRepeatedToolFailureMessage(
+                    'query_database',
+                    denied,
+                );
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    {
+                        type: 'text',
+                        text: [finding, finding, finding].join('\n\n'),
+                    },
+                    { type: 'text', text: breaker },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: breaker,
+                });
+            });
+
+            it('keeps the text before the iteration-limit message', async () => {
+                const mockFetch = createMockFetch(
+                    [findingTurn(), createToolUseResponse([
+                        { id: 't2', name: 'list_connections', input: {} },
+                    ])],
+                );
+                const params = createLoopParams({
+                    maxIterations: 2,
+                    fetchFn: mockFetch,
+                });
+
+                const result = await runAgenticLoop(params);
+
+                expect(result.finalMessage.isError).toBe(true);
+                expect(result.finalMessage.content).toEqual([
+                    { type: 'text', text: finding },
+                    { type: 'text', text: ITERATION_LIMIT_MESSAGE },
+                ]);
+                expect(result.updatedApiMessages.at(-1)).toEqual({
+                    role: 'assistant',
+                    content: ITERATION_LIMIT_MESSAGE,
+                });
+            });
+
+            it('attaches the text to a failed LLM request', async () => {
+                const mockFetch = fetchThen([findingTurn()], async () =>
+                    stubResponse({
+                        ok: false,
+                        json: () => Promise.reject(new Error('unused')),
+                        text: () => Promise.resolve('Rate limit exceeded'),
+                    }));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe(
+                    'LLM request failed: Rate limit exceeded',
+                );
+                expect(error.interimText).toBe(finding);
+            });
+
+            it('attaches the tool targets to a failed request', async () => {
+                const mockFetch = fetchThen(
+                    [findingTurn('query_database', {
+                        query: 'SELECT 1',
+                        connection_id: 3,
+                        database_name: 'app',
+                    })],
+                    () => Promise.reject(new Error('Network down')),
+                );
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.activity).toHaveLength(1);
+                expect(error.activity[0]).toMatchObject({
+                    name: 'query_database',
+                    connectionId: 3,
+                    databaseName: 'app',
+                });
+            });
+
+            it('attaches the text to a network failure', async () => {
+                const mockFetch = fetchThen([findingTurn()], () =>
+                    Promise.reject(new Error('Network down')));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe('Network down');
+                expect(error.interimText).toBe(finding);
+            });
+
+            it('throws a plain error when no text was written yet', async () => {
+                const mockFetch = vi.fn<FetchFunction>(() =>
+                    Promise.reject(new Error('Network down')));
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).not.toBeInstanceOf(ChatLoopError);
+                expect(error.message).toBe('Network down');
+            });
+
+            it('still throws AbortError when cancelled after text', async () => {
+                const mockFetch = fetchThen([findingTurn()], () => {
+                    const abort = new Error('Aborted');
+                    abort.name = 'AbortError';
+                    return Promise.reject(abort);
+                });
+                const params = createLoopParams({ fetchFn: mockFetch });
+
+                const error = await runAgenticLoop(params).catch(e => e);
+
+                expect(error).not.toBeInstanceOf(ChatLoopError);
+                expect(error.name).toBe('AbortError');
+            });
+        });
 
         describe('exported constants', () => {
             it('exports a non-empty NO_MCP_PRIVILEGES_MESSAGE', () => {

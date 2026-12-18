@@ -22,6 +22,8 @@ import (
 	"github.com/pgedge/ai-workbench/alerter/internal/database"
 	"github.com/pgedge/ai-workbench/pkg/crypto"
 	"github.com/pgedge/ai-workbench/pkg/hostvalidation"
+	"github.com/pgedge/ai-workbench/pkg/smtpauth"
+	"github.com/pgedge/ai-workbench/pkg/smtptls"
 )
 
 // sanitizeHeader strips carriage-return and newline characters from a
@@ -156,10 +158,16 @@ func (n *emailNotifier) Send(ctx context.Context, channel *database.Notification
 		}
 	}
 
-	// Setup authentication if credentials provided
-	var auth smtp.Auth
+	// Set up authentication if credentials are provided. The PLAIN
+	// auth is built on the connection the dialer returns, because
+	// whether the credentials may go without TLS depends on the address
+	// actually connected to, not on the host name (issue #843).
+	var newAuth smtpAuthFunc
 	if channel.SMTPUsername != nil && *channel.SMTPUsername != "" && smtpPassword != "" {
-		auth = smtp.PlainAuth("", *channel.SMTPUsername, smtpPassword, smtpHost)
+		username := *channel.SMTPUsername
+		newAuth = func(conn net.Conn) smtp.Auth {
+			return smtpauth.PlainAuth("", username, smtpPassword, smtpHost, conn)
+		}
 	}
 
 	// Build from address with optional display name
@@ -170,14 +178,18 @@ func (n *emailNotifier) Send(ctx context.Context, channel *database.Notification
 	}
 
 	// Send email
-	return n.sendEmail(ctx, addr, auth, from, fromHeader, toAddresses, subject, body, channel.SMTPUseTLS, smtpPort, smtpHost)
+	return n.sendEmail(ctx, addr, newAuth, from, fromHeader, toAddresses, subject, body, channel.SMTPUseTLS, smtpPort, smtpHost)
 }
+
+// smtpAuthFunc builds the SMTP authentication for a connection the
+// notifier has opened; a nil smtpAuthFunc means no authentication.
+type smtpAuthFunc func(conn net.Conn) smtp.Auth
 
 // sendEmail sends an HTML email via SMTP
 func (n *emailNotifier) sendEmail(
 	ctx context.Context,
 	addr string,
-	auth smtp.Auth,
+	newAuth smtpAuthFunc,
 	from string,
 	fromHeader string,
 	to []string,
@@ -203,13 +215,13 @@ func (n *emailNotifier) sendEmail(
 
 	msgBytes := []byte(msg.String())
 
-	// Port 465 uses implicit TLS (SMTPS). All other ports use STARTTLS,
-	// which opportunistically upgrades the connection to TLS if the server
-	// supports it.
+	// With TLS on, port 465 uses implicit TLS (SMTPS) and every other
+	// port must upgrade with STARTTLS. With TLS off, the connection is
+	// upgraded with STARTTLS only if the server offers it.
 	if useTLS && smtpPort == 465 {
-		return n.sendWithTLS(ctx, addr, auth, from, to, msgBytes, smtpHost)
+		return n.sendWithTLS(ctx, addr, newAuth, from, to, msgBytes, smtpHost)
 	}
-	return n.sendWithStartTLS(ctx, addr, auth, from, to, msgBytes, smtpHost)
+	return n.sendWithStartTLS(ctx, addr, newAuth, from, to, msgBytes, smtpHost, useTLS)
 }
 
 // dialSMTP connects to addr through the guarded dialer and ties the
@@ -241,7 +253,7 @@ func (n *emailNotifier) dialSMTP(ctx context.Context, addr string) (net.Conn, fu
 func (n *emailNotifier) sendWithTLS(
 	ctx context.Context,
 	addr string,
-	auth smtp.Auth,
+	newAuth smtpAuthFunc,
 	from string,
 	to []string,
 	msg []byte,
@@ -250,6 +262,10 @@ func (n *emailNotifier) sendWithTLS(
 	// Create TLS config
 	tlsConfig := &tls.Config{
 		ServerName: smtpHost,
+		// The TLS 1.2 floor is deliberate, for compatibility with mail
+		// servers. Go negotiates TLS 1.3 when the server supports it, and
+		// offers X25519MLKEM768 by default, but the server may still pick
+		// a classical group.
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    n.rootCAs,
 	}
@@ -273,26 +289,27 @@ func (n *emailNotifier) sendWithTLS(
 	}
 	defer client.Close()
 
-	// Authenticate if credentials provided
-	if auth != nil {
-		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP authentication failed: %w", err)
-		}
+	if err := authenticate(client, newAuth, rawConn); err != nil {
+		return err
 	}
 
 	// Send the email
 	return n.sendViaSMTPClient(client, from, to, msg)
 }
 
-// sendWithStartTLS sends email using STARTTLS (port 587 or 25)
+// sendWithStartTLS sends email over a connection that is upgraded with
+// STARTTLS (typically port 587 or 25). When requireTLS is true, a
+// server that does not offer STARTTLS fails the send instead of
+// receiving the message unencrypted.
 func (n *emailNotifier) sendWithStartTLS(
 	ctx context.Context,
 	addr string,
-	auth smtp.Auth,
+	newAuth smtpAuthFunc,
 	from string,
 	to []string,
 	msg []byte,
 	smtpHost string,
+	requireTLS bool,
 ) error {
 	// Connect to the SMTP server through the guarded dialer
 	rawConn, release, err := n.dialSMTP(ctx, addr)
@@ -312,27 +329,41 @@ func (n *emailNotifier) sendWithStartTLS(
 		return fmt.Errorf("SMTP HELLO failed: %w", err)
 	}
 
-	// Check if STARTTLS is supported and use it
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		tlsConfig := &tls.Config{
-			ServerName: smtpHost,
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    n.rootCAs,
-		}
-		if err := client.StartTLS(tlsConfig); err != nil {
-			return fmt.Errorf("STARTTLS failed: %w", err)
-		}
+	tlsConfig := &tls.Config{
+		ServerName: smtpHost,
+		// The TLS 1.2 floor is deliberate, for compatibility with mail
+		// servers. Go negotiates TLS 1.3 when the server supports it, and
+		// offers X25519MLKEM768 by default, but the server may still pick
+		// a classical group.
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    n.rootCAs,
+	}
+	if err := smtptls.StartTLS(client, tlsConfig, requireTLS); err != nil {
+		return err
 	}
 
-	// Authenticate if credentials provided
-	if auth != nil {
-		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP authentication failed: %w", err)
-		}
+	// Authenticate if credentials provided. Without STARTTLS (only
+	// possible with TLS off) the session is still plaintext, and
+	// smtpauth.PlainAuth refuses to send the credentials unless rawConn
+	// is to a loopback address.
+	if err := authenticate(client, newAuth, rawConn); err != nil {
+		return err
 	}
 
 	// Send the email
 	return n.sendViaSMTPClient(client, from, to, msg)
+}
+
+// authenticate runs SMTP authentication on client when newAuth is set,
+// building the auth on conn, the connection the notifier opened.
+func authenticate(client *smtp.Client, newAuth smtpAuthFunc, conn net.Conn) error {
+	if newAuth == nil {
+		return nil
+	}
+	if err := client.Auth(newAuth(conn)); err != nil {
+		return fmt.Errorf("SMTP authentication failed: %w", err)
+	}
+	return nil
 }
 
 // sendViaSMTPClient sends the email using an established SMTP client

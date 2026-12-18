@@ -105,6 +105,24 @@ func dummyHashAtCost(cost int) ([]byte, error) {
 	return hash, nil
 }
 
+// compareHashAndPassword is the bcrypt comparison AuthenticateUser
+// makes on every path that reaches the user lookup. It is a variable
+// only so that tests can confirm each failure path pays for exactly one
+// comparison, which is what keeps their response times alike; nothing
+// outside tests replaces it.
+var compareHashAndPassword = bcrypt.CompareHashAndPassword
+
+// generateFromPassword is the bcrypt hashing prepareHash performs. It is a
+// variable only so that tests can confirm the store lock is free whilst a
+// password is hashed; nothing outside tests replaces it.
+var generateFromPassword = bcrypt.GenerateFromPassword
+
+// loginLockedHook, when a test sets it, runs inside each step of
+// AuthenticateUser that holds s.mu for writing (counting a failure, and
+// re-checking the account before creating its session), so that the test
+// can confirm the lock is held there. Nothing outside tests sets it.
+var loginLockedHook func()
+
 // testBcryptCost, when non-zero, is the bcrypt cost NewAuthStore gives
 // each new store in place of DefaultBcryptCost. It exists only so that
 // this package's TestMain can lower the cost for the whole test binary
@@ -129,7 +147,7 @@ const (
 	DefaultSessionExpiry = 24 * time.Hour
 
 	// Schema version for migrations
-	schemaVersion = 6
+	schemaVersion = 7
 
 	// minAuditKeyBytes is the shortest audit chain key NewAuthStore
 	// accepts. DeriveAuditKey returns 32 bytes, so this rejects only a
@@ -811,6 +829,12 @@ func (s *AuthStore) initSchema() error {
 		}
 		currentVersion = 6
 	}
+	// The v6 to v7 step writes audit events, so it waits for the audit
+	// gates below; until it commits the database stays at version 6.
+	convertLegacyWildcard := currentVersion == 6
+	if convertLegacyWildcard {
+		currentVersion = 7
+	}
 
 	if currentVersion < schemaVersion {
 		schema := `
@@ -1030,7 +1054,24 @@ func (s *AuthStore) initSchema() error {
 		}
 	}
 
-	return s.seedAuditTail()
+	if err := s.seedAuditTail(); err != nil {
+		return err
+	}
+
+	// A store opened to re-chain an unkeyed log must not add keyed rows
+	// to it; the conversion runs on the next ordinary open instead.
+	if !s.allowUnkeyedAuditRows {
+		if convertLegacyWildcard {
+			if err := s.migrateV6ToV7(); err != nil {
+				return fmt.Errorf("failed to migrate from v6 to v7: %w", err)
+			}
+		}
+		if err := s.pruneLegacyWildcardRow(); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // Close stops the session cleanup goroutine (if running), writes a
@@ -1094,12 +1135,35 @@ func (s *AuthStore) setBcryptCost(cost int) {
 
 // timingDummyHash returns the hash the timing equalizer compares
 // against: the store's own when a test has lowered its cost, otherwise
-// the shared production-cost hash. s.mu must be held.
+// the shared production-cost hash. s.mu must be held, at least for
+// reading, because setBcryptCost writes s.dummyHash under it.
 func (s *AuthStore) timingDummyHash() []byte {
 	if s.dummyHash != nil {
 		return s.dummyHash
 	}
 	return defaultDummyHash()
+}
+
+// preparedHash is a password hashed before the caller takes s.mu for
+// writing, so that bcrypt, which is deliberately slow, never runs under the
+// store lock and holds up every other request. A hashing failure is kept in
+// err rather than returned at once, so that the caller can report it inside
+// its transaction and audit it as a failed change, as it did when the hash
+// was computed there.
+type preparedHash struct {
+	hash []byte
+	err  error
+}
+
+// prepareHash hashes password at the store's bcrypt cost. It takes the read
+// lock only to read the cost, and must not be called with s.mu held.
+func (s *AuthStore) prepareHash(password string) preparedHash {
+	s.mu.RLock()
+	cost := s.bcryptCost
+	s.mu.RUnlock()
+
+	hash, err := generateFromPassword([]byte(password), cost)
+	return preparedHash{hash: hash, err: err}
 }
 
 // =============================================================================
@@ -1395,26 +1459,27 @@ func (s *AuthStore) ResetFailedAttempts(username string) error {
 // User Authentication
 // =============================================================================
 
-// AuthenticateUser verifies credentials and returns a session token
+// AuthenticateUser verifies credentials and returns a session token.
+//
+// The bcrypt comparison runs with no store lock held. It takes hundreds of
+// milliseconds at the production cost and every login attempt pays for one,
+// including attempts for unknown usernames, so holding s.mu across it would
+// let a stream of unauthenticated login attempts stall every authenticated
+// request, each of which takes s.mu to look up its user. The account is read
+// under the read lock and compared unlocked, and the write lock is taken
+// again only to count a failure and apply lockout, or to re-check the
+// account and create the session.
 func (s *AuthStore) AuthenticateUser(username, password string) (string, time.Time, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var user StoredUser
-	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, enabled, failed_attempts, is_service_account, auth_source FROM users WHERE username = ?`,
-		username,
-	).Scan(&user.ID, &user.Username, &user.PasswordHash, &user.Enabled, &user.FailedAttempts, &user.IsServiceAccount, &user.AuthSource)
+	user, dummy, err := s.readLoginUser(username)
 
 	if err == sql.ErrNoRows {
 		// Perform a dummy bcrypt comparison to ensure consistent response
 		// timing regardless of whether the username exists, preventing
-		// user enumeration via timing side-channel. timingDummyHash is
-		// at production cost unless a test lowered it; s.mu is held by
-		// AuthenticateUser.
+		// user enumeration via timing side-channel. The dummy hash is at
+		// production cost unless a test lowered it.
 		//nolint:errcheck // Result is intentionally ignored
-		bcrypt.CompareHashAndPassword(s.timingDummyHash(), []byte(password))
-		return "", time.Time{}, fmt.Errorf("invalid username or password")
+		compareHashAndPassword(dummy, []byte(password))
+		return "", time.Time{}, errInvalidCredentials
 	}
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("authentication error: %w", err)
@@ -1437,36 +1502,123 @@ func (s *AuthStore) AuthenticateUser(username, password string) (string, time.Ti
 			log.Printf("[AUTH] Authentication failed for user %s: identity is managed by %s", username, user.AuthSource)
 		}
 		//nolint:errcheck // Result is intentionally ignored
-		bcrypt.CompareHashAndPassword(s.timingDummyHash(), []byte(password))
-		return "", time.Time{}, fmt.Errorf("invalid username or password")
+		compareHashAndPassword(dummy, []byte(password))
+		return "", time.Time{}, errInvalidCredentials
 	}
 
 	if !user.Enabled {
 		// Log the actual reason for audit purposes, but return generic error
 		// to prevent user enumeration attacks
 		log.Printf("[AUTH] Authentication failed for user %s: account is disabled", username)
-		return "", time.Time{}, fmt.Errorf("invalid username or password")
+		// Compare against the user's own hash and ignore the result, so
+		// that a disabled account, including one locked out after too
+		// many failed attempts, costs the same comparison as a wrong
+		// password and cannot be told apart from it by timing.
+		//nolint:errcheck // Result is intentionally ignored
+		compareHashAndPassword([]byte(user.PasswordHash), []byte(password))
+		return "", time.Time{}, errInvalidCredentials
 	}
 
 	// Verify password
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		// Increment failed attempts (non-critical, best effort)
-		user.FailedAttempts++
-		//nolint:errcheck // Best effort update, authentication already failed
-		s.db.Exec("UPDATE users SET failed_attempts = ? WHERE id = ?", user.FailedAttempts, user.ID)
+	if err := compareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+		s.recordFailedLogin(user.ID, username)
+		return "", time.Time{}, errInvalidCredentials
+	}
 
-		// Lock account if threshold reached
-		if s.maxFailedAttempts > 0 && user.FailedAttempts >= s.maxFailedAttempts {
-			if s.disableForLockout(user.ID, username) {
-				log.Printf("[AUTH] Account locked for user %s after %d failed attempts; invalidating sessions", username, user.FailedAttempts)
-				s.InvalidateUserSessions(username)
-			}
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-		return "", time.Time{}, fmt.Errorf("invalid username or password")
+	// The account may have changed whilst bcrypt ran unlocked. Issue a
+	// session only if it is still the same enabled local account holding
+	// the hash the password was verified against, so a disable, delete,
+	// lockout, password change or federation link in between refuses the
+	// login.
+	if !s.loginStillValidLocked(user) {
+		log.Printf("[AUTH] Authentication failed for user %s: account changed during sign-in", username)
+		return "", time.Time{}, errInvalidCredentials
+	}
+	if loginLockedHook != nil {
+		loginLockedHook()
 	}
 
 	return s.createSessionForUserLocked(user.Username, user.ID)
+}
+
+// errInvalidCredentials is the one error every rejected login returns, so
+// that the response does not reveal why the login failed.
+var errInvalidCredentials = errors.New("invalid username or password")
+
+// readLoginUser reads the account a login names, together with the
+// timing-equalizer hash, under the read lock. The lock is released before
+// it returns, so the caller's bcrypt comparison runs unlocked.
+func (s *AuthStore) readLoginUser(username string) (StoredUser, []byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var user StoredUser
+	err := s.db.QueryRow(
+		`SELECT id, username, password_hash, enabled, failed_attempts, is_service_account, auth_source FROM users WHERE username = ?`,
+		username,
+	).Scan(&user.ID, &user.Username, &user.PasswordHash, &user.Enabled, &user.FailedAttempts, &user.IsServiceAccount, &user.AuthSource)
+	return user, s.timingDummyHash(), err
+}
+
+// recordFailedLogin counts a wrong password against an enabled account and
+// locks the account out once the count reaches the threshold. The increment
+// is a single UPDATE that returns its own result, so concurrent wrong
+// passwords for one account are all counted, and it matches only an
+// enabled account, so once one attempt has locked the account out the
+// attempts still in flight neither count nor lock it out again. The count
+// is best effort, because authentication has already failed.
+func (s *AuthStore) recordFailedLogin(userID int64, username string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if loginLockedHook != nil {
+		loginLockedHook()
+	}
+
+	var attempts int
+	err := s.db.QueryRow(
+		"UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = ? AND enabled = TRUE RETURNING failed_attempts",
+		userID,
+	).Scan(&attempts)
+	if err != nil {
+		if err != sql.ErrNoRows {
+			log.Printf("[AUTH] Failed to record a failed login for user %s: %v", username, err)
+		}
+		return
+	}
+
+	if s.maxFailedAttempts > 0 && attempts >= s.maxFailedAttempts {
+		if s.disableForLockout(userID, username) {
+			log.Printf("[AUTH] Account locked for user %s after %d failed attempts; invalidating sessions", username, attempts)
+			s.InvalidateUserSessions(username)
+		}
+	}
+}
+
+// loginStillValidLocked re-reads the account a login verified and reports
+// whether it may still be given a session: it must exist under the same id
+// and username, be an enabled local account that is not a service account,
+// and still hold the password hash the login was checked against. A read
+// error refuses the login. s.mu must be held.
+func (s *AuthStore) loginStillValidLocked(verified StoredUser) bool {
+	var current StoredUser
+	err := s.db.QueryRow(
+		`SELECT username, password_hash, enabled, is_service_account, auth_source FROM users WHERE id = ?`,
+		verified.ID,
+	).Scan(&current.Username, &current.PasswordHash, &current.Enabled, &current.IsServiceAccount, &current.AuthSource)
+	if err != nil {
+		if err != sql.ErrNoRows {
+			log.Printf("[AUTH] Failed to re-read user %s before creating a session: %v", verified.Username, err)
+		}
+		return false
+	}
+	return current.Username == verified.Username &&
+		current.PasswordHash == verified.PasswordHash &&
+		current.Enabled &&
+		!current.IsServiceAccount &&
+		current.AuthSource == AuthSourceLocal
 }
 
 // ValidateSessionToken checks if a session token is valid.

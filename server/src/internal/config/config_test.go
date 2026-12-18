@@ -68,8 +68,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.LLM.MaxTokens != 4096 {
 		t.Errorf("Expected default max tokens 4096, got %d", cfg.LLM.MaxTokens)
 	}
-	if got := cfg.LLM.Temperature(); got != 0.7 {
-		t.Errorf("Expected default temperature 0.7, got %f", got)
+	if got := cfg.LLM.Temperature(); got != nil {
+		t.Errorf("Expected no default temperature, got %v", *got)
 	}
 	if cfg.LLM.TimeoutSeconds != 120 {
 		t.Errorf("Expected default LLM timeout 120 seconds, got %d", cfg.LLM.TimeoutSeconds)
@@ -866,7 +866,6 @@ func TestApplyCLIFlagsEveryFlag(t *testing.T) {
 		Password:            "clipass",
 		SSLMode:             "require",
 		PoolMaxConnIdleTime: "30m",
-		StatementTimeout:    "30s",
 	}
 	if cfg.Database == nil || !reflect.DeepEqual(*cfg.Database, want) {
 		t.Fatalf("database = %+v, want %+v", cfg.Database, want)
@@ -2054,19 +2053,35 @@ func TestOIDCEnabledMergesExplicitFalse(t *testing.T) {
 	}
 }
 
-// TestLLMTemperatureFromYAML guards issue #551: an explicit
-// llm.temperature of 0 must survive the merge onto the defaults rather
-// than being mistaken for "not set" and replaced by 0.7.
+// assertTemperature fails t unless got matches want, where a nil want
+// means no temperature is configured.
+func assertTemperature(t *testing.T, got, want *float64) {
+	t.Helper()
+	switch {
+	case want == nil && got != nil:
+		t.Errorf("Temperature() = %v, want unset", *got)
+	case want != nil && got == nil:
+		t.Errorf("Temperature() = unset, want %v", *want)
+	case want != nil && *got != *want:
+		t.Errorf("Temperature() = %v, want %v", *got, *want)
+	}
+}
+
+// TestLLMTemperatureFromYAML guards issue #551 and the unset default:
+// an explicit llm.temperature, 0 included, must survive the merge onto
+// the defaults, and an omitted one must stay unset so no temperature is
+// sent to models that reject it.
 func TestLLMTemperatureFromYAML(t *testing.T) {
 	tests := []struct {
 		name string
 		yaml string
-		want float64
+		want *float64
 	}{
-		{name: "unset uses default", yaml: "llm:\n    max_tokens: 100\n", want: 0.7},
-		{name: "explicit zero is kept", yaml: "llm:\n    temperature: 0\n", want: 0},
-		{name: "explicit non-zero", yaml: "llm:\n    temperature: 0.25\n", want: 0.25},
-		{name: "negative falls back to default", yaml: "llm:\n    temperature: -1\n", want: 0.7},
+		{name: "unset stays unset", yaml: "llm:\n    max_tokens: 100\n", want: nil},
+		{name: "explicit zero is kept", yaml: "llm:\n    temperature: 0\n", want: float64Ptr(0)},
+		{name: "explicit non-zero", yaml: "llm:\n    temperature: 0.25\n", want: float64Ptr(0.25)},
+		{name: "explicit old default", yaml: "llm:\n    temperature: 0.7\n", want: float64Ptr(0.7)},
+		{name: "negative is treated as unset", yaml: "llm:\n    temperature: -1\n", want: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2078,20 +2093,48 @@ func TestLLMTemperatureFromYAML(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to load config: %v", err)
 			}
-			if got := cfg.LLM.Temperature(); got != tt.want {
-				t.Errorf("Temperature() = %v, want %v", got, tt.want)
-			}
+			assertTemperature(t, cfg.LLM.Temperature(), tt.want)
 		})
 	}
 }
 
 func TestLLMTemperatureNilReceiver(t *testing.T) {
 	var c *LLMConfig
-	if got := c.Temperature(); got != DefaultLLMTemperature {
-		t.Errorf("nil receiver Temperature() = %v, want %v", got, DefaultLLMTemperature)
+	assertTemperature(t, c.Temperature(), nil)
+	assertTemperature(t, (&LLMConfig{}).Temperature(), nil)
+}
+
+// TestLLMTemperatureReturnsCopy verifies that a caller mutating the
+// returned value cannot change the configured temperature.
+func TestLLMTemperatureReturnsCopy(t *testing.T) {
+	c := &LLMConfig{TemperaturePtr: float64Ptr(0.3)}
+	got := c.Temperature()
+	*got = 0.9
+	assertTemperature(t, c.Temperature(), float64Ptr(0.3))
+}
+
+// TestMergeConfigLLMTemperature verifies that mergeConfig overrides the
+// temperature only when the source sets one, keeping an explicit 0.
+func TestMergeConfigLLMTemperature(t *testing.T) {
+	tests := []struct {
+		name string
+		dest *float64
+		src  *float64
+		want *float64
+	}{
+		{name: "both unset", dest: nil, src: nil, want: nil},
+		{name: "unset source keeps destination", dest: float64Ptr(0.4), src: nil, want: float64Ptr(0.4)},
+		{name: "source sets value", dest: nil, src: float64Ptr(0.6), want: float64Ptr(0.6)},
+		{name: "source zero overrides", dest: float64Ptr(0.4), src: float64Ptr(0), want: float64Ptr(0)},
 	}
-	if got := (&LLMConfig{}).Temperature(); got != DefaultLLMTemperature {
-		t.Errorf("unset Temperature() = %v, want %v", got, DefaultLLMTemperature)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := defaultConfig()
+			dest.LLM.TemperaturePtr = tt.dest
+			src := &Config{LLM: LLMConfig{TemperaturePtr: tt.src}}
+			mergeConfig(dest, src)
+			assertTemperature(t, dest.LLM.Temperature(), tt.want)
+		})
 	}
 }
 
@@ -2590,9 +2633,7 @@ func TestMergeConfigOverridesEveryField(t *testing.T) {
 		}
 	}
 
-	if got := dest.LLM.Temperature(); got != 0.5 {
-		t.Errorf("llm temperature: got %v, want 0.5", got)
-	}
+	assertTemperature(t, dest.LLM.Temperature(), float64Ptr(0.5))
 	if len(dest.HTTP.TrustedProxies) != 1 || dest.HTTP.TrustedProxies[0] != "192.0.2.0/24" {
 		t.Errorf("trusted proxies: got %v", dest.HTTP.TrustedProxies)
 	}
@@ -3001,16 +3042,82 @@ func TestLLMRequestSettingsFromYAML(t *testing.T) {
 	}
 }
 
-// TestLLMRequestSettingsDefaultToUnset checks that a configuration
-// without the new keys leaves every request as it was before them.
-func TestLLMRequestSettingsDefaultToUnset(t *testing.T) {
+// TestLLMRequestSettingsDefaults checks that a configuration without
+// the request settings leaves reasoning_effort and extra_body unset and
+// gives prompt_caching its default.
+func TestLLMRequestSettingsDefaults(t *testing.T) {
 	configPath := writeTempConfig(t, "llm:\n    max_tokens: 100\n")
 	cfg, err := LoadConfig(configPath, CLIFlags{ConfigFileSet: true, ConfigFile: configPath})
 	if err != nil {
 		t.Fatalf("LoadConfig() error = %v", err)
 	}
 	got := cfg.LLM.RequestSettings
-	if got.ReasoningEffort != "" || got.PromptCaching != "" || got.ExtraBody != nil {
-		t.Errorf("settings = %+v, want all unset", got)
+	if got.ReasoningEffort != "" || got.PromptCaching != DefaultLLMPromptCaching || got.ExtraBody != nil {
+		t.Errorf("settings = %+v, want effort and extra_body unset and caching %q",
+			got, DefaultLLMPromptCaching)
+	}
+}
+
+// TestLLMPromptCachingDefault checks that an unset prompt_caching
+// resolves to auto, with or without a configuration file, and that an
+// explicit off or auto is kept.
+func TestLLMPromptCachingDefault(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string // empty means no configuration file
+		want        string
+		wantEnabled bool
+	}{
+		{name: "no config file", want: "auto", wantEnabled: true},
+		{name: "unset", yaml: "llm:\n    max_tokens: 100\n", want: "auto", wantEnabled: true},
+		{name: "explicit off", yaml: "llm:\n    prompt_caching: off\n", want: "off"},
+		{name: "explicit auto", yaml: "llm:\n    prompt_caching: auto\n", want: "auto", wantEnabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var configPath string
+			flags := CLIFlags{}
+			if tt.yaml != "" {
+				configPath = writeTempConfig(t, tt.yaml)
+				flags = CLIFlags{ConfigFileSet: true, ConfigFile: configPath}
+			}
+			cfg, err := LoadConfig(configPath, flags)
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			got := cfg.LLM.RequestSettings
+			if got.PromptCaching != tt.want {
+				t.Errorf("PromptCaching = %q, want %q", got.PromptCaching, tt.want)
+			}
+			if got.CachingEnabled() != tt.wantEnabled {
+				t.Errorf("CachingEnabled() = %v, want %v", got.CachingEnabled(), tt.wantEnabled)
+			}
+		})
+	}
+}
+
+// TestMergeConfigPromptCaching checks that merging a file's explicit
+// off over the defaults keeps off, and that a file without the setting
+// leaves the default in place.
+func TestMergeConfigPromptCaching(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{name: "explicit off", src: "off", want: "off"},
+		{name: "explicit auto", src: "auto", want: "auto"},
+		{name: "unset keeps default", src: "", want: DefaultLLMPromptCaching},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := defaultConfig()
+			src := &Config{}
+			src.LLM.RequestSettings.PromptCaching = tt.src
+			mergeConfig(dest, src)
+			if got := dest.LLM.RequestSettings.PromptCaching; got != tt.want {
+				t.Errorf("PromptCaching = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

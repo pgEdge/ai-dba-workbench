@@ -190,7 +190,7 @@ func RecallMemoriesTool(memoryStore *memory.Store, cfg *config.Config) Tool {
 				} else {
 					sb.WriteString("  Pinned:   no\n")
 				}
-				fmt.Fprintf(&sb, "  Created:  %s\n", final[i].CreatedAt.Format("2006-01-02 15:04:05 UTC"))
+				fmt.Fprintf(&sb, "  Created:  %s\n", final[i].CreatedAt.UTC().Format("2006-01-02 15:04:05 UTC"))
 				fmt.Fprintf(&sb, "  Content:\n    %s\n", final[i].Content)
 				sb.WriteString("\n")
 			}

@@ -31,7 +31,7 @@ const (
 
 	selectRecoveryAlertSQL = `
         SELECT status, cleared_at IS NOT NULL, severity, metric_value,
-               anomaly_score, last_updated IS NOT NULL, ai_analysis
+               anomaly_score, last_updated IS NOT NULL, ai_analysis, description
         FROM alerts WHERE id = $1
     `
 )
@@ -45,6 +45,7 @@ type recoveryAlertRow struct {
 	anomalyScore   float64
 	hasLastUpdated bool
 	aiAnalysis     *string
+	description    string
 }
 
 func insertRecoveryAlert(t *testing.T, pool *pgxpool.Pool, alertType string, connID int,
@@ -63,7 +64,7 @@ func readRecoveryAlert(t *testing.T, pool *pgxpool.Pool, id int64) recoveryAlert
 	var r recoveryAlertRow
 	if err := pool.QueryRow(context.Background(), selectRecoveryAlertSQL, id).Scan(
 		&r.status, &r.hasClearedAt, &r.severity, &r.metricValue,
-		&r.anomalyScore, &r.hasLastUpdated, &r.aiAnalysis); err != nil {
+		&r.anomalyScore, &r.hasLastUpdated, &r.aiAnalysis, &r.description); err != nil {
 		t.Fatalf("readRecoveryAlert: %v", err)
 	}
 	return r
@@ -124,7 +125,7 @@ func TestRefreshAnomalyAlert(t *testing.T) {
 
 	t.Run("active alert is refreshed", func(t *testing.T) {
 		id := insertRecoveryAlert(t, pool, "anomaly", connID, nil, "active", "metric_r", nil)
-		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical")
+		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical", "refreshed")
 		if err != nil {
 			t.Fatalf("RefreshAnomalyAlert: %v", err)
 		}
@@ -138,6 +139,9 @@ func TestRefreshAnomalyAlert(t *testing.T) {
 		if !got.hasLastUpdated {
 			t.Error("expected last_updated to be set")
 		}
+		if got.description != "refreshed" {
+			t.Errorf("description = %q, want the refreshed text", got.description)
+		}
 		if got.aiAnalysis != nil {
 			t.Errorf("expected cached analysis to be discarded, got %q", *got.aiAnalysis)
 		}
@@ -148,7 +152,7 @@ func TestRefreshAnomalyAlert(t *testing.T) {
 
 	t.Run("unchanged value keeps cached analysis", func(t *testing.T) {
 		id := insertRecoveryAlert(t, pool, "anomaly", connID, nil, "active", "metric_r", nil)
-		if _, err := ds.RefreshAnomalyAlert(ctx, id, 10, 6, "warning"); err != nil {
+		if _, err := ds.RefreshAnomalyAlert(ctx, id, 10, 6, "warning", "refreshed"); err != nil {
 			t.Fatalf("RefreshAnomalyAlert: %v", err)
 		}
 		if got := readRecoveryAlert(t, pool, id); got.aiAnalysis == nil {
@@ -158,21 +162,22 @@ func TestRefreshAnomalyAlert(t *testing.T) {
 
 	t.Run("acknowledged alert is not touched", func(t *testing.T) {
 		id := insertRecoveryAlert(t, pool, "anomaly", connID, nil, "acknowledged", "metric_r", nil)
-		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical")
+		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical", "refreshed")
 		if err != nil {
 			t.Fatalf("RefreshAnomalyAlert: %v", err)
 		}
 		if updated {
 			t.Error("expected no update for an acknowledged alert")
 		}
-		if got := readRecoveryAlert(t, pool, id); got.metricValue != 10 || got.hasLastUpdated {
+		if got := readRecoveryAlert(t, pool, id); got.metricValue != 10 || got.hasLastUpdated ||
+			got.description == "refreshed" {
 			t.Errorf("acknowledged alert changed: %+v", got)
 		}
 	})
 
 	t.Run("threshold alert is not touched", func(t *testing.T) {
 		id := insertRecoveryAlert(t, pool, "threshold", connID, nil, "active", "metric_r", nil)
-		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical")
+		updated, err := ds.RefreshAnomalyAlert(ctx, id, 42, 9.5, "critical", "refreshed")
 		if err != nil {
 			t.Fatalf("RefreshAnomalyAlert: %v", err)
 		}
@@ -284,7 +289,7 @@ func TestAnomalyRecoveryQueriesReturnErrorOnClosedPool(t *testing.T) {
 	if _, err := ds.ListActiveAnomalyAlerts(ctx); err == nil {
 		t.Error("ListActiveAnomalyAlerts should error on closed pool")
 	}
-	if _, err := ds.RefreshAnomalyAlert(ctx, 1, 1, 1, "info"); err == nil {
+	if _, err := ds.RefreshAnomalyAlert(ctx, 1, 1, 1, "info", ""); err == nil {
 		t.Error("RefreshAnomalyAlert should error on closed pool")
 	}
 	if _, err := ds.ClearActiveAnomalyAlert(ctx, 1); err == nil {

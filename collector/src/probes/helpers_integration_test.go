@@ -435,6 +435,42 @@ func TestEnsureProbeConfig(t *testing.T) {
 		t.Errorf("interval inherited from global should be 999, "+
 			"got %d", cfg3.CollectionIntervalSeconds)
 	}
+
+	// Connection 2 sits in cluster 10, which has its own config, and
+	// connection 3 in cluster 11 of group 5, which has a group config;
+	// each outranks the global row seeded above.
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO clusters (id, group_id) VALUES (10, NULL), (11, 5)
+		ON CONFLICT (id) DO NOTHING;
+		INSERT INTO connections (id, cluster_id) VALUES (2, 10), (3, 11)
+		ON CONFLICT (id) DO NOTHING;
+		INSERT INTO probe_configs (name, scope, cluster_id,
+			collection_interval_seconds)
+		VALUES ('custom_probe', 'cluster', 10, 777);
+		INSERT INTO probe_configs (name, scope, group_id,
+			collection_interval_seconds)
+		VALUES ('custom_probe', 'group', 5, 555);
+	`); err != nil {
+		t.Fatalf("seed cluster and group configs: %v", err)
+	}
+	for _, tc := range []struct {
+		connectionID int
+		want         int
+	}{
+		{2, 777},
+		{3, 555},
+	} {
+		cfg, err := EnsureProbeConfig(ctx, conn, tc.connectionID,
+			"custom_probe")
+		if err != nil {
+			t.Fatalf("EnsureProbeConfig for connection %d: %v",
+				tc.connectionID, err)
+		}
+		if cfg.CollectionIntervalSeconds != tc.want {
+			t.Errorf("connection %d interval = %d, want %d",
+				tc.connectionID, cfg.CollectionIntervalSeconds, tc.want)
+		}
+	}
 }
 
 func TestGetDefaultInterval(t *testing.T) {

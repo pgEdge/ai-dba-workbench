@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/database"
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 
@@ -66,42 +67,46 @@ Use before:
 			MimeType: "application/json",
 		},
 		Handler: func() (mcp.ResourceContent, error) {
-			query := `
-				SELECT
-					version() AS full_version,
-					current_setting('server_version') AS version,
-					current_setting('server_version_num') AS version_number,
-					current_database() AS database,
-					current_user AS user,
-					COALESCE(inet_server_addr()::text, 'unix socket') AS host,
-					COALESCE(inet_server_port(), 0) AS port
-			`
-
-			processor := func(rows pgx.Rows) (any, error) {
-				if !rows.Next() {
-					return nil, fmt.Errorf("no system information returned")
-				}
-
-				var fullVersion, version, versionNumber, database, user, host string
-				var port int
-				err := rows.Scan(&fullVersion, &version, &versionNumber, &database, &user, &host, &port)
-				if err != nil {
-					return nil, fmt.Errorf("failed to scan system info: %w", err)
-				}
-
-				// Parse the version string to extract components
-				// Example: "PostgreSQL 15.4 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 11.2.0, 64-bit"
-				systemInfo := parseVersionString(fullVersion, version, versionNumber)
-				systemInfo.Database = database
-				systemInfo.User = user
-				systemInfo.Host = host
-				systemInfo.Port = port
-				return systemInfo, nil
-			}
-
-			return database.ExecuteResourceQuery(context.Background(), dbClient, URISystemInfo, query, processor)
+			return database.ExecuteResourceQuery(context.Background(), dbClient, URISystemInfo, systemInfoQuery, scanSystemInfo)
 		},
 	}
+}
+
+// systemInfoQuery reads the server's version and connection details. It
+// carries sqlmarker.Comment so that the Top Queries panel can hide it
+// (issue #960).
+var systemInfoQuery = sqlmarker.Tag(`
+		SELECT
+			version() AS full_version,
+			current_setting('server_version') AS version,
+			current_setting('server_version_num') AS version_number,
+			current_database() AS database,
+			current_user AS user,
+			COALESCE(inet_server_addr()::text, 'unix socket') AS host,
+			COALESCE(inet_server_port(), 0) AS port
+`)
+
+// scanSystemInfo reads the single row of systemInfoQuery.
+func scanSystemInfo(rows pgx.Rows) (any, error) {
+	if !rows.Next() {
+		return nil, fmt.Errorf("no system information returned")
+	}
+
+	var fullVersion, version, versionNumber, dbName, user, host string
+	var port int
+	err := rows.Scan(&fullVersion, &version, &versionNumber, &dbName, &user, &host, &port)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan system info: %w", err)
+	}
+
+	// Parse the version string to extract components
+	// Example: "PostgreSQL 15.4 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 11.2.0, 64-bit"
+	systemInfo := parseVersionString(fullVersion, version, versionNumber)
+	systemInfo.Database = dbName
+	systemInfo.User = user
+	systemInfo.Host = host
+	systemInfo.Port = port
+	return systemInfo, nil
 }
 
 // SystemInfo represents PostgreSQL system information

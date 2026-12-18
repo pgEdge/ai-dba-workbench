@@ -196,7 +196,7 @@ func reasoningLogSecrets(cfg *llmproxy.Config) []string {
 	for _, base := range []string{cfg.AnthropicBaseURL, cfg.OpenAIBaseURL, cfg.GeminiBaseURL, cfg.OllamaURL} {
 		secrets = append(secrets, redact.BaseURLSecrets(base)...)
 	}
-	for _, v := range cfg.BuildClientOptions(llmAnalysisTemperature).CustomHeaders {
+	for _, v := range cfg.BuildClientOptions().CustomHeaders {
 		if len(v) >= minLogSecretBytes {
 			secrets = append(secrets, v)
 		}
@@ -434,7 +434,7 @@ func sameConnection(a, b *int) bool {
 // through the same client construction as the other server-side
 // analysis calls.
 func generateAlertReasoning(ctx context.Context, cfg *llmproxy.Config, prompt string) (string, error) {
-	client, err := pgllm.NewClient(cfg.Provider, cfg.BuildClientOptions(llmAnalysisTemperature))
+	client, err := pgllm.NewClient(cfg.Provider, cfg.BuildClientOptions())
 	if err != nil {
 		return "", fmt.Errorf("create LLM client: %w", err)
 	}
@@ -442,7 +442,6 @@ func generateAlertReasoning(ctx context.Context, cfg *llmproxy.Config, prompt st
 		Messages:     []pgllm.Message{pgllm.UserText(prompt)},
 		SystemPrompt: alertReasoningSystemPrompt,
 		MaxTokens:    pgllm.Int(cfg.AnalysisMaxTokens()),
-		Temperature:  pgllm.Float(llmAnalysisTemperature),
 	})
 	if err != nil {
 		return "", err

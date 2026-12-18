@@ -90,10 +90,66 @@ type MetricFilters struct {
 	// filter; zero is a legitimate identifier and must stay expressible.
 	QueryID *int64
 	// StatementDatabase restricts pg_stat_statements rows to the
-	// statements of one database, as opposed to DatabaseName, which
-	// filters on the database the probe collected them through. A nil
-	// pointer means no filter.
+	// statements of one database, resolved from their dbid, as opposed to
+	// DatabaseName, which filters on the stored database_name: collectors
+	// before GitHub issue #903 stored there the database the probe
+	// collected the rows through. A nil pointer means no filter.
 	StatementDatabase *StatementDatabaseFilter
+	// ExcludeSystemSchemas drops the rows of PostgreSQL's system schemas
+	// (see SystemSchemaPredicate), so a probe such as pg_stat_all_tables
+	// reports only the user relations pg_stat_user_tables would. It
+	// applies only to a probe with a schemaname column; QueryTimeSeries
+	// and QueryLatestRows refuse it for any other probe.
+	ExcludeSystemSchemas bool
+}
+
+// SystemSchemaPredicate is the WHERE fragment that removes PostgreSQL
+// system schemas from a probe's rows. It is the predicate PostgreSQL uses
+// to derive pg_stat_user_tables from pg_stat_all_tables (and
+// pg_stat_user_indexes from pg_stat_all_indexes): pg_catalog and
+// information_schema by name, and every TOAST schema (pg_toast and the
+// per-backend pg_toast_temp_N schemas) by prefix. It is a constant, so no
+// caller input reaches the SQL text through it, and it binds no argument.
+//
+// The TOAST prefix is matched with LIKE and an explicit escape rather
+// than a regex: on a ColdFront datastore the query runs in DuckDB, whose
+// ~ operator matches the whole string, so '^pg_toast' would let the
+// pg_toast_temp_N schemas through there. The escape keeps "_" literal,
+// so pg_temp_N schemas, which pg_stat_user_tables includes, stay in.
+const SystemSchemaPredicate = `"schemaname" NOT IN ('pg_catalog', 'information_schema') AND "schemaname" NOT LIKE 'pg!_toast%' ESCAPE '!'`
+
+// checkSystemSchemaFilter refuses ExcludeSystemSchemas on a probe without a
+// schemaname column, which the predicate could not be applied to. It does
+// nothing, and queries nothing, when the flag is unset.
+func checkSystemSchemaFilter(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	probeName string,
+	filters MetricFilters,
+) error {
+	if !filters.ExcludeSystemSchemas {
+		return nil
+	}
+	cols, _, err := GetProbeAllColumns(ctx, pool, probeName)
+	if err != nil {
+		return fmt.Errorf("failed to get probe columns: %w", err)
+	}
+	return systemSchemaFilterError(probeName, cols, filters)
+}
+
+// systemSchemaFilterError is checkSystemSchemaFilter for a caller that
+// already holds the probe's columns, so it needs no catalog round trip.
+func systemSchemaFilterError(
+	probeName string,
+	cols []string,
+	filters MetricFilters,
+) error {
+	if filters.ExcludeSystemSchemas && !slices.Contains(cols, "schemaname") {
+		return fmt.Errorf(
+			"exclude_system_schemas is not supported for probe %q: "+
+				"it has no schemaname column", probeName)
+	}
+	return nil
 }
 
 // StatementDatabaseFilter selects the pg_stat_statements rows whose own
@@ -101,7 +157,7 @@ type MetricFilters struct {
 // before the query runs, from the same name lookup the Top Queries list
 // and query-stats use, so a chart opened from a Top Queries row sums the
 // same counters as that row. A dbid the lookup cannot resolve falls back
-// to the probing database_name there, so such a row also matches when
+// to the stored database_name there, so such a row also matches when
 // its database_name is Name.
 type StatementDatabaseFilter struct {
 	// Name is the database name the caller asked for.
@@ -125,6 +181,123 @@ func statementDatabaseClause(f *StatementDatabaseFilter, argNum int) (string, []
 		BigIntArrayExpr(fmt.Sprintf("$%d", argNum+1)),
 		argNum+2)
 	return clause, []any{Int64ListArg(f.DBIDs), Int64ListArg(f.ResolvedDBIDs), f.Name}
+}
+
+// statementDatabasePrefilter returns the part of statementDatabaseClause,
+// with the same placeholders, that holds for every copy of a reading:
+// the reading's dbid is one of f's, or no name resolves it. dbid is the
+// same in every copy, so this narrows the rows before the copies are
+// reduced without dropping a copy the full clause would choose. The
+// full clause also tests the stored database_name, which on rows from
+// collectors before GitHub issue #903 is the probing database and differs
+// between copies and between consecutive readings, so the
+// pg_stat_statements builders apply it only after reducing the copies
+// and, for a rate or delta, after the LAG (see metricQueryParts).
+func statementDatabasePrefilter(argNum int) string {
+	return fmt.Sprintf("(dbid::bigint = ANY(%s) OR NOT dbid::bigint = ANY(%s))",
+		BigIntArrayExpr(fmt.Sprintf("$%d", argNum)),
+		BigIntArrayExpr(fmt.Sprintf("$%d", argNum+1)))
+}
+
+// statementCopiesProbe is the probe whose rows can hold several copies
+// of one reading. pg_stat_statements is server-wide, and collectors
+// before GitHub issue #762 read it in every database that has the
+// extension, storing each counter once per such database at the same
+// collected_at, differing only in the probing database_name. Later
+// collectors read it in one database per collection, but which one can
+// change between collections (a database dropped, the extension removed,
+// a connection refused), and until GitHub issue #903 they stored that
+// database as database_name. Current collectors store the statement's own
+// database there instead, but the older rows stay in retention, so the
+// rows may not be filtered or partitioned on database_name to obtain one
+// series.
+const statementCopiesProbe = "pg_stat_statements"
+
+// sampleSource returns the FROM item, with its WHERE clause, that the
+// time-series builders read probeName's samples from. For every probe but
+// statementCopiesProbe it is the probe's table filtered by where. For
+// that probe it keeps one copy per statement identity (queryid, userid,
+// dbid, toplevel) and collected_at, choosing the lowest database_name so
+// the choice is stable, exactly as the Top Queries readings CTE does;
+// idx_pg_stat_statements_identity_time serves that order. where is
+// applied before the copies are reduced, so its filters, which never test
+// database_name unless the caller asked for it, see every
+// copy. after, when not empty, is applied to the copy kept: it is how the
+// statement-database filter's database_name fallback chooses among
+// readings without choosing among their copies. The SELECT * is narrowed
+// to the columns the caller's outer query reads, none of which is the
+// statement text.
+func sampleSource(probeName, where, after string) string {
+	table := "metrics." + QuoteIdentifier(probeName)
+	if probeName != statementCopiesProbe {
+		return table + "\n            WHERE " + where
+	}
+	identity := strings.Join(statementIdentityColumns, ", ")
+	readings := fmt.Sprintf(`(
+                SELECT DISTINCT ON (%s, collected_at) *
+                FROM %s
+                WHERE %s
+                ORDER BY %s, collected_at, database_name
+            )`, identity, table, where, identity)
+	if after == "" {
+		return readings + " statement_readings"
+	}
+	return fmt.Sprintf(`(
+                SELECT * FROM %s statement_copies
+                WHERE %s
+            ) statement_readings`, readings, after)
+}
+
+// statementIdentityColumns is the identity a pg_stat_statements counter
+// is cumulative within, which keys one statement's readings for the
+// copy reduction in sampleSource and latestStatementSource.
+var statementIdentityColumns = []string{"queryid", "userid", "dbid", "toplevel"}
+
+// latestStatementSource returns the FROM item buildLatestRowsQuery reads
+// statementCopiesProbe from: each statement identity's newest reading,
+// once per connection. Rows from collectors before GitHub issue #903
+// carry the probing database as database_name, which can change between
+// collections, and older rows still hold one copy per probing database (see
+// statementCopiesProbe), so keying the newest row on database_name, as
+// the text entity key would, returns a stale reading for every database
+// the statement was ever read through. where is applied to every row
+// before the reduction; it never tests database_name. Of the copies of
+// the newest reading the one with the lowest database_name is kept, as
+// sampleSource and the Top Queries readings CTE do, and after, when not
+// empty, is applied to that copy, so a database_name or
+// statement-database fallback filter keeps a statement only when its
+// newest reading matches rather than returning an older one that does.
+// idx_pg_stat_statements_identity_time serves the order.
+func latestStatementSource(where, after string) string {
+	identity := "connection_id, " + strings.Join(statementIdentityColumns, ", ")
+	readings := fmt.Sprintf(`(
+                SELECT DISTINCT ON (%s) *
+                FROM metrics.%s
+                WHERE %s
+                ORDER BY %s, collected_at DESC, database_name
+            )`, identity, statementCopiesProbe, where, identity)
+	if after == "" {
+		return readings + " statement_readings"
+	}
+	return fmt.Sprintf(`(
+                SELECT * FROM %s statement_copies
+                WHERE %s
+            ) statement_readings`, readings, after)
+}
+
+// sampleEntityColumns returns the entity-key columns a derived query
+// partitions probeName's counters by. For statementCopiesProbe it drops
+// database_name, which names the database the reading was taken through
+// rather than a counter of its own (see sampleSource): partitioning on it
+// would difference the readings taken through each database separately
+// and lose the interval wherever the probing database changed.
+func sampleEntityColumns(probeName string, entityCols []string) []string {
+	if probeName != statementCopiesProbe {
+		return entityCols
+	}
+	return slices.DeleteFunc(slices.Clone(entityCols), func(c string) bool {
+		return c == "database_name"
+	})
 }
 
 // maxLatestRowLimit bounds the number of rows a latest-row query may
@@ -292,20 +465,79 @@ type TimeWindow struct {
 const MinBucketWidth = time.Second
 
 // BucketWidth returns the width of a single bucket for a window divided
-// into buckets parts, floored at MinBucketWidth. It is the one place the
-// width is decided, so the SQL a query builder emits and the
-// bucket_seconds a response reports can never disagree. A bucket count
-// below one is treated as one, since a window is always at least one
-// bucket wide.
+// into buckets parts: the window's length over the count, rounded up to
+// a whole second and floored at MinBucketWidth. It is the one place the
+// width is decided, so the SQL a query builder emits and the width a
+// response reports can never disagree. A bucket count below one is
+// treated as one, since a window is always at least one bucket wide.
+//
+// Rounding up rather than down keeps the bucket count within the request
+// (see BucketCount): a truncated width needs an extra bucket to reach the
+// window's end. Whole seconds keep every bucket starting on the second,
+// as bucket_seconds and the tools' second-precision times report it.
 func BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration {
 	if buckets < 1 {
 		buckets = 1
 	}
-	width := timeEnd.Sub(timeStart) / time.Duration(buckets)
+	span := timeEnd.Sub(timeStart)
+	n := time.Duration(buckets)
+	width := span / n
+	if width*n < span {
+		width++
+	}
+	if rem := width % time.Second; rem > 0 {
+		// A span saturated at the longest Duration has no whole second
+		// above it, so round down rather than overflow.
+		if width > math.MaxInt64-(time.Second-rem) {
+			width -= rem
+		} else {
+			width += time.Second - rem
+		}
+	}
 	if width < MinBucketWidth {
 		width = MinBucketWidth
 	}
 	return width
+}
+
+// BucketCount returns the number of buckets of BucketWidth's width that
+// cover the window [timeStart, timeEnd), which is the number of rows a
+// metrics query returns. It is the requested count when the window
+// divides into that many whole seconds, and otherwise can be fewer, as
+// the rounded-up width can reach the end in fewer steps: an hour in 500
+// buckets gives 450 of 8 seconds. An empty window has none.
+func BucketCount(timeStart, timeEnd time.Time, buckets int) int {
+	span := timeEnd.Sub(timeStart)
+	if span <= 0 {
+		return 0
+	}
+	width := BucketWidth(timeStart, timeEnd, buckets)
+	// span + width - 1 would overflow on a window of a century or more.
+	n := span / width
+	if span%width != 0 {
+		n++
+	}
+	return int(n)
+}
+
+// AlignedWindowStart returns where the buckets of a metrics query start:
+// BucketCount buckets of BucketWidth's width counted back from timeEnd.
+// When the width does not divide the window, that is up to one width
+// before timeStart, so every bucket is full and the last one ends exactly
+// at timeEnd; anchored at timeStart instead, the last bucket would be a
+// sliver too short to hold a sample. An empty window returns timeStart.
+//
+// The aligned window gives the same width and count as the requested
+// one, so a caller may pass either to BucketWidth and BucketCount.
+func AlignedWindowStart(timeStart, timeEnd time.Time, buckets int) time.Time {
+	n := BucketCount(timeStart, timeEnd, buckets)
+	if n == 0 {
+		return timeStart
+	}
+	width := BucketWidth(timeStart, timeEnd, buckets)
+	// n * width can pass the longest Duration, but (n-1) * width is
+	// shorter than the window.
+	return timeEnd.Add(-time.Duration(n-1) * width).Add(-width)
 }
 
 // ResolveTimeWindow converts a time range selection into an absolute
@@ -788,7 +1020,9 @@ func GetQualifiedSelectCols(metricCols []string, tableAlias string) []string {
 // the given probe, columns, connection, time range, and filters. The
 // colTypes map provides each column's PostgreSQL data type so that the
 // aggregation default can match (e.g. interval vs numeric). NULL values
-// from LEFT JOIN gaps are preserved so the caller can apply LOCF.
+// from LEFT JOIN gaps are preserved so the caller can apply LOCF. The
+// samples are read through sampleSource, which keeps one copy of each
+// pg_stat_statements reading.
 func BuildMetricsQuery(
 	probeName string,
 	metricCols []string,
@@ -799,27 +1033,79 @@ func BuildMetricsQuery(
 	aggregation string,
 	filters MetricFilters,
 ) (string, []any, error) {
+	return buildMetricsQuery(probeName, metricCols, colTypes, connectionID,
+		timeStart, timeEnd, buckets, aggregation, filters, false)
+}
+
+// BuildMetricsPeakQuery is BuildMetricsQuery with, after the metric
+// columns, each one's max per bucket in the same order, so that one
+// scan yields both the aggregated bucket values and the highest single
+// sample in each bucket.
+func BuildMetricsPeakQuery(
+	probeName string,
+	metricCols []string,
+	colTypes map[string]string,
+	connectionID int,
+	timeStart, timeEnd time.Time,
+	buckets int,
+	aggregation string,
+	filters MetricFilters,
+) (string, []any, error) {
+	return buildMetricsQuery(probeName, metricCols, colTypes, connectionID,
+		timeStart, timeEnd, buckets, aggregation, filters, true)
+}
+
+// peakColumnAlias names the per-bucket max of col in a peak query. The
+// colon keeps it from matching any metric column, which IsValidIdentifier
+// limits to letters, digits and underscores.
+func peakColumnAlias(col string) string {
+	return QuoteIdentifier("peak:" + col)
+}
+
+func buildMetricsQuery(
+	probeName string,
+	metricCols []string,
+	colTypes map[string]string,
+	connectionID int,
+	timeStart, timeEnd time.Time,
+	buckets int,
+	aggregation string,
+	filters MetricFilters,
+	peaks bool,
+) (string, []any, error) {
 	if !IsValidAggregation(aggregation) {
 		return "", nil, fmt.Errorf("invalid aggregation %q", aggregation)
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
-	whereSQL, queryArgs := metricQueryBase(
+	parts := metricQueryClauses(
 		probeName, connectionID, timeStart, timeEnd, bucketWidth, filters)
+
+	aggCols := GetAggSelectCols(metricCols, aggregation, colTypes)
+	outCols := GetQualifiedSelectCols(metricCols, "data_buckets")
+	if peaks {
+		for _, col := range metricCols {
+			alias := peakColumnAlias(col)
+			aggCols = append(aggCols, AggregateExpr("max",
+				QuoteIdentifier(col), colTypes[col])+" AS "+alias)
+			outCols = append(outCols, "data_buckets."+alias)
+		}
+	}
 
 	query := fmt.Sprintf(`
         WITH data_buckets AS (
             SELECT
                 date_bin($1::interval, collected_at, $3) AS bucket_time,
                 %s
-            FROM metrics.%s
-            WHERE %s
+            FROM %s
             GROUP BY date_bin($1::interval, collected_at, $3)
         ),
         all_buckets AS (
             SELECT bucket_time
             FROM generate_series($3::timestamptz, $4::timestamptz, $1::interval) AS g(bucket_time)
+            WHERE g.bucket_time < $4::timestamptz
         )
         SELECT
             all_buckets.bucket_time,
@@ -828,13 +1114,12 @@ func BuildMetricsQuery(
         LEFT JOIN data_buckets ON all_buckets.bucket_time = data_buckets.bucket_time
         ORDER BY all_buckets.bucket_time
     `,
-		strings.Join(GetAggSelectCols(metricCols, aggregation, colTypes), ", "),
-		QuoteIdentifier(probeName),
-		whereSQL,
-		strings.Join(GetQualifiedSelectCols(metricCols, "data_buckets"), ", "),
+		strings.Join(aggCols, ", "),
+		sampleSource(probeName, parts.where(), parts.statementFilter),
+		strings.Join(outCols, ", "),
 	)
 
-	return query, queryArgs, nil
+	return query, parts.args, nil
 }
 
 // lookbackBound returns how far before the window start the rate/delta
@@ -884,16 +1169,26 @@ type metricQueryParts struct {
 	// args is the full ordered argument list: bucket interval, connection
 	// ID, start time, end time, then one value per filter clause.
 	args []any
+	// statementFilter is the statement-database clause for
+	// pg_stat_statements, which filterClauses holds only as its
+	// statementDatabasePrefilter. It binds the last filter value, so
+	// every query built from these parts must apply it: to the copy of a
+	// reading sampleSource keeps and, for a rate or delta, to each
+	// interval's ending reading after the LAG, so that an unresolved
+	// statement keeps its predecessor whichever database it was read
+	// through.
+	statementFilter string
 }
 
-// where returns the standard WHERE clause: the connection, both time
-// bounds, and every dimension filter.
+// where returns the standard WHERE clause: the connection, the
+// half-open window [start, end) the buckets cover, and every dimension
+// filter.
 func (p metricQueryParts) where() string {
 	clauses := make([]string, 0, len(p.filterClauses)+3)
 	clauses = append(clauses,
 		"connection_id = $2",
 		"collected_at >= $3",
-		"collected_at <= $4")
+		"collected_at < $4")
 	clauses = append(clauses, p.filterClauses...)
 	return strings.Join(clauses, " AND ")
 }
@@ -945,30 +1240,16 @@ func (p metricQueryParts) lookbackWhere(probeName, lowerParam string) string {
 	clauses = append(clauses,
 		"connection_id = $2",
 		lowerBound,
-		"collected_at <= $4")
+		"collected_at < $4")
 	clauses = append(clauses, p.filterClauses...)
 	return strings.Join(clauses, " AND ")
 }
 
-// metricQueryBase builds the shared WHERE clause and the leading query
-// arguments used by both the raw-column and derived-metric query builders.
-// The returned args are, in order: the bucket interval string, the
-// connection ID, the start time, the end time, and then any filter values.
-// The WHERE clause references $2, $3, $4 and any filter placeholders from $5.
-func metricQueryBase(
-	probeName string,
-	connectionID int,
-	timeStart, timeEnd time.Time,
-	bucketWidth time.Duration,
-	filters MetricFilters,
-) (string, []any) {
-	parts := metricQueryClauses(
-		probeName, connectionID, timeStart, timeEnd, bucketWidth, filters)
-	return parts.where(), parts.args
-}
-
 // metricQueryClauses builds the decomposed WHERE clause pieces and the
-// leading query arguments shared by every metrics query builder. The probe
+// leading query arguments shared by every metrics query builder. The
+// args are, in order: the bucket interval string, the connection ID, the
+// start time, the end time, and then any filter values; the clauses
+// reference $2, $3, $4 and any filter placeholders from $5. The probe
 // name selects the registry's entity exclusion for the probe, if any, which
 // joins the filter clauses so that the raw, derived and lookback queries all
 // leave the excluded entities out.
@@ -1050,8 +1331,20 @@ func metricQueryClauses(
 	// the filter values, from position len(parts.args)+1.
 	if filters.StatementDatabase != nil {
 		clause, args := statementDatabaseClause(filters.StatementDatabase, argNum)
-		parts.filterClauses = append(parts.filterClauses, clause)
+		if probeName == statementCopiesProbe {
+			parts.filterClauses = append(parts.filterClauses,
+				statementDatabasePrefilter(argNum))
+			parts.statementFilter = clause
+		} else {
+			parts.filterClauses = append(parts.filterClauses, clause)
+		}
 		parts.args = append(parts.args, args...)
+	}
+
+	// The system-schema exclusion is likewise a constant fragment with no
+	// bound value, so it leaves the $N layout untouched as well.
+	if filters.ExcludeSystemSchemas {
+		parts.filterClauses = append(parts.filterClauses, SystemSchemaPredicate)
 	}
 
 	// The registry's exclusion is a fixed fragment with no bound value
@@ -1110,11 +1403,14 @@ func deltaAggExpr(idx int, outputName string) string {
 }
 
 // ratioTupleExpr builds the bucket-level aggregation expression for one
-// tuple-count column feeding the dead-tuple ratio. Only "last" needs
-// distinct handling, mirroring rateAggExpr: it picks the latest sample's
-// value in the bucket so the ratio reflects the most recent live/dead
-// counts. Every other aggregation collapses the bucket with SUM, matching
-// the prior behavior.
+// per-sample tuple total feeding the dead-tuple ratio. The totals come from
+// the ratio_samples CTE, which has already summed the column across every
+// relation in a sample, so each row is the whole filtered set (a database,
+// or a single table) at one collected_at. Only "last" needs distinct
+// handling, mirroring rateAggExpr: it picks the latest sample's total in the
+// bucket so the ratio reflects the most recent live/dead counts. Every other
+// aggregation collapses the bucket with SUM, which equals summing every
+// relation's row in the bucket, matching the prior behavior.
 func ratioTupleExpr(aggregation, column string) string {
 	q := QuoteIdentifier(column)
 	if aggregation == "last" {
@@ -1146,7 +1442,10 @@ func ratioTupleExpr(aggregation, column string) string {
 // lifetime total into a single interval. With the partition a vanished
 // entity simply stops contributing and a new one contributes nothing until
 // its second sample. A single-row probe has no entity columns and reduces
-// to the unpartitioned form.
+// to the unpartitioned form. pg_stat_statements is read through
+// sampleSource and partitioned without database_name
+// (sampleEntityColumns), so a statement's counter is one series however
+// many databases its readings were taken through.
 //
 // The sample query feeding that LAG reaches one sample back beyond the
 // window start (see metricQueryParts.lookbackWhere), so the counter
@@ -1199,6 +1498,7 @@ func BuildDerivedMetricsQuery(
 	}
 
 	bucketWidth := BucketWidth(timeStart, timeEnd, buckets)
+	timeStart = AlignedWindowStart(timeStart, timeEnd, buckets)
 
 	// counters holds every metric derived from the sample-to-sample change
 	// of a cumulative counter column, whichever kind it is; they share the
@@ -1251,7 +1551,7 @@ func BuildDerivedMetricsQuery(
 		// by GetProbeEntityKeyColumns and quoted here; nothing caller
 		// supplied reaches this list.
 		var entityKeys []string
-		for _, col := range entityCols {
+		for _, col := range sampleEntityColumns(probeName, entityCols) {
 			entityKeys = append(entityKeys, QuoteIdentifier(col))
 		}
 		// With entity keys the LAG runs per entity and the inner GROUP BY
@@ -1268,6 +1568,16 @@ func BuildDerivedMetricsQuery(
 		var sampleCols []string
 		var entitySumCols []string
 		var bucketCols []string
+		// The statement-database filter runs after the LAG, on each
+		// interval's ending reading (see metricQueryParts), and tests its
+		// dbid, an entity key, and its stored database_name, which is
+		// not one, so the latter is carried up; each group holds one
+		// copy of one reading, so MAX is that copy's name.
+		sampleWhere := "collected_at >= $3"
+		if parts.statementFilter != "" {
+			innerCols = append(innerCols, "MAX(database_name) AS database_name")
+			sampleWhere += " AND " + parts.statementFilter
+		}
 		// A delta zero-fills a sample-less bucket only when an accepted
 		// interval spans it, which needs each sample's predecessor time
 		// carried up to rate_samples; nothing else reads it.
@@ -1378,11 +1688,10 @@ func BuildDerivedMetricsQuery(
                         EXTRACT(EPOCH FROM collected_at
                             - LAG(collected_at) OVER (%sORDER BY collected_at)
                         )::float8 AS elapsed_sec
-                    FROM metrics.%s
-                    WHERE %s
+                    FROM %s
                     GROUP BY %s
                 ) samples
-                WHERE collected_at >= $3
+                WHERE %s
             ) entity_samples
             GROUP BY collected_at
         )`,
@@ -1391,9 +1700,9 @@ func BuildDerivedMetricsQuery(
 			groupBy,
 			strings.Join(innerCols, ",\n                        "),
 			partition,
-			QuoteIdentifier(probeName),
-			parts.lookbackWhere(probeName, lookbackArg),
+			sampleSource(probeName, parts.lookbackWhere(probeName, lookbackArg), ""),
 			groupBy,
+			sampleWhere,
 		))
 
 		ctes = append(ctes, fmt.Sprintf(`
@@ -1412,10 +1721,63 @@ func BuildDerivedMetricsQuery(
 	}
 
 	if hasRatio {
+		// The probe holds one row per relation at each collected_at, so
+		// ratio_samples first totals the live and dead tuples of every
+		// relation the filters keep at each sample; the bucket stage then
+		// works on those totals. Picking "last" straight from the
+		// per-relation rows would return one arbitrary relation's counts
+		// rather than the total (issue #869).
+		//
 		// The ratio is expressed on a 0-100 percentage scale (not a 0-1
-		// fraction) to match what the client dashboards render.
-		liveExpr := ratioTupleExpr(aggregation, "n_live_tup")
-		deadExpr := ratioTupleExpr(aggregation, "n_dead_tup")
+		// fraction) to match what the client dashboards render. A sample
+		// whose relations hold no tuples at all is a genuine 0%; a bucket
+		// with no sample has no row here and is NULL (which the gauge
+		// carry-forward in scanSeriesRows may then fill, as for any gauge).
+		liveExpr := ratioTupleExpr(aggregation, "live_tup")
+		deadExpr := ratioTupleExpr(aggregation, "dead_tup")
+
+		// With the system-schema exclusion, the predicate must not drop a
+		// sample's rows before grouping: a sample of a database that has
+		// no user relations left would otherwise vanish, and "last" would
+		// keep reporting an older sample's ratio. So the sample times come
+		// from every row the other filters keep (the database filter still
+		// scopes them), and the exclusion moves into FILTER clauses on the
+		// sums. A sample with no user relation then totals 0 live and 0
+		// dead tuples, a 0% ratio, while a bucket with no sample at all
+		// still has no row here. The predicate binds nothing, so the
+		// argument layout is the same with or without it.
+		ratioWhere := whereSQL
+		liveSum := `SUM("n_live_tup")`
+		deadSum := `SUM("n_dead_tup")`
+		if filters.ExcludeSystemSchemas {
+			unfiltered := filters
+			unfiltered.ExcludeSystemSchemas = false
+			ratioWhere = metricQueryClauses(
+				probeName, connectionID, timeStart, timeEnd, bucketWidth,
+				unfiltered).where()
+			userRows := "FILTER (WHERE " + SystemSchemaPredicate + ")"
+			liveSum = fmt.Sprintf(
+				`CASE WHEN COUNT(*) %[1]s = 0 THEN 0 ELSE SUM("n_live_tup") %[1]s END`,
+				userRows)
+			deadSum = fmt.Sprintf(
+				`CASE WHEN COUNT(*) %[1]s = 0 THEN 0 ELSE SUM("n_dead_tup") %[1]s END`,
+				userRows)
+		}
+		ctes = append(ctes, fmt.Sprintf(`
+        ratio_samples AS (
+            SELECT
+                collected_at,
+                %[3]s AS live_tup,
+                %[4]s AS dead_tup
+            FROM metrics.%[1]s
+            WHERE %[2]s
+            GROUP BY collected_at
+        )`,
+			QuoteIdentifier(probeName),
+			ratioWhere,
+			liveSum,
+			deadSum,
+		))
 		ctes = append(ctes, fmt.Sprintf(`
         ratio_buckets AS (
             SELECT
@@ -1424,14 +1786,11 @@ func BuildDerivedMetricsQuery(
                      ELSE %[2]s::float
                           / (%[1]s + %[2]s)::float * 100.0
                 END AS dead_tuple_ratio
-            FROM metrics.%[3]s
-            WHERE %[4]s
+            FROM ratio_samples
             GROUP BY date_bin($1::interval, collected_at, $3)
         )`,
 			liveExpr,
 			deadExpr,
-			QuoteIdentifier(probeName),
-			whereSQL,
 		))
 
 		joins = append(joins,
@@ -1496,6 +1855,7 @@ func BuildDerivedMetricsQuery(
         all_buckets AS (
             SELECT bucket_time
             FROM generate_series($3::timestamptz, $4::timestamptz, $1::interval) AS g(bucket_time)
+            WHERE g.bucket_time < $4::timestamptz
         )`)
 
 	query := fmt.Sprintf(`
@@ -1740,15 +2100,19 @@ type MetricsQueryResult struct {
 	// the HTTP boundary sets it.
 	TimeRange string `json:"time_range"`
 	// TimeStart and TimeEnd are the resolved absolute window, so a preset
-	// range and a custom one are described identically.
+	// range and a custom one are described identically. TimeStart is where
+	// the first bucket starts (see AlignedWindowStart), up to one bucket
+	// before the requested start when the width does not divide the span.
 	TimeStart time.Time `json:"time_start"`
 	TimeEnd   time.Time `json:"time_end"`
 	// BucketSeconds is the width of one bucket in whole seconds, exactly
-	// as the SQL used it, including the one-second floor.
+	// as the SQL used it: rounded up and floored at one second.
 	BucketSeconds int `json:"bucket_seconds"`
-	// Buckets is the number of buckets the window was divided into: the
-	// requested count, reduced when the probe's collection interval is
-	// too wide to fill that many.
+	// Buckets is the number of buckets the window was divided into, and
+	// so the most points a series holds: the requested count,
+	// reduced when the probe's collection interval is too wide to fill
+	// that many, and reduced further when the width is rounded up to
+	// whole seconds (see BucketCount).
 	Buckets     int            `json:"buckets"`
 	Aggregation string         `json:"aggregation"`
 	Series      []MetricSeries `json:"series"`
@@ -1783,6 +2147,9 @@ func QueryTimeSeries(
 	}
 	if !exists {
 		return nil, fmt.Errorf("probe %q not found", probeName)
+	}
+	if err := checkSystemSchemaFilter(ctx, pool, probeName, filters); err != nil {
+		return nil, err
 	}
 
 	// Discover metric columns
@@ -1931,14 +2298,15 @@ func QueryTimeSeries(
 
 	// The reported width comes from the same helper, and the same
 	// (possibly clamped) bucket count, that built the SQL, so it is the
-	// width the buckets above actually have.
+	// width the buckets above actually have. The start is likewise the
+	// aligned one the buckets begin at.
 	return &MetricsQueryResult{
 		ProbeName:     probeName,
 		ConnectionIDs: connectionIDs,
-		TimeStart:     timeStart,
+		TimeStart:     AlignedWindowStart(timeStart, timeEnd, buckets),
 		TimeEnd:       timeEnd,
 		BucketSeconds: int(BucketWidth(timeStart, timeEnd, buckets).Seconds()),
-		Buckets:       buckets,
+		Buckets:       BucketCount(timeStart, timeEnd, buckets),
 		Aggregation:   aggregation,
 		Series:        result,
 	}, nil
@@ -2254,9 +2622,18 @@ func buildLatestRowsQuery(
 	args = append(args, IntListArg(connectionIDs))
 	argNum++
 
+	// For statementCopiesProbe, a filter on database_name is
+	// applied to the reading latestStatementSource keeps, not to the rows
+	// it chooses from (see latestStatementSource).
+	var afterClauses []string
+	statementCopies := probeName == statementCopiesProbe
 	if filters.DatabaseName != "" && filters.DatabaseColumn != "" {
-		whereClauses = append(whereClauses,
-			fmt.Sprintf("%s = $%d", QuoteIdentifier(filters.DatabaseColumn), argNum))
+		clause := fmt.Sprintf("%s = $%d", QuoteIdentifier(filters.DatabaseColumn), argNum)
+		if statementCopies && filters.DatabaseColumn == "database_name" {
+			afterClauses = append(afterClauses, clause)
+		} else {
+			whereClauses = append(whereClauses, clause)
+		}
 		args = append(args, filters.DatabaseName)
 		argNum++
 	}
@@ -2293,19 +2670,39 @@ func buildLatestRowsQuery(
 
 	if filters.StatementDatabase != nil {
 		clause, sdArgs := statementDatabaseClause(filters.StatementDatabase, argNum)
-		whereClauses = append(whereClauses, clause)
+		if statementCopies {
+			whereClauses = append(whereClauses, statementDatabasePrefilter(argNum))
+			afterClauses = append(afterClauses, clause)
+		} else {
+			whereClauses = append(whereClauses, clause)
+		}
 		args = append(args, sdArgs...)
 		argNum += len(sdArgs)
+	}
+
+	if filters.ExcludeSystemSchemas {
+		whereClauses = append(whereClauses, SystemSchemaPredicate)
 	}
 
 	whereClause := strings.Join(whereClauses, " AND ")
 
 	// connection_id is always part of the entity key so that two monitored
 	// servers sharing a schema+table name never collapse into one DISTINCT ON
-	// group. Any text/name dimension columns the probe exposes extend the key.
+	// group. Any text/name dimension columns the probe exposes extend the key,
+	// except for statementCopiesProbe, whose rows latestStatementSource has
+	// already reduced to one per statement identity: its text columns include
+	// database_name, which on rows from older collectors is the probing
+	// database and would keep a stale reading for every database the
+	// statement was ever read through.
 	distinctParts := []string{"connection_id"}
-	for _, col := range EntityKeyColumns(outputCols, colTypes) {
-		distinctParts = append(distinctParts, QuoteIdentifier(col))
+	source := "metrics." + QuoteIdentifier(probeName) + "\n            WHERE " + whereClause
+	if statementCopies {
+		distinctParts = append(distinctParts, statementIdentityColumns...)
+		source = latestStatementSource(whereClause, strings.Join(afterClauses, " AND "))
+	} else {
+		for _, col := range EntityKeyColumns(outputCols, colTypes) {
+			distinctParts = append(distinctParts, QuoteIdentifier(col))
+		}
 	}
 	distinctClause := strings.Join(distinctParts, ", ")
 
@@ -2319,8 +2716,7 @@ func buildLatestRowsQuery(
         SELECT %s
         FROM (
             SELECT DISTINCT ON (%s) %s, connection_id, collected_at
-            FROM metrics.%s
-            WHERE %s
+            FROM %s
             ORDER BY %s, collected_at DESC
         ) latest
         ORDER BY %s %s, collected_at DESC
@@ -2329,8 +2725,7 @@ func buildLatestRowsQuery(
 		selectClause,
 		distinctClause,
 		strings.Join(innerParts, ", "),
-		QuoteIdentifier(probeName),
-		whereClause,
+		source,
 		distinctClause,
 		QuoteIdentifier(orderCol),
 		order,
@@ -2408,6 +2803,11 @@ func discoverLatestRowColumns(
 	allCols, colTypes, err := GetProbeAllColumns(ctx, pool, probeName)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("failed to get probe columns: %w", err)
+	}
+	// Checked against every column, before the returnable ones are picked,
+	// so the same probes accept the flag here as in QueryTimeSeries.
+	if err := systemSchemaFilterError(probeName, allCols, *filters); err != nil {
+		return nil, nil, "", err
 	}
 
 	// A column that must never be returned, such as one whose name marks
@@ -2593,6 +2993,13 @@ func allFinite(vals ...float64) bool {
 		}
 	}
 	return true
+}
+
+// ToFloat64 converts a scanned database value to float64 as the series
+// readers do (an interval as seconds). It returns false when the value
+// cannot be converted or is not finite.
+func ToFloat64(v any) (float64, bool) {
+	return toFloat64(v)
 }
 
 // toFloat64 converts a scanned database value to float64. It returns

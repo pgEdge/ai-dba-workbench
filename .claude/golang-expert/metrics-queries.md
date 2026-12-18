@@ -155,7 +155,15 @@ falls back to `probeEntityKeyFallback` on ColdFront (see the entity-key
 section below). JSONB
 columns read back as `json` there: `->`, `->>` and `::text`/`::jsonb`
 casts work, but `?`, `@>`, `jsonb_*` functions, `=`, `ORDER BY`,
-`min`/`max` on the raw column do not.
+`min`/`max` on the raw column do not. The same holds for expressions:
+`jsonb_agg` and `jsonb_build_object` over a view return `json`, so
+comparing two of them (`=`, `IS DISTINCT FROM`) fails with "operator
+does not exist: json = json"; `::jsonb` is pushed into DuckDB and
+comes back as `json` again. Comparing `::text` works only where equal
+values always serialise identically, as the timeline's
+`identMappingsDiffer` does for text-valued mappings aggregated in
+`map_number` order (#886); it is not JSON equality in general, since
+`1` and `1.0` are equal as jsonb but differ as text.
 
 ### Writing metrics SQL that runs on ColdFront
 
@@ -204,6 +212,26 @@ in 8 under the default statement cache, and 0 in 8 under describe-exec
 and under Exec mode. The collector and
 alerter pools are not covered by this change.
 
+Server request deadlines on the datastore go through
+`Datastore.WithQueryTimeout(ctx, base)` / `QueryTimeout(base)`
+(`database/query_timeout.go`, issue #891), never a bare
+`context.WithTimeout` with a literal. `base` is the plain-PostgreSQL
+budget (`ShortQueryTimeout` 10s, `LongQueryTimeout` 30s, or the
+handler's own figure); the result is raised to `queryTimeoutFloor`,
+which `NewDatastore` sets to `database.query_timeout` when configured,
+else `ColdFrontQueryTimeout` (2m) on ColdFront, else zero. A cold
+ColdFront connection's first metrics-view query (the Iceberg attach)
+measured about 29s, so 10s/30s fail there. An unset
+`statement_timeout` defaults to `max(30s, floor)`
+(`defaultStatementTimeout`); an explicit non-zero value below the floor
+is raised to it with a `[WARN]` log (`settleStatementTimeout`), since
+older example configs set `30s`. `TestDatastoreDeadlinesUseQueryTimeout`
+(`api/datastore_deadline_scan_test.go`) fails on any `context.WithTimeout`
+in `api` or `database` with a numeric literal or Short/LongQueryTimeout,
+so monitored-server deadlines need a named constant. Top-queries passes
+the raised value to its transaction-local timeout. Deadlines for work on
+a monitored server (`queryTimeout`, `listDatabasesTimeout`) stay fixed.
+
 - **Result types must agree.** A cast helps only when it changes the
   PostgreSQL type; casting to the type PostgreSQL already infers is a
   no-op and the bytes stay wrong. `avg()` and `EXTRACT(EPOCH ...)` are
@@ -223,8 +251,12 @@ alerter pools are not covered by this change.
   `strconv.FormatFloat(v, 'f', -1, bitSize)` (plain decimal, shortest
   round-trip; NaN, `+Inf`, `-Inf` as before) and query_datastore still
   prints `1431655765` rather than `%v`'s `1.431655765e+09`; that applies
-  to every FormatValue caller (query_database, query_metrics, the API's
-  query results), so a float8 of 1e300 now prints all 301 digits. And an
+  to every FormatValue caller (query_database, the API's query results),
+  so a float8 of 1e300 now prints all 301 digits. query_metrics is the
+  exception: `roundedMetricValue` (`tools/query_metrics_summary.go`)
+  rounds floats and fractional numerics to six significant digits, still
+  without an exponent, and writes an interval as seconds, before falling
+  back to FormatValue. And an
   interval sum, computed as `sum(EXTRACT(EPOCH ...)::float8) * INTERVAL
   '1 second'`, carries the whole duration in the time field:
   `50:00:00.100003` where PostgreSQL's own `sum(interval)` printed
@@ -237,6 +269,12 @@ alerter pools are not covered by this change.
   arithmetic treats months differently in the two engines, so it was
   not done. `TestQueryDatastoreAggregateFormatIntegration` pins both
   outputs.
+  A scanned `timestamptz` arrives in the process's local zone (pgx
+  ignores the session TimeZone), so query_metrics, get_timeline_events,
+  get_alert_history and recall_memories print times through
+  `formatUTC` (`tools/utc_time.go`) or `.UTC()` to match their UTC
+  windows; `tools/utc_time_test.go` fails under a non-UTC `TZ` without
+  it.
 - **No array parameters.** `= ANY($1)`, `= ANY($1::int[])`,
   `unnest($1)` and even a literal `'{2,3}'::int[]` or `'{a,b}'::text[]`
   fail ("Could not convert DuckDB type: UNKNOWN", or "Type VARCHAR ...
@@ -287,7 +325,10 @@ alerter pools are not covered by this change.
   literals. pkg/anomaly's `pg_stat_replication.lag_bytes` historical
   query used it; that SQL is the alerter branch's to change.
 - **Types read back differently.** `inet` is text, so write
-  `host(client_addr::inet)`; text is `character varying`, oid is
+  `split_part(client_addr::text, '/', 1)`, never `host()` or a cast to
+  inet, `::inet` or `CAST(... AS inet)` (the cast needs DuckDB's
+  `inet` extension, which a ColdFront bundle with autoinstall disabled
+  cannot load; issue #889); text is `character varying`, oid is
   bigint, jsonb is json. The collector's ColdFront spec
   (`mappedTypes` in `collector/src/coldfront/types.go`) widens oid and
   xid to bigint, inet, `"char"` and name to text, and numeric to
@@ -360,25 +401,30 @@ alerter pools are not covered by this change.
 
 The checker is `internal/testutil/coldfrontcheck` (`ShapeProblems` for
 one statement or literal, `UnitProblems` for a unit's literals together,
-`BareHost`), a test-only package like `scratchdb` that the server binary
-must never import. `UnitProblems` requires every bare placeholder
-literal (`$%d`, `$%d::int`, ...) in a unit that formats an `IN (%s)` to
-be `$%d::text`, so one typed list cannot excuse an untyped one beside it.
+`InetShape` and `ClientAddrInet`), a test-only package like
+`scratchdb` that the server binary must never import. `UnitProblems`
+requires every bare placeholder literal (`$%d`, `$%d::int`, ...) in a
+unit that formats an `IN (%s)` to be `$%d::text`, so one typed list
+cannot excuse an untyped one beside it.
 `TestMetricsSQLAvoidsColdFrontShapes` (`coldfront_sql_guard_test.go`)
 scans every server unit that reads `metrics.*` for an array parameter,
 an untyped or integer IN list, parameter arithmetic other than an
 interval times an integer-cast parameter (`intervalTimesIntParam`), an
-uncast `avg` or `EXTRACT`, an untyped run-time IN list, a bare
-`host(client_addr)`, a schema-qualified table other than `metrics.`
-(no unit is exempt), an untyped JSON builder
-value, `pg_lsn`, an `'infinity'`/`'-infinity'` literal, a `'{...}'`
+uncast `avg` or `EXTRACT`, an untyped run-time IN list, any `host(`
+call or cast to inet, `::inet` or `CAST(... AS inet)`
+(`coldfrontcheck.InetShape`; units that do not read `metrics.*` are
+scanned for the `client_addr` forms alone, bare, qualified or quoted,
+`ClientAddrInet`, since `host (` also appears in prose), a
+schema-qualified table other than `metrics.` (no unit is exempt), an
+untyped JSON builder value, `pg_lsn`, an `'infinity'`/`'-infinity'` literal, a `'{...}'`
 literal not cast to json or jsonb, and a `$n [::type] IS [NOT] NULL`
 test. These rules mirror `coldfrontsql.Violations`, the shared checker
 the alerter branch adds in `pkg/coldfrontsql`; once that lands, consider
-running server SQL through it too. On `inet` the two now agree: #791's
-checker allows `host(<expr>::inet)` and flags a `host()` whose argument
-is not cast to inet and an `::inet` cast anywhere else, as the server's
-`BareHost` rule intends. They still differ on parameters: the
+running server SQL through it too. On `inet` the two agree: both flag
+every `host()` call and every cast to inet, `::inet` or
+`CAST(... AS inet)`, the server finding the casts with
+`coldfrontsql.InetCasts`, so an output alias named `inet` is not one
+(issue #889). They still differ on parameters: the
 alerter's checker requires a cast on every parameter, whereas the server
 keeps untyped comparison parameters, which ran live.
 It cannot see column types, so an integer `sum` or `/` is left to
@@ -617,7 +663,17 @@ decomposed into small, separately testable helpers:
   `inserted_at`), resolves `order_by` against the discovered columns with
   `ResolveOrderByColumn`, and resolves the database filter column with
   `ResolveDatabaseColumn` when a `DatabaseName` filter is set.
-- `buildLatestRowsQuery` assembles the SQL; `scanLatestRows` reads rows
+- `buildLatestRowsQuery` assembles the SQL. For `pg_stat_statements`
+  it reads from `latestStatementSource`, which keeps each
+  `(connection_id, queryid, userid, dbid, toplevel)` identity's newest
+  reading (lowest `database_name` among its copies), and keys the
+  DISTINCT ON on that identity rather than the text columns, since
+  rows from collectors before #903 carry the probing database as
+  `database_name` and would return a stale row per database the
+  statement was read through (#762). The
+  `database_name` filter and the statement-database clause apply to
+  the kept reading; only `statementDatabasePrefilter` runs before the
+  reduction. `scanLatestRows` reads rows
   into flat maps, normalising each value through `normalizeLatestValue`
   (RFC3339 for `time.Time`, `sanitizeFloat` dropping NaN/Inf to JSON
   null, `pgtype.Numeric`/`pgtype.Interval` collapsed to seconds/float).
@@ -638,9 +694,12 @@ decomposed into small, separately testable helpers:
   `IsCredentialSetting` or `RedactValue` needs a new migration that
   reruns `redactStoredPgSettings` for databases already past 25, unless
   25 already replaced the values whole (why migration 28, issue #676,
-  only rewrites the column comment). The server's SQL masking returns
-  every non-connection-string credential setting whole, so the
-  shell-command settings keep their program name only in stored rows.
+  only rewrites the column comment). The latest routes' SQL masking
+  (`metrics.RedactedSetting`) keeps a shell-command setting
+  (`pgsettings.IsShellCommandSetting`) as stored only when it matches
+  `redactedShellCommandPattern`, the fixed-point form of
+  `RedactShellCommand` (#911), and masks it whole otherwise;
+  `query_datastore` (`MaskedSetting`) still masks it whole.
   `/api/v1/metrics/latest` (`queryLatestSnapshot`) calls
   `RedactProbeRows` too, top-queries uses `metrics.RedactStatementText`,
   `query_datastore` uses `metrics.RedactStatementValue` from the same
@@ -674,9 +733,10 @@ silently rather than producing invalid SQL:
 - `exclude_schemas` is a comma-separated list, each name validated with
   `IsValidIdentifier` and bound as a placeholder.
 - `exclude_system_schemas=true` appends the constant
-  `systemSchemaPredicate`, the same predicate PostgreSQL uses to derive
+  `systemSchemaPredicate` (an alias of `metrics.SystemSchemaPredicate`,
+  shared with `/metrics/query`), the same predicate PostgreSQL uses to derive
   `pg_stat_user_tables` from `pg_stat_all_tables`: `pg_catalog` and
-  `information_schema` by name, and every `pg_toast*` schema by regex.
+  `information_schema` by name, and every `pg_toast*` schema by `LIKE` prefix.
   `pg_temp_N` schemas stay in, as they do in `pg_stat_user_tables`.
 
 The flag is opt-in. The Table and Index Leaderboards send it (issue #499:
@@ -687,6 +747,16 @@ ten); Vacuum Status does not, because catalog bloat matters there.
 own fixture probe table and clearing `tableColumnCache` and
 `tableDBColCache` for it, because both caches hold column metadata for
 five minutes.
+
+`systemSchemaPredicate` is also the definition of a per-database dead
+tuple ratio: `queryDeadTupleRatios` (`/metrics/database-summaries`)
+always appends it, so the ratio covers user relations only, as
+`pg_stat_user_tables` does (issue #868; the shared catalogs report the
+same counts in every database and used to set the ratio of databases
+with little data of their own). The latest snapshot is still picked
+over every row, and a database with no user tuples reports 0. Reuse the
+constant, rather than a new schema list, for any other per-database
+ratio (the Database Dashboard KPI is issue #869).
 
 ### Identifier safety and the Codacy suppression
 
@@ -769,7 +839,36 @@ combined output order. The routing rules are deliberate and order-sensitive:
   `_sessions` name that does make sense; a millisecond counter divided by
   seconds is a dimensionless number that only looks like a rate.
 - The literal `dead_tuple_ratio` is accepted only when the probe exposes
-  both `n_live_tup` and `n_dead_tup`; it is a 0-100 percentage.
+  both `n_live_tup` and `n_dead_tup`; it is a 0-100 percentage. Its
+  `ratio_samples` CTE first sums both columns across every relation the
+  filters keep at each `collected_at`; `ratio_buckets` then applies the
+  aggregation to those per-sample totals (`last` takes the latest sample's
+  totals, anything else sums them), and a total of zero tuples is 0%. Do
+  not apply `last` to the per-relation rows: that returns one arbitrary
+  relation's counts (issue #869, where the database dashboard KPI read 0%
+  for a database with millions of dead tuples).
+
+`/metrics/query` (both modes) also takes `exclude_system_schemas`, carried
+as `MetricFilters.ExcludeSystemSchemas`. `metricQueryClauses` and
+`buildLatestRowsQuery` append `SystemSchemaPredicate`, which binds no
+argument, and `checkSystemSchemaFilter` (or `systemSchemaFilterError` in
+`discoverLatestRowColumns`, which already holds the columns) refuses the
+flag with an error (400) on a probe without a `schemaname` column, unlike
+`/metrics/latest`, which drops it silently. The ratio's `ratio_samples` is
+the exception to the WHERE placement: it is built from the clauses without
+the predicate and applies it as `FILTER (WHERE ...)` on the sums, with a
+`COUNT(*) FILTER` of zero giving 0 totals, so a sample holding only system
+relations still exists and reads 0% instead of vanishing and leaving `last`
+on an older sample's ratio. `SystemSchemaPredicate` matches TOAST schemas
+with `NOT LIKE 'pg!_toast%' ESCAPE '!'`, not a regex, because on ColdFront
+the query runs in DuckDB, where `~` is a whole-string match. The Database Dashboard's Dead Tuple Ratio KPI
+requests `dead_tuple_ratio` with `aggregation=last` and this flag, so it
+matches `pg_stat_user_tables`.
+
+Raw columns are different: `BuildMetricsQuery` groups by bucket only, so
+`aggregation=last` on a raw column of a multi-entity probe (one row per
+relation, index, statement or mount) returns one arbitrary entity's value.
+Ask for a derived metric, or pin the entity with filters, instead.
 - A repeated name is silently de-duplicated; anything else is a client
   error.
 
@@ -822,6 +921,16 @@ and the `query_metrics` MCP tool call the same validator, so there is one
 list. A test may no longer force a query to fail at execution by passing a
 nonsense aggregation, as it once did: use a pre-resolved
 `MetricFilters.DatabaseColumn` naming a column the table does not have.
+
+`BuildMetricsPeakQuery` is `BuildMetricsQuery` with each column's `max`
+per bucket appended, aliased `"peak:<col>"` (the colon cannot occur in a
+metric column), so `query_metrics` reads its `peak`/`peak_at` from the
+same scan as the aggregated buckets and splits the row with
+`splitPeakColumns`. It does not run a second query. `BuildMetricsQuery`
+and the REST handler's SQL are unchanged by it. The tool uses the plain
+builder when the aggregation is already `max`. Both builders share
+`buildMetricsQuery`, so the peaks always cover the same `[start, end)`
+window and width as the bucket values.
 
 Integration fixtures create tables under their own names
 (`pg_stat_all_tables_ts_test` and so on), which are not registered probes,
@@ -917,7 +1026,9 @@ only that entity's share.
 The entity keys come from `GetProbeEntityKeyColumns`: the columns of the
 probe table's primary key other than `connection_id` and `collected_at`,
 in key order (`interface_name`; `database_name` for `pg_stat_database`;
-`database_name, queryid, userid, dbid, toplevel`; nothing for a
+`database_name, queryid, userid, dbid, toplevel` for pg_stat_statements,
+less `database_name`, which `sampleEntityColumns` drops (see below);
+nothing for a
 single-row probe such as `pg_stat_wal`, which then reduces to the
 unpartitioned form). On plain PostgreSQL the keyed probes declare such a
 key (`primaryKeyEntityColumns` reads it and also reports whether any key
@@ -966,7 +1077,7 @@ with the same `collected_at`, which is why one borrowed timestamp serves
 every partition.
 
 The search is bounded below by `lookbackBound(bucketWidth)`: the larger
-of three bucket widths (truncated to whole seconds, as `$1` is rendered)
+of three bucket widths (whole seconds, as `$1` is rendered)
 and a 30-minute floor. It is computed in Go and bound as the last
 argument, after the gap bound, because a ColdFront datastore cannot plan
 arithmetic on a bound timestamp (issue #755); it was once the SQL
@@ -1115,10 +1226,11 @@ key to satisfy either.
   window / configured interval)` and `buckets = min(buckets, maxBuckets)`,
   applied to raw and derived queries alike so series stay aligned. A
   bucket narrower than the interval cannot hold a sample of its own and
-  only produced the "comb" of zero and carried buckets. `generate_series`
-  is inclusive of the window end, so a clamped 1h window on a 300 s probe
-  returns 13 points (12 buckets plus the end), as before the clamp for any
-  bucket count.
+  only produced the "comb" of zero and carried buckets. The window is
+  half-open, `[start, end)`: `where()` and `lookbackWhere()` bound
+  `collected_at < $4` and `all_buckets` drops the `generate_series` row
+  at `$4`, so a clamped 1h window on a 300 s probe returns 12 points and
+  no bucket opens at the end.
 - Fill policy and null points: `MetricDataPoint.Value` is a
   `*float64` (JSON `"value": null`). `scanSeriesRows` takes a
   `[]fillPolicy` parallel to `names` plus the interval: `fillGauge` (raw
@@ -1502,10 +1614,26 @@ entry has no registry entry (the baselined lists differ in length), or
 when a baselined metric's SQL, scan kind or probe name differs; a
 registry entry with no `metricDefs` entry is simply not baselined, and
 is allowed (several exist). The registry entry's comment still
-explains both queries. `historicalScanType` and its constants are
-aliases of `anomaly.HistoricalScan`, whose `PerDatabase()` is the only
-source of a definition's `PerDatabase`. A query error there is
-swallowed by `evaluateRuleForAllConnections` in
+explains both queries.
+
+Every registry metric (and the engine's own `probe_available` and
+`probe_staleness_ratio`) also needs a `metricSources` entry in
+`pkg/anomaly/sources.go`: the probe and `query_metrics` columns its value
+comes from, a `Nearest` stand-in, or none. `get_alert_rules` prints it as
+the `query_metrics_source` column and `get_metric_baselines` as a section
+after the rows (`server/src/internal/tools/alert_metric_sources.go`),
+because models passed the bare `probe.metric` name to `query_metrics`.
+`TestRegistryMetricsHaveSources` (alerter) fails on a registry metric
+without one, and `TestMetricSourcesAreQueryMetricsColumns_Integration`
+(server metrics package) on a column `query_metrics` would reject. The
+`query_metrics` unknown-metric error (`metricNamesError`) names the same
+source for an alert metric, or says `query_metrics` cannot return one
+with no `Query`; so does the invalid-probe error
+(`invalidProbeNameMessage`) when the alert metric is passed as
+`probe_name`. `historicalScanType` and its constants are aliases of
+`anomaly.HistoricalScan`, whose `PerDatabase()` is the only source of a
+definition's `PerDatabase`. A query error there is swallowed by
+`evaluateRuleForAllConnections` in
 `alerter/src/internal/engine/thresholds.go`, which logs at debug level and
 moves on, so a broken metric looks exactly like an idle one. The rules
 that follow from that, most learned the hard way in #406 and #407:
@@ -1537,6 +1665,35 @@ that follow from that, most learned the hard way in #406 and #407:
   `DISTINCT ON (connection_id) ... ORDER BY collected_at DESC` instead,
   and remember that a LEFT JOIN onto settings with COALESCE defaults hides
   the failure by silently substituting the shipped defaults.
+
+- A threshold metric read from a change-tracked snapshot must not report
+  the snapshot's own `collected_at` as its sample time. Threshold
+  hysteresis (#614, `alerter/src/internal/engine/hysteresis.go`) counts
+  only a distinct `collected_at`, so with the default trigger count of 2
+  and clear count of 3 a time that never moves can neither raise nor
+  clear an alert. The `pg_settings.tls_*` flags (#950, the shared
+  `pgSettingsTLSSQL` head in `metric_registry.go`) report
+  `probe_availability.last_collected` for `probe_name = 'pg_settings'`
+  and `database_name = ''` when it is newer than the snapshot, which the
+  collector advances on every successful run whether or not it stores a
+  new snapshot, and not on a run whose store fails;
+  `TestTLSSettingsFlagsSampleTime` pins it.
+  `pg_settings.max_connections` still reports the snapshot time and so
+  has this defect. The flags also emit 0 or 1 for every connection with
+  a snapshot, rather than only offending rows, so the seeded `== 1`
+  rules clear through the ordinary threshold path without
+  `clearWhenAbsent`. Superuser-only settings such as `ssl_groups` and
+  `ssl_min_protocol_version` have no row in a snapshot taken by a role
+  without `pg_read_all_settings`; treat a missing row as unknown (flag 0),
+  never as a misconfiguration. An `ssl_groups` hybrid group with
+  OpenSSL's `?` prefix is unconfirmed (OpenSSL 3.3 and 3.4 drop it
+  silently, and nothing collected shows the OpenSSL version), so the
+  normalisation keeps `?` and only an unprefixed group counts. OpenSSL
+  applies the list in order and a `-NAME` removes only a group listed
+  before it, so each hybrid group (and `DEFAULT`, for X25519MLKEM768) is
+  present only when its last addition follows its last removal; the SQL
+  finds the last token with `strpos` on the `reverse`d list, which works
+  on DuckDB too.
 
 - Counter deltas are windowed, and the window must comfortably exceed the
   probe interval. Summing positive per-sample deltas over an hour is the
@@ -1593,10 +1750,11 @@ that follow from that, most learned the hard way in #406 and #407:
 - Every `latestSQL` bounds `collected_at` with a `NOW() - INTERVAL`
   cutoff, or is named on the allowlist in
   `TestMetricRegistryLatestSQLFreshnessCutoff` with a reason
-  (`pg_settings.max_connections` is the only entry, for the change-tracked
-  reason above). Without a cutoff a metric keeps reporting the newest row
-  the table still holds, so an alert raised before the collector stopped
-  fires on days-old data until retention purges the partition; #407 found
+  (`pg_settings.max_connections` and the three `pg_settings.tls_*` flags
+  are the only entries, for the change-tracked reason above). Without a
+  cutoff a metric keeps reporting the newest row the table still holds,
+  so an alert raised before the collector stopped fires on days-old data
+  until retention purges the partition; #407 found
   `pg_replication_slots.inactive_count` and `.max_retained_bytes` doing
   exactly that. Repeat the cutoff in every CTE that reads the partitioned
   table, not just the `latest` one, so the planner can prune.
@@ -1621,8 +1779,9 @@ that follow from that, most learned the hard way in #406 and #407:
   0 rather than vanishing. Since #640 it is server-wide (`scanBasic`,
   historical rows with a NULL database): a `samples` CTE first keeps one
   copy of each counter per `collected_at` with `DISTINCT ON` (lowest
-  probing `database_name` wins, as in `buildTopQueriesSQL`), because the
-  probe stores the cluster-wide view once per database it probes, and
+  stored `database_name` wins, as in `buildTopQueriesSQL`), because
+  collectors before #762 stored the cluster-wide view once per database
+  they probed (those rows stay in retention), and
   grouping by that probing name reported the whole server's count in
   every database. A `dbid` filter in the probe was rejected: the probe
   only runs where the extension is installed and the role may connect,
@@ -1747,16 +1906,18 @@ conventions from that change hold across both:
   runs once per `calculateBaselines` cycle, binding
   `BaselineSupportedMetrics()` as a `text[]` and deleting
   `metric_name <> ALL($1)`, so rows the old fallback wrote disappear.
-  `TestAuditC7HistoricalSQLCoverage` pins by name the eleven registry
+  `TestAuditC7HistoricalSQLCoverage` pins by name the sixteen registry
   entries that have no historical query, and any entry gaining one must
-  be removed from that list. All eleven are excluded on purpose, with
-  the reason for each in the Supported Metrics section of
-  `docs/developer-guide/alerter/anomaly-detection.md` (#490), so adding
-  one is a design decision, not a gap to fill.
+  be removed from that list. All are excluded on purpose, with the
+  reason for most in the Supported Metrics section of
+  `docs/developer-guide/alerter/anomaly-detection.md` (#490; #950 added
+  the three `pg_settings.tls_*` flags there), so adding one is a design
+  decision, not a gap to fill.
   `pg_settings.max_connections` (a configuration value that exists for
-  the `high_max_connections` threshold rule) and
-  `pg_replication_slots.inactive_count` (a presence count that is almost
-  always zero) are also pinned by
+  the `high_max_connections` threshold rule), the three
+  `pg_settings.tls_*` flags, the two `pg_stat_connection_security.*_count`
+  session counts (#985) and `pg_replication_slots.inactive_count` (a
+  presence count that is almost always zero) are also pinned by
   `baseline_exclusions_integration_test.go` (#576).
 
 - A historical query must compute the statistic its `latestSQL` computes,
@@ -2021,7 +2182,10 @@ database, and every scored value on a covered series goes through
 `recoverAnomalyAlerts` before `recordAnomalyCandidate`:
 
 - out of band: `RefreshAnomalyAlert` writes `metric_value`,
-  `anomaly_score`, `last_updated` and an escalate-only severity
+  `anomaly_score`, `last_updated`, the description (rebuilt by
+  `anomalyAlertDescription`, which `createAnomalyAlert` shares, since
+  the client shows only the description for an anomaly alert; #958)
+  and an escalate-only severity
   (`escalatedSeverity` over `anomalySeverity`, the helper
   `createAnomalyAlert` also uses), with no notification;
 - in band: the streak (`anomalyStreak{count, lastSample}`) advances
@@ -2075,7 +2239,8 @@ notification, and the description prefixed with
 `unreachableAnomalyDescriptionPrefix` (not re-prefixed on a retry).
 `anomaly_recovery_absent_integration_test.go` covers both. Since #640
 the reason also covers the opposite mismatch,
-`database.MetricIsServerWide` (registered and `scanBasic`; not simply
+`database.MetricIsServerWide` (registered and `scanBasic` or
+`scanWithObject`; not simply
 `!MetricIsPerDatabase`, which is true for unregistered names) with an
 alert that names a database. The threshold cleaner has the same case:
 `checkAlertResolved` sends such an alert to `retireDatabaseScopedAlert`
@@ -2213,20 +2378,49 @@ whichever points came back, which on a young instance is what made every
 range render identically.
 
 - `time_start`/`time_end` are the resolved absolute window, so a preset
-  and a custom range are described identically.
+  and a custom range are described identically, except that
+  `time_start` is `AlignedWindowStart` (see below): the first bucket's
+  start, up to one width before the requested start.
 - `time_range` is the range parameter as received, defaulted to `1h`.
   The query layer never sees it, so `handleMetricsQuery` sets it on the
   returned struct after the query; a fake query function may leave it
   empty.
 - `bucket_seconds` is `BucketWidth(timeStart, timeEnd, buckets)` in whole
   seconds, computed from the bucket count *after* the interval clamp, and
-  `buckets` is that clamped count.
+  `buckets` is `BucketCount` of that clamped count: the rows each series
+  holds.
 - `BucketWidth(timeStart, timeEnd time.Time, buckets int) time.Duration`
-  in `query.go` is the one place the width is decided: span / buckets,
-  floored at `MinBucketWidth` (one second), with a bucket count below one
-  treated as one. `BuildMetricsQuery`, `BuildDerivedMetricsQuery` and the
-  envelope all call it, so the reported width is always the width the SQL
-  binned by. Never re-inline the division.
+  in `query.go` is the one place the width is decided: span / buckets
+  rounded *up* to a whole second, floored at `MinBucketWidth` (one
+  second), with a bucket count below one treated as one. Rounding down
+  (the old truncation) made the SQL bin narrower than the reported width
+  and need an extra bucket to reach the end. `BucketCount` is
+  `ceil(span / width)`: the requested count when the span divides into
+  whole seconds, otherwise fewer (an hour in 500 is 450 x 8 s), never
+  more. `BuildMetricsQuery`, `BuildDerivedMetricsQuery`, the envelope,
+  `query_metrics` and `query_datastore` all call it, so the reported
+  width is always the width the SQL binned by. Never re-inline the
+  division. `TestMetricsQueryBucketRows_Integration` and
+  `TestQueryMetricsBucketCountIntegration` pin the rows per case.
+  `query_metrics`'s default count is `floor(span / round width)`, so
+  `BucketWidth` of it is never below the round width (or the span, if
+  shorter) and `BucketCount` of it is that count;
+  `TestQueryMetricsDefaultBucketCount` checks both.
+- `AlignedWindowStart(timeStart, timeEnd, buckets)` is `end -
+  BucketCount * BucketWidth`: the buckets are anchored to the window
+  *end*. Anchored to the start, a width that does not divide the span
+  left a last bucket of a few seconds (4,560 s in 150 is 147 x 31 s
+  plus 3 s) that rarely held a sample, so rate charts ended on a null.
+  Both builders reassign `timeStart` to it before `metricQueryClauses`,
+  so `$3` (the `date_bin` origin and `generate_series` start), the
+  `collected_at >= $3` bound and the lookback bound all move together;
+  samples in the extra seconds before the requested start are counted,
+  by design. The envelope's `time_start` and the `query_metrics` header
+  report it. The aligned window has the same width and count as the
+  requested one, so passing either to `BucketWidth`/`BucketCount` is
+  safe. Even windows (every preset at its default count) are
+  unchanged. `query_datastore` bins with `date_bin` from its own start
+  and has no `generate_series`, so it is not aligned.
 
 The latest-row mode (`handleLatestRows`, reached when `limit` or
 `order_by` is present) is a different response shape and is deliberately
@@ -2251,10 +2445,11 @@ the shared `checkAggregationTimeSpan` in
 `server/src/internal/api/time_span.go`, immediately after
 `ResolveTimeWindow` returns and before any SQL is built. The backstop
 behind them is the datastore pool's `statement_timeout`
-(`database.DefaultDatastoreStatementTimeout`, 30 seconds unless the
-`database.statement_timeout` setting says otherwise); top-queries
-additionally pins its own transaction to `topQueriesTimeout` (30
-seconds, shared with its context deadline) through
+(`database.DefaultDatastoreStatementTimeout`, 30 seconds on plain
+PostgreSQL, raised to the query timeout floor on ColdFront or when
+`database.query_timeout` is set); top-queries additionally pins its own
+transaction to `QueryTimeout(topQueriesTimeout)` (30 seconds unless a
+floor raises it, shared with its context deadline) through
 `setTopQueriesStatementTimeout`, a `set_config(..., true)` issued right
 after `BeginTx`, because a `query_text` filter runs
 `metrics.RedactedText` over every statement in the window and the pool
@@ -2287,7 +2482,7 @@ apply the cap on the `connection_ids` branch, so the `400` lands before
 the RBAC loop, the `GetConnection` name lookups and the read-only
 transaction do any work. That placement is the point: the fan-out on
 `/metrics/performance-summary` is five sub-queries, a name lookup and an
-RBAC check per ID, all under one 30 second deadline against a pool that
+RBAC check per ID, all under one `QueryTimeout(LongQueryTimeout)` deadline against a pool that
 defaults to twenty connections (`config.DefaultPoolMaxConns`). The single `connection_id` path is
 unaffected, and `handleConnectionGroups` already requires exactly one ID.
 Keep the cap in the parse helper rather than in each handler, and
@@ -2331,14 +2526,23 @@ string, because JavaScript cannot represent it exactly.
 `/metrics/query` also takes `statement_database_name` (PR #825, the
 follow-up to #802), so the query detail charts count only the statement's
 runs in the row's own database, as the summary tiles do. `database_name`
-cannot do this on pg_stat_statements, since every probing database carries
-every database's counters. `applyStatementDatabaseFilter` in
+cannot do this reliably on pg_stat_statements. Since #903 the collector
+stores the statement's own database there (resolved from `dbid` through
+`pg_database`, falling back to the probing database only for a dropped
+database), but rows from older collectors, which stay in retention, carry
+the probing database: every probing database carried every database's
+counters before #762, and from #762 to #903 the one probing database could
+change between collections. The charts therefore send
+`statement_database_name` alone, never `database_name`. `applyStatementDatabaseFilter` in
 `metrics_statement_database.go` validates the name with
 `database.ValidateDatabaseName`, refuses any other probe and more than one
 connection with `400`, and resolves the name through
-`statementDatabaseLookupSQL` (the Top Queries lookup) into
+`metrics.LookupStatementDatabases` (the Top Queries lookup,
+`internal/metrics/statement_database.go`) and
+`metrics.NewStatementDatabaseFilter` into
 `MetricFilters.StatementDatabase`: the dbids with that name, plus every
-resolved dbid. `statementDatabaseClause` then matches
+resolved dbid. The `query_metrics` MCP tool applies its `database_name`
+argument the same way for pg_stat_statements. `statementDatabaseClause` then matches
 `dbid::bigint = ANY(<named>) OR (NOT dbid::bigint = ANY(<resolved>) AND
 database_name = $n)`, which is the Top Queries row key
 `COALESCE(db_names.datname, database_name)` without a join. The lists are
@@ -2349,13 +2553,35 @@ unknown name still matches rows collected through a database of that
 name. The handler test seeds a probe_configs row because the time-series
 path resolves the probe interval, and drops the table it created.
 
+Every pg_stat_statements read in `BuildMetricsQuery` and the rate path of
+`BuildDerivedMetricsQuery` goes through `sampleSource`, which wraps the
+filtered rows in `SELECT DISTINCT ON (queryid, userid, dbid, toplevel,
+collected_at) * ... ORDER BY ..., database_name`, keeping one copy of
+each reading (lowest stored name wins, as in the Top Queries `readings`
+CTE, and served by `idx_pg_stat_statements_identity_time`), and the rate
+partition omits `database_name` so a series survives a change of probing
+database on rows from collectors before #903. `TestMetricsQuery_StatementDatabaseAcrossProbingDatabases`
+pins both. The derived ratio path still reads the table directly.
+For pg_stat_statements, `metricQueryClauses` puts only
+`statementDatabasePrefilter` (the dbid half) in `filterClauses` and keeps
+the full statement-database clause in `parts.statementFilter`: the raw
+path applies it to the kept copy (`sampleSource`'s `after`), and the rate
+path applies it after the `LAG`, carrying `MAX(database_name)` up, so an
+unresolved dbid's database_name fallback never picks a discarded copy or
+drops a predecessor read through another database
+(`TestStatementDatabaseFallbackAfterCopies_Integration`). Every query
+built from those parts must apply `statementFilter`, since it binds the
+last filter value.
+
 Whether the `(connection_id, database_name, queryid, collected_at)`
 object index actually serves a queryid lookup depends on the predicate
 also naming `database_name`, the index's second column. Before
 PostgreSQL 18, which added B-tree skip scans, a predicate on
 `connection_id` and `queryid` alone falls back to a bitmap scan of
 `idx_pg_stat_statements_conn_time` over every row of the connection in
-the window. `/metrics/query` always carries the database name;
+the window. The query detail charts send `statement_database_name`
+instead of `database_name` (#762), so like `/metrics/query-stats` their
+scan binds `connection_id` and `queryid` and reads the identity index;
 `/metrics/query-stats` takes an optional `database_name`
 parameter, which the drill-down always sends, and `buildQueryStatsSQL`
 applies it to the statement's resolved database (see below), so the
@@ -2386,7 +2612,7 @@ measuring, and do not drop any of these:
   min_exec_time, max_exec_time)` is migration #15, added for issue #387.
   Its key order is exactly the `ORDER BY` of the `readings` CTE in
   `buildTopQueriesSQL` (identity columns, then `collected_at`, then the
-  probing `database_name` as the tiebreaker), and, after the leading
+  stored `database_name` as the tiebreaker), and, after the leading
   `queryid` equality, of the one in `queryStatsSQLTemplate`; it serves
   both the `DISTINCT ON` and the identity window, so the aggregation
   reads the rows already sorted, with a Merge Append combining the
@@ -2400,7 +2626,8 @@ is added to the INCLUDE list, which is why it is not there.
 ## Cumulative Counter Deltas per Identity (server)
 
 `pg_stat_statements` keeps one row per `(userid, dbid, toplevel)` for a
-queryid, which the collector stores once per probing `database_name`,
+queryid, which collectors before #762 stored once per probing
+`database_name` (see "One pg_stat_statements read per server" below),
 and each row is an independent cumulative counter that
 `pg_stat_reset()` or a restart can zero on its own. Any
 query that turns those counters into per-period deltas must difference
@@ -2417,21 +2644,24 @@ same shape.
 
 Since issue #387 `buildTopQueriesSQL` applies the same pattern to every
 `queryid` at once, with one refinement that the review of PR #481
-forced. `database_name` is **not** part of the identity there: the probe
-runs in every database with the extension and each run reads the same
-cluster-wide view, so one counter lands once per such database at the
-same `collected_at`, differing only in the probing `database_name`. Its
+forced. `database_name` is **not** part of the identity there: the view
+is cluster-wide, collectors before #762 read it in every database with
+the extension, so one counter can land once per such database at the
+same `collected_at`, differing only in the probing `database_name`, and
+collectors from #762 to #903 stored a probing database that could change
+between collections (since #903 the collector stores the statement's own
+database, but those rows stay in retention). Its
 `readings` CTE therefore keeps one copy per
 `(queryid, userid, dbid, toplevel, collected_at)` with `DISTINCT ON`
 (lowest `database_name` wins, for a stable choice) and carries that
-probing name as `sample_database_name`; `deltas` `LAG`s over
+stored name as `sample_database_name`; `deltas` `LAG`s over
 `(queryid, userid, dbid, toplevel)`, `samples` applies the optional
 database filter, `totals` drops the pairs whose
 call or time delta is negative, floors the row and block deltas at
 zero, sums per `(queryid, database_name)`, the name being `dbid`
-resolved through `db_names` with the probing name as the fallback, and
+resolved through `db_names` with the stored name as the fallback, and
 keeps only rows with calls in the window; `latest_sample` supplies, per
-the same pair, the OIDs, the probing name and the two lifetime columns
+the same pair, the OIDs, the stored name and the two lifetime columns
 `min_exec_time` and `max_exec_time`, which cannot be differenced,
 preferring a sample with calls in its interval so an idle identity never
 describes the row (`TestTopQueries_LabelSkipsIdleIdentity`).
@@ -2479,8 +2709,9 @@ cluster. `pg_stat_activity` is sampled server-wide, which is why it stays
 as a second source: it can name a database the monitoring role has no
 `CONNECT` on.
 
-An OID neither source names falls back to the probing `database_name`,
-and because that differs between the copies of one counter, the database
+An OID neither source names falls back to the stored `database_name`,
+which on rows from collectors before #903 is the probing database, and
+because that differs between the copies of one counter, the database
 filter must run after the `DISTINCT ON` in `readings`, never inside it.
 Filtering the copies lets each one match its own probing database, so a
 filtered view reports the counter under every probing database; that was
@@ -2506,9 +2737,12 @@ pulled down into the scan), and keep the
 `ORDER BY d.queryid` in `samples`, which lets `latest_sample` use an
 incremental sort. `/metrics/query-stats` resolves and filters the same
 way as the list, so it finds a statement by the name the list reported.
-`/metrics/query` filters on the probing `database_name`, which is why
-the list also returns `sample_database_name` and the drill-down charts
-bind that. Tests: `perf_summary_dbid_resolution_test.go`.
+The drill-down charts send the statement's database to `/metrics/query`
+as `statement_database_name`, without `database_name`: on rows from
+collectors before #903 the stored name is the probing database, which can
+change between collections (#762), so filtering on the list's
+`sample_database_name` would drop the readings taken through another
+database. Tests: `perf_summary_dbid_resolution_test.go`.
 
 `totals` and `latest_sample` must stay `MATERIALIZED`. The planner
 cannot see through the `samples` CTE, estimates both at one row, and
@@ -2575,8 +2809,14 @@ it takes `DISTINCT ON (query_id, datid, usesysid)` over the same window,
 ordered by `collected_at DESC`, and is `LEFT JOIN`ed on all three of
 `latest_sample`'s `queryid`, `dbid` and `userid` (the identity of each
 statement's most recent sample in the window) to fill the `client_addr`
-(via `host(client_addr::inet)`, the repo's convention for rendering `inet`),
+(via `clientAddrLabelExpr`, the repo's convention for rendering `inet`),
 `client_hostname` and `client_observed_at` columns of `TopQueryRow`.
+It reads only rows with `backend_type IN ('client backend', 'walsender')`
+(issue #956): a parallel worker carries its leader's `query_id`, `datid`
+and `usesysid` but a NULL `client_addr`, so reading it would label a TCP
+client `local`, whereas a logical walsender runs SQL with the
+subscriber's real address. `connectionGroupsQueryHead` counts client
+backends only, deliberately narrower.
 
 The three-way key is not optional. `pg_stat_statements` is keyed on
 `(userid, dbid, queryid, toplevel)`, so one `queryid` can appear once per
@@ -2593,7 +2833,8 @@ off, and on idle backends, so the join resolves nothing on such servers.
 Because `pg_stat_activity` is sampled, the attribution is the most
 recently observed client, not the only one; keep any UI wording to
 "last observed client". `client_addr` is rendered
-`COALESCE(host(client_addr::inet), 'local')`, so it is non-null for every
+`COALESCE(split_part(client_addr::text, '/', 1), 'local')`
+(`clientAddrLabelExpr`), so it is non-null for every
 observed row and a statement never caught in flight is signaled solely
 by a null `client_observed_at`; both the `TopQueryRow` doc comment and
 the OpenAPI descriptions say so, and any UI logic must test
@@ -2722,12 +2963,15 @@ Two further conventions matter when reading `metrics.pg_stat_activity`:
   autovacuum workers, and counting those as "connections" inflates
   every total.
 
-- Never render `client_addr` with a `::text` cast. `client_addr` is
-  `inet`, and the standard `inet` text output carries the netmask on
-  every supported PostgreSQL version (it reproduces identically on 16
-  and 18), so a cast yields `192.0.2.10/32` rather than `192.0.2.10`.
-  Use `host(client_addr::inet)` instead (the cast is a no-op on
-  PostgreSQL and required on ColdFront, where the column is text). A
+- Never render `client_addr` with a bare `::text` cast. `client_addr`
+  is `inet`, and its text cast carries the netmask on every supported
+  PostgreSQL version (it reproduces identically on 16 and 18), so a
+  cast yields `192.0.2.10/32` rather than `192.0.2.10`. Use
+  `clientAddrLabelExpr`, `split_part(client_addr::text, '/', 1)`, which
+  drops the length on PostgreSQL and leaves ColdFront's text column
+  (already a bare address) alone. Not `host(client_addr::inet)`: the
+  cast needs DuckDB's `inet` extension, which a ColdFront bundle with
+  autoinstall disabled cannot load (issue #889). A
   NULL `client_addr` means the backend arrived over a Unix-domain
   socket, which is worth labelling as local rather than unknown.
 
@@ -2829,6 +3073,72 @@ those tests skipped entirely; do not treat it as a regression in
 whichever change happens to be in flight, and prefer verifying a
 specific change with a targeted `-run` before interpreting a full-package
 run.
+
+## One pg_stat_statements Read per Server (collector)
+
+`pg_stat_statements` returns every database's statements whichever
+database it is read from, so since #762 the probe implements
+`probes.ServerWideViewProbe` and `executeProbeForAllDatabases` stops at
+the first database (default first, then the sorted list) whose
+`Execute` reports the extension present; absent or failing databases do
+not stop the walk. The one exception, shared with every database-scoped
+probe, is a failed `SELECT current_database()` on the default
+connection: `executeProbeOnDefaultDatabase` returns `ok=false` and no
+other database is tried in that collection, so the statements are read
+again on the next one.
+`TestExecuteProbeForAllDatabases_ServerWideViewReadOnce` pins this. Since #903 each row's `database_name` is the statement's own
+database: the probe query resolves `dbid` through `pg_database`
+(`statementDatabaseSelect`), and `statementDatabaseName` falls back to the
+probing database (the scheduler's `_database_name`) only when the database
+has since been dropped; `pg_stat_statements_probe_test.go` covers both.
+Readers must still not treat `database_name` as part of a statement's
+identity or use it to attribute a statement to a database: rows from
+collectors before #762 hold one copy per probing database, rows from #762
+to #903 carry the probing database, which can change between collections,
+and all of them stay in retention. Resolve
+the statement's database from `dbid`, and keep the `DISTINCT ON` that
+picks one copy per collection. A `database_name` filter that a caller
+asks for explicitly is a filter on the stored name, not attribution, so
+keep it, applied to the copy kept (see `sampleSource` and
+`latestStatementSource`).
+
+## Observed Session Encryption Counts (alerter, #985)
+
+- `pg_stat_connection_security.tls_below_13_count` and
+  `.unencrypted_network_count` share `connectionSecuritySQL` in
+  `metric_registry.go` and use the `scanWithObject` scan type
+  (`connection_id, object_name, value, collected_at`, no database;
+  `object_name` NULL when the value is 0). Per connection they evaluate
+  one security snapshot (15 minute cutoff, the probe runs every 300
+  seconds): the newest one no later than the connection's newest
+  `pg_stat_activity` sample in the same window (`act_latest`, `latest`).
+  A row, 0 when clean, comes for every such connection, so
+  `clearWhenAbsent` stays false. A connection whose snapshots all postdate
+  its newest activity sample emits no row (activity probe stopped: alert
+  held open, `metric_staleness` explains); do not fall back to evaluating
+  the newest snapshot unmatched, which reports 0 unencrypted sessions and
+  clears true alerts.
+- The security probe stores pid only, so identity comes from
+  `metrics.pg_stat_activity` on `(connection_id, pid)`, accepting only a
+  row with `collected_at >=` the snapshot and `backend_start <=` it (a
+  later sight of a backend already started at the snapshot proves it held
+  the pid; an earlier sample does not, since the pid may have been reused
+  in between). The earliest such row wins. The address is
+  `split_part(client_addr::text, '/', 1)`, for ColdFront.
+- TLS versions are an explicit list (`SSLv2` to `TLSv1.2`), never
+  `<> 'TLSv1.3'`. The unencrypted count needs a matched activity row,
+  `backend_type IN ('client backend', 'walsender')`, a non-NULL,
+  non-loopback address and `gss_encrypted` not true. The TLS count needs
+  no match (unmatched sessions are named `pid N`).
+- `object_name` lists up to five distinct identities in sorted order,
+  then `, +N more`, built with `MAX(CASE WHEN rn = k ...)` rather than an
+  ordered `string_agg`. Because it summarises sessions, the registry's
+  `refreshObjectName` makes `triggerThresholdAlert` rewrite an open
+  alert's `object_name` through `UpdateAlertObjectName`
+  (`MetricRefreshesObjectName`); every other metric keeps the object the
+  alert was raised with. Behaviour is pinned in
+  `connection_security_metrics_integration_test.go` and
+  `engine/thresholds_object_name_test.go`.
 
 ## Related Issues
 

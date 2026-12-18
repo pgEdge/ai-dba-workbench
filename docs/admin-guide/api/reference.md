@@ -59,6 +59,17 @@ Tokens can be one of two types:
 - Service tokens are created via the server command
   line for programmatic access.
 
+The web client authenticates with the session cookie
+that login sets instead. The server refuses a request
+that carries the cookie and changes state (any method
+other than `GET`, `HEAD` or `OPTIONS`), and any login
+request, with HTTP 403 when the browser reports it as
+coming from another origin than the server's own or
+the configured `http.cors_origin`, and with HTTP 415
+when it has a body whose `Content-Type` is not
+`application/json`. Other requests that use a Bearer
+token are not checked.
+
 For detailed authentication information, see
 [Managing Users and Permissions](../managing-users-and-permissions/permission_model.md).
 
@@ -127,7 +138,7 @@ The API provides endpoints in the following categories.
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/v1/alerts` | List alerts with filters. |
-| GET | `/api/v1/alerts/counts` | Get alert counts by server. |
+| GET | `/api/v1/alerts/counts` | Get alert counts by server and severity. |
 | POST | `/api/v1/alerts/acknowledge` | Acknowledge an alert. |
 | DELETE | `/api/v1/alerts/acknowledge` | Remove an alert acknowledgement. |
 | PUT | `/api/v1/alerts/analysis` | Save an AI analysis for an alert. |
@@ -216,12 +227,12 @@ The API provides endpoints in the following categories.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/v1/metrics/query` | Query metrics for preset or custom windows. |
+| GET | `/api/v1/metrics/query` | Query bucketed metrics for preset or custom windows, or the latest raw rows; `exclude_system_schemas` filters out system relations in both modes. |
 | GET | `/api/v1/metrics/baselines` | Get metric baseline values. |
 | GET | `/api/v1/metrics/anomaly-comparison` | Compare a metric with its anomaly baselines. |
 | GET | `/api/v1/metrics/anomaly-comparison/metrics` | List the metrics the anomaly comparison accepts. |
 | GET | `/api/v1/metrics/performance-summary` | Get a performance summary. |
-| GET | `/api/v1/metrics/database-summaries` | Get database-level summaries over a time window. |
+| GET | `/api/v1/metrics/database-summaries` | Get database-level summaries over a time window, ordered by database name. |
 | GET | `/api/v1/metrics/top-queries` | Get the top queries by resource usage over a time window. |
 | GET | `/api/v1/metrics/connection-groups` | Get connection counts grouped by user, client, or database. |
 | GET | `/api/v1/metrics/query-stats` | Get period-scoped statistics for a query. |
@@ -428,6 +439,28 @@ most 100 entries in `connection_ids`, because each one adds
 a further set of queries to the request; a longer list
 returns status 400.
 
+The `/api/v1/metrics/query` endpoint accepts the optional
+`exclude_system_schemas` parameter in both its bucketed and
+latest-row modes. When the value is `true` or `1`, the
+server leaves out the rows of the `pg_catalog`,
+`information_schema` and `pg_toast*` schemas, as
+`pg_stat_user_tables` does and as the parameter of the same
+name on `/api/v1/metrics/latest` does. The parameter applies
+only to a probe with a `schemaname` column; a request that
+sets it for any other probe returns status 400. With the
+parameter set, the `dead_tuple_ratio` metric totals the live
+and dead tuples of the user relations in each sample, and a
+sample with no user relations reports 0.
+
+Within a bucket, the `dead_tuple_ratio` metric combines
+samples according to the `aggregation` parameter. The
+`last` aggregation takes the percentage of the latest
+sample's totals. The `avg`, `sum`, `min` and `max`
+aggregations add up the live and dead totals of every
+sample in the bucket and take the percentage of those
+sums; a bucket can therefore report a nonzero ratio under
+`avg` even when its latest sample reports 0.
+
 The `/api/v1/metrics/top-queries` endpoint defaults to
 `time_range=1h` when the request names no window.
 PostgreSQL reports the `pg_stat_statements` counters
@@ -456,12 +489,19 @@ sample. The behaviour that follows from that is:
   longest preset; the endpoint rejects a longer span with
   `span must not exceed 30 days`, as described under
   Metric Time Windows below.
-- On a server with `pg_stat_statements` installed in more
-  than one database, the collector stores each counter
-  once per such database. The endpoint counts each
-  counter once, and a `database_name` filter sums only
-  the counters of the statements that ran in that
-  database.
+- The collector reads `pg_stat_statements` in one
+  database per collection: it tries the connection's
+  own database first and then the other databases in
+  name order, and a database without the extension, or
+  where the read fails, moves it on to the next. It
+  stores each statement under the database the statement
+  ran in, which it resolves from the statement's `dbid`.
+  Collectors from earlier releases stored each counter
+  once per such database, under the name of the database
+  they read it through. The
+  endpoint counts each counter once, and a
+  `database_name` filter sums only the counters of the
+  statements that ran in that database.
 - The optional `query_text` parameter keeps only the
   statements whose text contains the term, ignoring case;
   the term is a plain substring, so `%` and `_` match
@@ -481,6 +521,20 @@ the server found. The bucketed mode described above returns
 this envelope; the latest-rows mode, which a request selects
 by passing `limit` or `order_by`, is unchanged and still
 returns the matching rows.
+
+For `pg_stat_statements`, the latest-rows mode returns the
+newest reading of each statement once, whichever database the
+collector read it through. The collector stores each reading
+under the database the statement ran in, resolved from its
+`dbid`; collectors from earlier releases stored it under the
+database they read it through instead, once for each database
+with the extension, and of those copies the one from the
+database whose name sorts first is kept. A `database_name`
+filter tests the reading kept, so it returns a statement only
+when its newest reading carries the named database, rather than
+returning an older reading that does. To select statements by
+the database they ran in whichever collector stored them, use
+`statement_database_name`.
 
 In the following example, the server answers a six-hour
 preset with a five-minute bucket width:
@@ -517,7 +571,7 @@ The following table describes the fields of the envelope:
 | `probe_name` | The probe the series were read from. |
 | `connection_ids` | The connections the query covered. |
 | `time_range` | The range selection the caller asked for. |
-| `time_start` | The resolved window start, as RFC 3339. |
+| `time_start` | The start of the first bucket, as RFC 3339. |
 | `time_end` | The resolved window end, as RFC 3339. |
 | `bucket_seconds` | The bucket width the query binned by. |
 | `buckets` | The bucket count the query divided the window into. |
@@ -527,11 +581,22 @@ The following table describes the fields of the envelope:
 The server divides the window into the number of buckets the
 request asked for, then clamps that count to one bucket per
 probe collection interval, because a bucket narrower than the
-interval cannot hold a sample of its own; `buckets` and
-`bucket_seconds` report the count and the width the query
-actually used. The bucket times include both ends of the
-window, so a series normally holds one point more than
-`buckets` reports.
+interval cannot hold a sample of its own. The server rounds
+the bucket width up to a whole second, so a window that does
+not divide evenly can take fewer buckets than requested; a
+one-hour window in 500 buckets gives 450 buckets of eight
+seconds. The buckets end at `time_end`, which they exclude, so
+no bucket opens at the end; `buckets` and `bucket_seconds`
+report the count and the width the query actually used.
+
+When the width does not divide the window, the server counts
+the buckets back from `time_end`, so every bucket is full and
+the last one ends exactly at `time_end`. The first bucket then
+starts up to one width before the requested start, includes
+any samples collected in those extra seconds, and `time_start`
+reports that earlier start. A window that divides evenly, such
+as the one-hour preset in 60 buckets, starts exactly at the
+requested start.
 
 Every point in a series carries a `time` and a `value`, and a
 point may also carry `filled`:
@@ -553,17 +618,25 @@ than as the same chart a one-hour request produces.
 ### Masked Credentials
 
 The `/api/v1/metrics/latest` endpoint and the latest-rows mode
-of `/api/v1/metrics/query` mask credentials, on a best-effort
-basis, in the same way as the `query_datastore` MCP tool:
+of `/api/v1/metrics/query` mask credentials on a best-effort
+basis, much as the `query_datastore` MCP tool does; the
+setting values below are the exception, since the tool masks
+them whole:
 
 - A connection string setting, such as `primary_conninfo`, is
   returned as stored when the masking finds no password in it,
   as when the collector has already masked its passwords, and
   as `********` otherwise, so the value is never returned partly
-  rewritten; the value of any other setting that can hold a
-  credential, such as `restore_command`, is returned as
-  `********`. The `query_datastore` tool returns both kinds as
-  `********`.
+  rewritten. An archive or recovery command, such as
+  `archive_command` or `restore_command`, is returned as
+  stored when it is already in the form the collector stores,
+  with its program name kept and its arguments and any
+  environment variable values replaced, as in
+  `PGPASSWORD=******** pgbackrest ********`, and as `********`
+  otherwise. The value of any other setting that can hold a
+  credential, such as `ssl_passphrase_command`, is returned as
+  `********`. The `query_datastore` tool returns all of these
+  as `********`.
 - The `setting`, `reset_val` and `boot_val` columns of
   `pg_settings` cannot be named in `order_by`, since sorting on
   them could reveal the order of masked values; such a request

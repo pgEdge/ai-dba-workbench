@@ -10,8 +10,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -23,6 +25,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/mcp"
 	"github.com/pgedge/ai-workbench/server/internal/apiconst"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/tracing"
@@ -76,43 +79,10 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 	// Create secure IP extractor with configured trusted proxies
 	s.ipExtractor = auth.NewIPExtractor(config.TrustedProxies)
 
-	// Create HTTP handler
-	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp/v1", s.handleHTTPRequest)
-	mux.HandleFunc("/health", s.handleHealthCheck)
-
-	// Call custom handler setup if provided (allows main.go to add LLM proxy endpoints)
-	if config.SetupHandlers != nil {
-		if err := config.SetupHandlers(mux); err != nil {
-			return fmt.Errorf("failed to setup custom handlers: %w", err)
-		}
-	}
-
-	// Validate CORS configuration before binding any listener so
-	// misconfigurations fail fast at startup rather than producing
-	// browsers that silently reject responses at runtime.
-	// Auth is enabled whenever AuthStore is non-nil: AuthMiddleware below
-	// is always constructed with enabled=true, so it authenticates every
-	// request (issuing Set-Cookie / reading Authorization headers)
-	// precisely when AuthStore != nil.
-	if err := validateCORSOrigin(config.CORSOrigin, config.AuthStore != nil); err != nil {
+	handler, err := s.buildHTTPHandler(config)
+	if err != nil {
 		return err
 	}
-
-	// Wrap with auth middleware
-	var handler http.Handler = mux
-	handler = auth.AuthMiddleware(config.AuthStore, true)(handler)
-
-	// Apply request body size limit middleware to prevent memory exhaustion attacks
-	handler = MaxBytesMiddleware(apiconst.MaxRequestBodySize)(handler)
-
-	// Apply CORS middleware if an origin is configured (skip for same-origin deployments)
-	if config.CORSOrigin != "" {
-		handler = CORSMiddleware(config.CORSOrigin)(handler)
-	}
-
-	// Apply security headers middleware (outermost to ensure headers on all responses)
-	handler = SecurityHeadersMiddleware(config.HSTSEnabled)(handler)
 
 	// Configure server with timeouts to prevent slowloris DoS attacks
 	httpServer := &http.Server{
@@ -149,7 +119,10 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 		}
 		httpServer.TLSConfig = tlsConfig
 
-		serveErr = httpServer.ListenAndServeTLS(config.CertFile, config.KeyFile)
+		// Pass empty file names: given either, ServeTLS reloads the key
+		// pair into TLSConfig.Certificates and drops the chain that
+		// loadTLSConfig appended.
+		serveErr = httpServer.ListenAndServeTLS("", "")
 	} else {
 		serveErr = httpServer.ListenAndServe()
 	}
@@ -158,6 +131,63 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 		return nil
 	}
 	return serveErr
+}
+
+// buildHTTPHandler assembles the routes and middleware chain RunHTTP
+// serves.
+func (s *Server) buildHTTPHandler(config *HTTPConfig) (http.Handler, error) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(mcpEndpointPath, s.handleHTTPRequest)
+	mux.HandleFunc("/health", s.handleHealthCheck)
+
+	// Call custom handler setup if provided (allows main.go to add LLM proxy endpoints)
+	if config.SetupHandlers != nil {
+		if err := config.SetupHandlers(mux); err != nil {
+			return nil, fmt.Errorf("failed to setup custom handlers: %w", err)
+		}
+	}
+
+	// Validate CORS configuration before binding any listener so
+	// misconfigurations fail fast at startup rather than producing
+	// browsers that silently reject responses at runtime.
+	// Auth is enabled whenever AuthStore is non-nil: AuthMiddleware below
+	// is always constructed with enabled=true, so it authenticates every
+	// request (issuing Set-Cookie / reading Authorization headers)
+	// precisely when AuthStore != nil.
+	if err := validateCORSOrigin(config.CORSOrigin, config.AuthStore != nil); err != nil {
+		return nil, err
+	}
+
+	// Wrap with auth middleware
+	var handler http.Handler = mux
+	handler = auth.AuthMiddleware(config.AuthStore, true)(handler)
+
+	// Outside auth, so an invalid Origin gets 403 before credentials
+	// are examined.
+	handler = mcpOriginMiddleware(config.CORSOrigin)(handler)
+	if config.AuthStore != nil {
+		handler = sessionWriteGuard(config.CORSOrigin)(handler)
+	}
+
+	// Apply request body size limit middleware to prevent memory exhaustion attacks
+	handler = MaxBytesMiddleware(apiconst.MaxRequestBodySize)(handler)
+
+	// Apply CORS middleware if an origin is configured (skip for same-origin deployments)
+	if config.CORSOrigin != "" {
+		handler = CORSMiddleware(config.CORSOrigin)(handler)
+	}
+
+	// Apply security headers middleware (outermost to ensure headers on all responses)
+	handler = SecurityHeadersMiddleware(config.HSTSEnabled)(handler)
+
+	return handler, nil
+}
+
+// HTTPHandlerForTesting returns the handler chain RunHTTP would serve for
+// config, so that tests in other packages can drive it without a
+// listener.
+func (s *Server) HTTPHandlerForTesting(config *HTTPConfig) (http.Handler, error) {
+	return s.buildHTTPHandler(config)
 }
 
 // loadTLSConfig loads TLS certificates and creates a TLS configuration
@@ -170,7 +200,11 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
+		// CurvePreferences is left nil on purpose: Go 1.24 and later then
+		// offer the hybrid post-quantum X25519MLKEM768 key exchange first.
+		// Do not pin a curve list here: it would replace Go's default and
+		// any post-quantum key exchanges later releases add to it.
 	}
 
 	// Load certificate chain if provided
@@ -179,28 +213,77 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read certificate chain: %w", err)
 		}
-
-		// Parse PEM-encoded chain and append DER blocks to certificate
-		for {
-			block, rest := pem.Decode(chainData)
-			if block == nil {
-				break
-			}
-			cert.Certificate = append(cert.Certificate, block.Bytes)
-			chainData = rest
+		chain, err := parseCertificateChain(chainData, cert.Certificate)
+		if err != nil {
+			return nil, fmt.Errorf("invalid certificate chain %s: %w",
+				config.ChainFile, err)
 		}
+		cert.Certificate = append(cert.Certificate, chain...)
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	return tlsConfig, nil
 }
 
+// parseCertificateChain returns the DER bytes of each CERTIFICATE block
+// in a PEM chain file, in order, for the server to send after the
+// certificates loaded from cert_file. Every block is sent to
+// unauthenticated clients, so other block types, such as a private key
+// in a combined PEM file, are skipped, as is a certificate already in
+// loaded (those from cert_file) or earlier in the chain file. A
+// CERTIFICATE block that does not decode or parse, or a file with no
+// CERTIFICATE blocks, is an error.
+func parseCertificateChain(data []byte, loaded [][]byte) ([][]byte, error) {
+	// pem.Decode silently skips an envelope it cannot decode, so count
+	// the envelopes to catch one that would otherwise go missing.
+	envelopes := bytes.Count(data, []byte("-----BEGIN CERTIFICATE-----"))
+	var chain [][]byte
+	found := 0
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		found++
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("failed to parse certificate: %w", err)
+		}
+		if containsCertificate(loaded, block.Bytes) ||
+			containsCertificate(chain, block.Bytes) {
+			continue
+		}
+		chain = append(chain, block.Bytes)
+	}
+	if found != envelopes {
+		return nil, errors.New("failed to decode a PEM CERTIFICATE block")
+	}
+	if found == 0 {
+		return nil, errors.New("no PEM CERTIFICATE blocks found")
+	}
+	return chain, nil
+}
+
+// containsCertificate reports whether certs holds the DER bytes der.
+func containsCertificate(certs [][]byte, der []byte) bool {
+	for _, c := range certs {
+		if bytes.Equal(c, der) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleHTTPRequest handles HTTP requests and translates them to JSON-RPC
 func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
 
-	// Only accept POST requests
+	// Only accept POST requests; there is no SSE stream for a GET to open
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -243,11 +326,44 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Parse JSON-RPC request
-	var req JSONRPCRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	// JSON-RPC batching was removed in protocol 2025-06-18.
+	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
+		writeHTTPError(w, http.StatusBadRequest, nil, -32600, "Invalid Request",
+			"JSON-RPC batches are not supported")
+		return
+	}
+
+	// Parse the JSON-RPC message. Result and Error are only present when
+	// the client is answering a server-initiated request.
+	var msg struct {
+		JSONRPCRequest
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &msg); err != nil {
 		sendHTTPError(w, nil, -32700, "Parse error", err.Error())
 		return
+	}
+	req := msg.JSONRPCRequest
+	isClientResponse := req.Method == "" && (msg.Result != nil || msg.Error != nil)
+
+	// The header is sent only after initialize, so initialize itself is
+	// never refused over it.
+	protocolVersion := defaultHTTPProtocolVersion
+	if req.Method != "initialize" {
+		var ok bool
+		protocolVersion, ok = requestProtocolVersion(r.Header)
+		if !ok {
+			// Code -32600, not the 2026-07-28 UnsupportedProtocolVersionError
+			// (-32022): a dual-era client falls back to initialize only
+			// when the 400 carries no error it recognizes as modern.
+			writeHTTPError(w, http.StatusBadRequest, req.ID, -32600,
+				"Unsupported protocol version", map[string]any{
+					"supported": mcp.SupportedProtocolVersions(),
+					"requested": protocolVersion,
+				})
+			return
+		}
 	}
 
 	// Trace incoming request
@@ -261,7 +377,7 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Debug logging: log incoming request
 	if s.debug {
-		fmt.Fprintf(os.Stderr, "[DEBUG] Incoming request: method=%s id=%v ip=%s\n", req.Method, req.ID, ipAddress)
+		fmt.Fprintf(os.Stderr, "[DEBUG] Incoming request: method=%s id=%v ip=%s protocol=%s\n", req.Method, req.ID, ipAddress, protocolVersion)
 		if req.Params != nil {
 			if paramsJSON, err := json.Marshal(req.Params); err == nil {
 				fmt.Fprintf(os.Stderr, "[DEBUG] Request params: %s\n", string(paramsJSON))
@@ -271,6 +387,20 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Store request ID in context for use by tool/resource handlers
 	ctx = context.WithValue(ctx, requestIDContextKey, requestID)
+
+	// Streamable HTTP requires 202 Accepted with no body for an accepted
+	// notification or client response; a notification is still handled
+	// for its side effects, as on stdio.
+	if isClientResponse || req.ID == nil {
+		if !isClientResponse {
+			s.handleRequestHTTP(ctx, req)
+		}
+		if tracing.IsEnabled() {
+			tracing.LogHTTPResponse(sessionID, tokenHash, requestID, r.Method, "/mcp/v1 "+req.Method, http.StatusAccepted, nil, time.Since(startTime))
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 
 	// Handle the request and capture the response (pass context with IP address)
 	response := s.handleRequestHTTP(ctx, req)
@@ -318,11 +448,11 @@ func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSON
 			Result:  json.RawMessage(`{}`),
 		}
 	case "tools/list":
-		return s.handleToolsListHTTP(req)
+		return s.handleToolsListHTTP(ctx, req)
 	case "tools/call":
 		return s.handleToolCallHTTP(ctx, req)
 	case "resources/list":
-		return s.handleResourcesListHTTP(req)
+		return s.handleResourcesListHTTP(ctx, req)
 	case "resources/read":
 		return s.handleResourceReadHTTP(ctx, req)
 	case "prompts/list":
@@ -337,39 +467,24 @@ func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSON
 // HTTP-specific handlers that return responses instead of sending them
 
 func (s *Server) handleInitializeHTTP(req JSONRPCRequest) JSONRPCResponse {
-	capabilities := map[string]any{
-		"tools": map[string]any{},
+	paramsJSON, err := json.Marshal(req.Params)
+	if err != nil {
+		return createErrorResponse(req.ID, -32602, "Invalid params", err.Error())
 	}
-
-	// Add resources capability if resource provider is set
-	if s.resources != nil {
-		capabilities["resources"] = map[string]any{}
-	}
-
-	// Add prompts capability if prompt provider is set
-	if s.prompts != nil {
-		capabilities["prompts"] = map[string]any{}
-	}
-
-	result := InitializeResult{
-		ProtocolVersion: ProtocolVersion,
-		Capabilities:    capabilities,
-		ServerInfo: Implementation{
-			Name:    ServerName,
-			Version: ServerVersion,
-		},
+	var params InitializeParams
+	if err := json.Unmarshal(paramsJSON, &params); err != nil {
+		return createErrorResponse(req.ID, -32602, "Invalid params", err.Error())
 	}
 
 	return JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
-		Result:  result,
+		Result:  s.initializeResult(params.ProtocolVersion),
 	}
 }
 
-func (s *Server) handleToolsListHTTP(req JSONRPCRequest) JSONRPCResponse {
-	tools := s.tools.List()
-	result := ToolsListResult{Tools: tools}
+func (s *Server) handleToolsListHTTP(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
+	result := ToolsListResult{Tools: s.listTools(ctx)}
 
 	return JSONRPCResponse{
 		JSONRPC: "2.0",
@@ -404,12 +519,12 @@ func (s *Server) handleToolCallHTTP(ctx context.Context, req JSONRPCRequest) JSO
 	}
 }
 
-func (s *Server) handleResourcesListHTTP(req JSONRPCRequest) JSONRPCResponse {
+func (s *Server) handleResourcesListHTTP(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
 	if s.resources == nil {
 		return createErrorResponse(req.ID, -32603, "Resources not available", nil)
 	}
 
-	resources := s.resources.List()
+	resources := s.listResources(ctx)
 	result := ResourcesListResult{Resources: resources}
 
 	return JSONRPCResponse{
@@ -580,7 +695,7 @@ func CORSMiddleware(allowedOrigin string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			// Expose the pagination total so cross-origin browser clients
 			// can read it; response headers other than the CORS-safelisted

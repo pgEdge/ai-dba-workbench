@@ -65,6 +65,10 @@ var (
 	integration     *integrationFixture
 	integrationOnce sync.Once
 	integrationSkip string
+
+	// productionFailedConnectFloor is defaultFailedConnectFloor as the
+	// package sets it, saved by TestMain before it lowers the default.
+	productionFailedConnectFloor time.Duration
 )
 
 // TestMain ensures the integration fixture's database is dropped
@@ -74,6 +78,15 @@ var (
 // orphan DBs would inflate per-test work and eventually exhaust
 // PostgreSQL's max_connections limit.
 func TestMain(m *testing.M) {
+	// Store a failed connect at once rather than hold it for the
+	// failed-connect floor, so that tests exercising one do not each
+	// wait eleven seconds; TestFailedConnectDelay checks the hold, and
+	// productionFailedConnectFloor keeps the floor a scheduler gets
+	// before the default is lowered.
+	production := NewProbeScheduler(nil, nil, testConfig{monitoredMaxWait: 1}, "")
+	productionFailedConnectFloor = production.failedConnectFloor
+	production.cancel()
+	defaultFailedConnectFloor = 0
 	code := m.Run()
 	teardownIntegration()
 	os.Exit(code)
@@ -626,7 +639,7 @@ func TestSchedulerExecuteProbeForServerWide(t *testing.T) {
 	probe := probes.NewPgConnectivityProbe(cfg)
 
 	mc := makeMonitoredConn(f)
-	metrics, connErr, msg, _ := ps.executeProbeForServerWide(context.Background(), probe, mc)
+	metrics, connErr, msg, _, _ := ps.executeProbeForServerWide(context.Background(), probe, mc)
 	if connErr {
 		t.Errorf("unexpected connection error: %s", msg)
 	}
@@ -649,7 +662,7 @@ func TestSchedulerExecuteProbeForServerWide_CtxCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	mc := makeMonitoredConn(f)
-	metrics, connErr, _, _ := ps.executeProbeForServerWide(ctx, probe, mc)
+	metrics, connErr, _, _, _ := ps.executeProbeForServerWide(ctx, probe, mc)
 	if connErr {
 		t.Error("canceled context should not register as connection error")
 	}
@@ -682,12 +695,12 @@ func TestSchedulerExecuteProbeForServerWide_ConnectionFailure(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, connErr, msg, _ := ps.executeProbeForServerWide(ctx, probe, bad)
+	_, connErr, msg, _, _ := ps.executeProbeForServerWide(ctx, probe, bad)
 	if !connErr {
 		t.Error("expected connection error for unreachable host")
 	}
-	if !strings.Contains(msg, "connection error") {
-		t.Errorf("unexpected error message: %s", msg)
+	if msg != database.StoredConnectionError {
+		t.Errorf("error message: got %q, want %q", msg, database.StoredConnectionError)
 	}
 }
 
@@ -709,7 +722,7 @@ func TestSchedulerExecuteProbeForAllDatabases(t *testing.T) {
 	// pg_stat_statements may fail because the extension isn't installed
 	// — that's fine. We're exercising the multi-database loop and
 	// ensuring no panic.
-	metrics, dbs, connErr, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
+	metrics, dbs, connErr, _, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
 	if connErr {
 		t.Errorf("unexpected connection error during multi-database probe")
 	}
@@ -744,7 +757,7 @@ func TestSchedulerExecuteProbeForAllDatabases_HappyPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	metrics, dbs, connErr, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
+	metrics, dbs, connErr, _, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
 	if connErr {
 		t.Errorf("unexpected connection error")
 	}
@@ -768,7 +781,7 @@ func TestSchedulerExecuteProbeForAllDatabases_PreCanceled(t *testing.T) {
 	mc := makeMonitoredConn(f)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, connErr, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
+	_, _, connErr, _, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
 	if connErr {
 		t.Error("canceled-ctx pre-check should return no connection error")
 	}
@@ -798,7 +811,7 @@ func TestSchedulerExecuteProbeForAllDatabases_ConnectionFailure(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _, connErr, msg, _ := ps.executeProbeForAllDatabases(ctx, probe, bad)
+	_, _, connErr, msg, _, _ := ps.executeProbeForAllDatabases(ctx, probe, bad)
 	if !connErr {
 		t.Error("expected connection error")
 	}
@@ -820,9 +833,9 @@ func TestSchedulerStoreMetrics(t *testing.T) {
 	metrics := []map[string]any{
 		{"response_time_ms": 1.5},
 	}
-	got := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics)
-	if got != 1 {
-		t.Errorf("storeMetrics = %d, want 1", got)
+	got, err := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics)
+	if got != 1 || err != nil {
+		t.Errorf("storeMetrics = %d, %v, want 1, nil", got, err)
 	}
 }
 
@@ -857,8 +870,8 @@ func TestSchedulerStoreMetrics_DatastoreClosed(t *testing.T) {
 	}
 	probe := probes.NewPgConnectivityProbe(cfg)
 	metrics := []map[string]any{{"response_time_ms": 1.0}}
-	if got := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics); got != 0 {
-		t.Errorf("storeMetrics with closed pool = %d, want 0", got)
+	if got, err := ps.storeMetrics(context.Background(), probe, f.connID, time.Now(), metrics); got != 0 || err == nil {
+		t.Errorf("storeMetrics with closed pool = %d, %v, want 0 and an error", got, err)
 	}
 }
 
@@ -1252,7 +1265,7 @@ func TestSchedulerExecuteProbeForAllDatabases_CancelMidLoop(t *testing.T) {
 	probe := &cancelAfterFirst{cancel: cancel, dbScoped: true, probeName: "cancel-mid-loop"}
 
 	mc := makeMonitoredConn(f)
-	_, _, _, _, _ = ps.executeProbeForAllDatabases(ctx, probe, mc)
+	_, _, _, _, _, _ = ps.executeProbeForAllDatabases(ctx, probe, mc)
 	if probe.called == 0 {
 		t.Error("expected probe.Execute to be called at least once")
 	}
@@ -1270,7 +1283,7 @@ func TestSchedulerExecuteProbeForAllDatabases_ExecuteFails(t *testing.T) {
 	mc := makeMonitoredConn(f)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	metrics, dbs, connErr, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
+	metrics, dbs, connErr, _, _, _ := ps.executeProbeForAllDatabases(ctx, probe, mc)
 	if connErr {
 		t.Errorf("unexpected connection error")
 	}
@@ -1385,9 +1398,9 @@ func TestSchedulerStoreMetrics_StoreFailure(t *testing.T) {
 	// connection_id 999_999 doesn't exist; the FK constraint will
 	// reject the insert and storeMetrics should report 0.
 	metrics := []map[string]any{{"response_time_ms": 1.0}}
-	got := ps.storeMetrics(context.Background(), probe, 999_999, time.Now(), metrics)
-	if got != 0 {
-		t.Errorf("storeMetrics with bad connection_id = %d, want 0", got)
+	got, err := ps.storeMetrics(context.Background(), probe, 999_999, time.Now(), metrics)
+	if got != 0 || err == nil {
+		t.Errorf("storeMetrics with bad connection_id = %d, %v, want 0 and an error", got, err)
 	}
 }
 
@@ -1403,7 +1416,7 @@ func TestSchedulerExecuteProbeForServerWide_ExecuteCanceled(t *testing.T) {
 	probe := &cancelOnExecute{cancel: cancel, dbScoped: false, probeName: "cancel-on-exec"}
 
 	mc := makeMonitoredConn(f)
-	_, _, _, _ = ps.executeProbeForServerWide(ctx, probe, mc)
+	_, _, _, _, _ = ps.executeProbeForServerWide(ctx, probe, mc)
 }
 
 // TestSchedulerExecuteProbeForServerWide_ExecuteFails exercises the
@@ -1417,7 +1430,7 @@ func TestSchedulerExecuteProbeForServerWide_ExecuteFails(t *testing.T) {
 	mc := makeMonitoredConn(f)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	metrics, connErr, _, _ := ps.executeProbeForServerWide(ctx, probe, mc)
+	metrics, connErr, _, _, _ := ps.executeProbeForServerWide(ctx, probe, mc)
 	if connErr {
 		t.Error("Execute failure should not register as connection error")
 	}

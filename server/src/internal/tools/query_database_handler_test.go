@@ -318,3 +318,207 @@ func TestQueryDatabase_RefusesMultipleStatementsIntegration(t *testing.T) {
 		}
 	}
 }
+
+// TestQueryDatabase_ResultSizeIntegration checks that a wide result is
+// cut to the value cap and the result budget, and that the summary line
+// says so and names the next page, while a single-column query reads a
+// long value whole.
+func TestQueryDatabase_ResultSizeIntegration(t *testing.T) {
+	client, connStr := newQueryDatabaseTestClient(t, true)
+
+	ctx := context.Background()
+	setup, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer setup.Close()
+	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS qd_wide_rows",
+		"CREATE TABLE qd_wide_rows AS SELECT g AS id, repeat('w', 1000) AS body, " +
+			"md5(g::text) AS tag FROM generate_series(1, 150) g",
+	} {
+		if _, err := setup.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	defer func() {
+		if _, err := setup.Exec(context.Background(), "DROP TABLE qd_wide_rows"); err != nil {
+			t.Logf("drop wide table: %v", err)
+		}
+	}()
+
+	tests := []struct {
+		name     string
+		args     map[string]any
+		wantHead string
+		want     []string
+		deny     []string
+		maxChars int
+	}{
+		{
+			name: "default call stops at the budget",
+			args: map[string]any{"query": "SELECT * FROM qd_wide_rows ORDER BY id"},
+			wantHead: "Result: rows 1-76; more rows exist (output stopped at 20000 characters; " +
+				"select fewer columns to fit more rows). Next page: offset=76.",
+			want:     []string{"76 values longer than 200 characters were truncated", "…[truncated, 1000 chars]"},
+			maxChars: 22000,
+		},
+		{
+			name:     "narrow call is complete",
+			args:     map[string]any{"query": "SELECT id, tag FROM qd_wide_rows WHERE id <= 5 ORDER BY id"},
+			wantHead: "Result: rows 1-5; no more rows.",
+			deny:     []string{"truncated", "more rows exist"},
+		},
+		{
+			name:     "row cap without the budget",
+			args:     map[string]any{"query": "SELECT id FROM qd_wide_rows ORDER BY id", "limit": 10, "offset": 20},
+			wantHead: "Result: rows 21-30; more rows exist. Next page: offset=30.",
+			want:     []string{"Results:\nid\n21\n"},
+		},
+		{
+			name:     "single column reads a long value whole",
+			args:     map[string]any{"query": "SELECT body FROM qd_wide_rows WHERE id = 1"},
+			wantHead: "Result: row 1; no more rows.",
+			want:     []string{"\n" + strings.Repeat("w", 1000)},
+			deny:     []string{"truncated"},
+		},
+		{
+			name:     "own offset is not renumbered",
+			args:     map[string]any{"query": "SELECT id FROM qd_wide_rows ORDER BY id OFFSET 5", "limit": 3, "offset": 50},
+			wantHead: "Result: rows 1-3; more rows exist. The query sets its own OFFSET; change it to page.",
+			want:     []string{"Results:\nid\n6\n7\n8"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, text := runQueryDatabase(t, client, tt.args)
+			if resp.IsError {
+				t.Fatalf("unexpected error: %q", text)
+			}
+			lines := strings.SplitN(text, "\n", 3)
+			if len(lines) < 2 || !strings.HasPrefix(lines[0], "Database: ") ||
+				!strings.HasPrefix(lines[1], tt.wantHead) {
+				t.Fatalf("summary line = %q, want prefix %q", lines[1], tt.wantHead)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("result lacks %q", w)
+				}
+			}
+			for _, d := range tt.deny {
+				if strings.Contains(text, d) {
+					t.Errorf("result contains %q", d)
+				}
+			}
+			if tt.maxChars > 0 && len([]rune(text)) > tt.maxChars {
+				t.Errorf("result is %d characters, want at most %d", len([]rune(text)), tt.maxChars)
+			}
+		})
+	}
+}
+
+// TestQueryDatabase_ShowIntegration checks that SHOW, which is a syntax
+// error with a LIMIT, runs and is paged on the rows it returns, while a
+// SELECT is still paged by the LIMIT and OFFSET added to its SQL.
+func TestQueryDatabase_ShowIntegration(t *testing.T) {
+	client, _ := newQueryDatabaseTestClient(t, true)
+
+	// showAllName returns the setting name on result row n (from 1) of
+	// SHOW ALL, read from a page that starts there.
+	showAllName := func(t *testing.T, n int) string {
+		t.Helper()
+		resp, text := runQueryDatabase(t, client, map[string]any{
+			"query": "SHOW ALL", "limit": 1, "offset": n - 1,
+		})
+		if resp.IsError {
+			t.Fatalf("SHOW ALL offset %d: %q", n-1, text)
+		}
+		_, rows, ok := strings.Cut(text, "Results:\nname\tsetting\tdescription\n")
+		if !ok {
+			t.Fatalf("SHOW ALL offset %d lacks the header: %q", n-1, text)
+		}
+		name, _, _ := strings.Cut(rows, "\t")
+		return name
+	}
+
+	tests := []struct {
+		name     string
+		args     map[string]any
+		wantHead string
+		want     []string
+	}{
+		{
+			name:     "show a setting",
+			args:     map[string]any{"query": "SHOW work_mem"},
+			wantHead: "Result: row 1; no more rows.",
+			want:     []string{"SQL Query:\nSHOW work_mem\n", "Results:\nwork_mem\n"},
+		},
+		{
+			name:     "show a setting after a comment and with a semicolon",
+			args:     map[string]any{"query": "-- memory\nSHOW work_mem;"},
+			wantHead: "Result: row 1; no more rows.",
+			want:     []string{"Results:\nwork_mem\n"},
+		},
+		{
+			name:     "show all first page",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5},
+			wantHead: "Result: rows 1-5; more rows exist. Next page: offset=5.",
+			want:     []string{"Results:\nname\tsetting\tdescription\n"},
+		},
+		{
+			name:     "show all second page",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5, "offset": 5},
+			wantHead: "Result: rows 6-10; more rows exist. Next page: offset=10.",
+		},
+		{
+			name:     "show all past the end",
+			args:     map[string]any{"query": "SHOW ALL", "limit": 5, "offset": 100000},
+			wantHead: "Result: 0 rows.",
+		},
+		{
+			name:     "select still paged in SQL",
+			args:     map[string]any{"query": "SELECT g FROM generate_series(1, 20) g", "limit": 5, "offset": 5},
+			wantHead: "Result: rows 6-10; more rows exist. Next page: offset=10.",
+			want:     []string{"SQL Query:\nSELECT g FROM generate_series(1, 20) g\nLIMIT 6\nOFFSET 5\n", "Results:\ng\n6\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, text := runQueryDatabase(t, client, tt.args)
+			if resp.IsError {
+				t.Fatalf("unexpected error: %q", text)
+			}
+			lines := strings.SplitN(text, "\n", 3)
+			if len(lines) < 2 || !strings.HasPrefix(lines[1], tt.wantHead) {
+				t.Fatalf("result = %q, want summary prefix %q", text, tt.wantHead)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("result lacks %q: %q", w, text)
+				}
+			}
+			if q := tt.args["query"].(string); isShowStatement(q) && strings.Contains(text, "LIMIT") {
+				t.Errorf("a LIMIT was added to %q: %q", q, text)
+			}
+		})
+	}
+
+	t.Run("show all pages line up", func(t *testing.T) {
+		resp, text := runQueryDatabase(t, client, map[string]any{"query": "SHOW ALL", "limit": 6})
+		if resp.IsError {
+			t.Fatalf("unexpected error: %q", text)
+		}
+		_, rows, _ := strings.Cut(text, "Results:\nname\tsetting\tdescription\n")
+		lines := strings.Split(rows, "\n")
+		if len(lines) < 6 {
+			t.Fatalf("want 6 rows, got %q", rows)
+		}
+		sixth, _, _ := strings.Cut(lines[5], "\t")
+		if got := showAllName(t, 6); got != sixth {
+			t.Errorf("row 6 read at offset 5 = %q, want %q", got, sixth)
+		}
+		if first := showAllName(t, 1); first == sixth {
+			t.Errorf("offset did not move the page: both rows are %q", first)
+		}
+	})
+}

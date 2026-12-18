@@ -66,7 +66,7 @@ func TestContextAwareRegistry_List(t *testing.T) {
 		}
 
 		registry := NewContextAwareRegistry(cm, cfg, nil, nil)
-		resources := registry.List()
+		resources := registry.all()
 
 		// Should have built-in resource
 		if len(resources) < 1 {
@@ -93,7 +93,7 @@ func TestContextAwareRegistry_List(t *testing.T) {
 		}
 
 		registry := NewContextAwareRegistry(cm, cfg, nil, nil)
-		resources := registry.List()
+		resources := registry.all()
 
 		// Should not have system info
 		found := make(map[string]bool)
@@ -312,7 +312,7 @@ func TestContextAwareRegistry_DefaultNilConfig(t *testing.T) {
 	}
 
 	registry := NewContextAwareRegistry(cm, cfg, nil, nil)
-	resources := registry.List()
+	resources := registry.all()
 
 	// Should have built-in resource since nil defaults to enabled
 	if len(resources) < 1 {

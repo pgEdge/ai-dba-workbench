@@ -47,6 +47,12 @@ func formatGoFloat(v any) string {
 // FormatValue converts a value to a TSV-safe string.
 // Handles NULLs, special characters, and complex types.
 func FormatValue(v any) string {
+	return Escape(RawValue(v))
+}
+
+// RawValue converts a value to text as FormatValue does, without
+// escaping, so a caller can measure or cut the value before escaping.
+func RawValue(v any) string {
 	if v == nil {
 		return "" // NULL represented as empty string
 	}
@@ -155,13 +161,15 @@ func FormatValue(v any) string {
 		s = fmt.Sprintf("%v", val)
 	}
 
-	// Escape special characters that would break TSV parsing
-	// Replace tabs with \t and newlines with \n (literal backslash sequences)
+	return s
+}
+
+// Escape replaces tabs, newlines and carriage returns with the literal
+// sequences \t, \n and \r, which would otherwise break TSV parsing.
+func Escape(s string) string {
 	s = strings.ReplaceAll(s, "\t", "\\t")
 	s = strings.ReplaceAll(s, "\n", "\\n")
-	s = strings.ReplaceAll(s, "\r", "\\r")
-
-	return s
+	return strings.ReplaceAll(s, "\r", "\\r")
 }
 
 // FormatResults converts query results to TSV format.

@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/pkg/logger"
@@ -166,7 +168,7 @@ func (p *PgServerInfoProbe) hasDataChanged(ctx context.Context, datastoreConn *p
 	}
 
 	// Get the most recent stored data for this connection
-	query := `
+	query := sqlmarker.Tag(`
         SELECT server_version, server_version_num, system_identifier,
                cluster_name, data_directory,
                max_connections, max_wal_senders, max_replication_slots,
@@ -175,7 +177,7 @@ func (p *PgServerInfoProbe) hasDataChanged(ctx context.Context, datastoreConn *p
         WHERE connection_id = $1
         ORDER BY collected_at DESC
         LIMIT 1
-    `
+    `)
 
 	row := datastoreConn.QueryRow(ctx, query, connectionID)
 

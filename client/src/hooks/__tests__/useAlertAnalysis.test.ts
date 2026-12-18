@@ -15,6 +15,7 @@ import {
     clearAlertAnalysisCache,
     type AlertInput,
 } from '../useAlertAnalysis';
+import { DIAGNOSIS_GUIDANCE } from '../../utils/analysisPrompts';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -71,14 +72,17 @@ vi.mock('../../utils/mcpTools', () => ({
     getKnowledgebaseTool: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('../../utils/analysisTools', () => ({
-    ALERT_ANALYSIS_TOOLS: [],
-}));
 
 const mockRunAgenticLoop = vi.fn();
 
 vi.mock('../../utils/agenticLoop', () => ({
     runAgenticLoop: (...args: unknown[]) => mockRunAgenticLoop(...args),
+}));
+
+const mockCreateSqlValidator = vi.fn();
+
+vi.mock('../../utils/sqlValidation', () => ({
+    createSqlValidator: (...args: unknown[]) => mockCreateSqlValidator(...args),
 }));
 
 vi.mock('../../utils/timelineEvents', () => ({
@@ -120,7 +124,7 @@ describe('useAlertAnalysis', () => {
         mockLoading = false;
         mockError = null;
         clearAlertAnalysisCache();
-        mockRunAgenticLoop.mockResolvedValue('Analysis complete.');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis complete.', complete: true });
         mockApiGet.mockResolvedValue({});
         mockApiPut.mockResolvedValue({});
     });
@@ -171,10 +175,13 @@ describe('useAlertAnalysis', () => {
         expect(callArgs.messages[0].role).toBe('user');
         expect(callArgs.messages[0].content).toContain('High CPU Usage');
         expect(callArgs.systemPrompt).toContain('PostgreSQL database expert');
+        // Issue #959: the alert analysis blamed a missing index on pool
+        // exhaustion; it must check query statistics first.
+        expect(callArgs.systemPrompt).toContain(DIAGNOSIS_GUIDANCE);
     });
 
     it('analyze sets analysis result on success', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('The alert analysis result.');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'The alert analysis result.', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -186,7 +193,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze saves result to server when alert has id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis text');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis text', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
         const alert = makeAlertInput({ id: 42, metricValue: 90 });
@@ -206,7 +213,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze does not save to server when alert has no id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis text');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis text', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
         const alert = makeAlertInput({ id: undefined });
@@ -232,7 +239,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('analyze sets loading to false in finally block', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Result');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Result', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -264,7 +271,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('does not use server cache when metric value differs by more than 10%', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Fresh analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Fresh analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -284,7 +291,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('uses client-side cache on second call with same alert id', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('First analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'First analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -309,8 +316,29 @@ describe('useAlertAnalysis', () => {
         expect(mockSetAnalysis).toHaveBeenLastCalledWith('First analysis');
     });
 
+    it('shows but does not cache or save a cut-off analysis', async () => {
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Partial', complete: false });
+
+        const { result } = renderHook(() => useAlertAnalysis());
+        const alert = makeAlertInput({ id: 250, metricValue: 50 });
+
+        await act(async () => {
+            await result.current.analyze(alert);
+        });
+
+        expect(mockSetAnalysis).toHaveBeenCalledWith('Partial');
+        expect(mockApiPut).not.toHaveBeenCalled();
+
+        // Trying again runs a new analysis rather than reusing the cut-off one.
+        await act(async () => {
+            await result.current.analyze(alert);
+        });
+
+        expect(mockRunAgenticLoop).toHaveBeenCalledTimes(2);
+    });
+
     it('clearAlertAnalysisCache clears the client cache', async () => {
-        mockRunAgenticLoop.mockResolvedValue('Analysis');
+        mockRunAgenticLoop.mockResolvedValue({ text: 'Analysis', complete: true });
 
         const { result } = renderHook(() => useAlertAnalysis());
 
@@ -357,6 +385,7 @@ describe('useAlertAnalysis', () => {
             operator: '>=',
             thresholdValue: 90,
             connectionId: 5,
+            databaseName: 'ecommerce',
             triggeredAt: '2024-06-15T08:30:00Z',
         });
 
@@ -374,7 +403,7 @@ describe('useAlertAnalysis', () => {
         expect(userMessage).toContain('Metric: memory_usage');
         expect(userMessage).toContain('Current Value: 95');
         expect(userMessage).toContain('Threshold: >= 90');
-        expect(userMessage).toContain('Connection ID: 5');
+        expect(userMessage).toContain('Connection ID: 5\nDatabase: ecommerce\nTriggered At:');
         expect(userMessage).toContain('Triggered At: 2024-06-15T08:30:00Z');
     });
 
@@ -396,7 +425,81 @@ describe('useAlertAnalysis', () => {
 
         expect(userMessage).toContain('Description: N/A');
         expect(userMessage).toContain('Current Value: N/A');
+        expect(userMessage).not.toContain('Database:');
     });
+
+    it.each([
+        ['get_schema_info', { connection_id: 99 }, { connection_id: 7 }],
+        ['query_datastore', { source: 's', connection_ids: [99, 7] },
+            { source: 's', connection_ids: [7] }],
+    ])('pins %s tool calls to the alert connection', async (name, input, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(makeAlertInput({ connectionId: 7 }));
+        });
+
+        const { prepareToolInput, onlyOfferedTools } =
+            mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput(name, input)).toEqual(expected);
+        expect(onlyOfferedTools).toBe(true);
+    });
+
+    it.each([
+        ['ecommerce', { database_name: 'ecommerce', connection_id: 7 }],
+        [undefined, { connection_id: 7 }],
+    ])('pins database_name to alert database %s', async (databaseName, expected) => {
+        const { result } = renderHook(() => useAlertAnalysis());
+
+        await act(async () => {
+            await result.current.analyze(
+                makeAlertInput({ connectionId: 7, databaseName }));
+        });
+
+        const { prepareToolInput, systemPrompt } =
+            mockRunAgenticLoop.mock.calls[0][0];
+        expect(prepareToolInput('get_schema_info', { database_name: 'other' }))
+            .toEqual(expected);
+        expect(prepareToolInput('query_metrics',
+            { probe_name: 'p', database_name: 'other' }))
+            .toEqual({ probe_name: 'p', connection_id: 7 });
+        expect(systemPrompt).toContain(
+            'arguments a tool does not declare are removed');
+        expect(systemPrompt).toContain(
+            "database_name, where a tool takes one, is fixed to the alert's database");
+    });
+
+    it.each([['ecommerce'], [undefined]])(
+        'validates SQL against alert database %s',
+        async (databaseName) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(
+                    makeAlertInput({ connectionId: 7, databaseName }));
+            });
+
+            expect(mockCreateSqlValidator)
+                .toHaveBeenCalledWith(7, databaseName);
+        });
+
+    it.each([0, -1, 1.5, Number.NaN, null, undefined])(
+        'refuses to analyze an alert with connection id %s',
+        async (connectionId) => {
+            const { result } = renderHook(() => useAlertAnalysis());
+
+            await act(async () => {
+                await result.current.analyze(makeAlertInput({
+                    connectionId: connectionId as unknown as number,
+                }));
+            });
+
+            expect(mockRunAgenticLoop).not.toHaveBeenCalled();
+            expect(mockSetError).toHaveBeenCalledWith(
+                'This alert has no valid connection to analyze.');
+            expect(mockSetLoading).toHaveBeenLastCalledWith(false);
+        },
+    );
 
     it('fetches connection context', async () => {
         const { result } = renderHook(() => useAlertAnalysis());
@@ -409,7 +512,7 @@ describe('useAlertAnalysis', () => {
     });
 
     it('handles apiPut failure silently', async () => {
-        mockRunAgenticLoop.mockResolvedValueOnce('Analysis');
+        mockRunAgenticLoop.mockResolvedValueOnce({ text: 'Analysis', complete: true });
         mockApiPut.mockRejectedValueOnce(new Error('Save failed'));
 
         const { result } = renderHook(() => useAlertAnalysis());

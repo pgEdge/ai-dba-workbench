@@ -77,14 +77,18 @@ func TestIsSelectQuery(t *testing.T) {
 		{"block comment with whitespace then select",
 			"  /* comment */  SELECT 1", true},
 
+		// Refused by the guard itself, whatever the exec mode.
+		{"multi-statement starting with SELECT",
+			"SELECT 1; DROP TABLE foo", false},
+		{"writable CTE",
+			"WITH cte AS (DELETE FROM users RETURNING *) SELECT * FROM cte", false},
+		{"CTE then DELETE", "WITH x AS (SELECT 1) DELETE FROM users", false},
+		{"trailing semicolon", "SELECT 1;", true},
+
 		// Defense-in-depth: these are classified as SELECT/read but
 		// the read-only transaction prevents any actual writes.
-		{"multi-statement starting with SELECT",
-			"SELECT 1; DROP TABLE foo", true},
 		{"SELECT INTO blocked by read-only tx",
 			"SELECT * INTO new_table FROM users", true},
-		{"writable CTE blocked by read-only tx",
-			"WITH cte AS (DELETE FROM users RETURNING *) SELECT * FROM cte", true},
 		{"EXPLAIN ANALYZE write blocked by read-only tx",
 			"EXPLAIN ANALYZE DELETE FROM users", true},
 

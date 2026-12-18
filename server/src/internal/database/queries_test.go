@@ -1668,6 +1668,24 @@ func TestBuildIdentChangeQuery(t *testing.T) {
 	}
 }
 
+// TestIdentChangeQueriesCompareMappingsAsText checks that both ident
+// change queries compare the aggregated mappings as text, since on a
+// ColdFront datastore they come back as json, which has no equality
+// operator (issue #886).
+func TestIdentChangeQueriesCompareMappingsAsText(t *testing.T) {
+	for name, query := range map[string]string{
+		"events": buildIdentChangeQuery(""),
+		"count":  buildIdentChangeCountQuery(""),
+	} {
+		if !strings.Contains(query, "cur.mappings::text IS DISTINCT FROM prev.mappings::text") {
+			t.Errorf("%s query does not compare the mappings as text:\n%s", name, query)
+		}
+		if strings.Contains(query, "cur.mappings IS DISTINCT FROM") {
+			t.Errorf("%s query compares the raw mappings:\n%s", name, query)
+		}
+	}
+}
+
 func TestBuildRestartQuery(t *testing.T) {
 	query := buildRestartQuery("")
 
@@ -2507,7 +2525,8 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "secret",
 			databaseOverride: "",
-			wantContains:     []string{"postgres://user:secret@localhost:5432/mydb"},
+			wantContains:     []string{"postgres://user:secret@localhost:5432/mydb?passfile=%2Fdev%2Fnull"},
+			wantNotContains:  []string{"password="},
 		},
 		{
 			name: "no password",
@@ -2519,7 +2538,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"postgres://user@localhost:5432/mydb"},
+			wantContains:     []string{"postgres://user@localhost:5432/mydb?passfile=%2Fdev%2Fnull&password="},
 			wantNotContains:  []string{":@"},
 		},
 		{
@@ -2549,8 +2568,8 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"192.168.1.10:5432"},
-			wantNotContains:  []string{"db.example.com"},
+			wantContains:     []string{"@db.example.com:5432/", "hostaddr=192.168.1.10"},
+			wantNotContains:  []string{"192.168.1.10:5432"},
 		},
 		{
 			name: "with invalid hostaddr falls back to host",
@@ -2582,7 +2601,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"?sslmode=require"},
+			wantContains:     []string{"?passfile=%2Fdev%2Fnull&password=&sslcertmode=disable&sslmode=require"},
 		},
 		{
 			name: "without ssl mode",
@@ -2705,6 +2724,8 @@ func TestBuildConnectionString(t *testing.T) {
 				"sslcert=%2Fetc%2Fssl%2Fclient.crt",
 				"sslkey=%2Fetc%2Fssl%2Fclient.key",
 			},
+			// A connection naming its own pair keeps its certificate.
+			wantNotContains: []string{"sslcertmode"},
 		},
 		{
 			name: "sslrootcert path with space is URL encoded",
@@ -2747,8 +2768,8 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantContains:     []string{"sslmode=require"},
-			wantNotContains:  []string{"sslrootcert", "sslcert", "sslkey"},
+			wantContains:     []string{"sslmode=require", "sslcertmode=disable"},
+			wantNotContains:  []string{"sslrootcert", "sslcert=", "sslkey"},
 		},
 		{
 			name: "ssl cert fields valid but empty are not appended",
@@ -2763,7 +2784,7 @@ func TestBuildConnectionString(t *testing.T) {
 			},
 			password:         "",
 			databaseOverride: "",
-			wantNotContains:  []string{"sslrootcert", "sslcert", "sslkey"},
+			wantNotContains:  []string{"sslrootcert", "sslcert=", "sslkey"},
 		},
 	}
 

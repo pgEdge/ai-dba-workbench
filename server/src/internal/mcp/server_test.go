@@ -22,7 +22,7 @@ type mockToolProvider struct {
 	executeFunc func(ctx context.Context, name string, args map[string]any) (ToolResponse, error)
 }
 
-func (m *mockToolProvider) List() []Tool {
+func (m *mockToolProvider) ListForContext(context.Context) []Tool {
 	return m.tools
 }
 
@@ -38,7 +38,7 @@ type mockResourceProvider struct {
 	readFunc  func(ctx context.Context, uri string) (ResourceContent, error)
 }
 
-func (m *mockResourceProvider) List() []Resource {
+func (m *mockResourceProvider) ListForContext(context.Context) []Resource {
 	return m.resources
 }
 
@@ -151,7 +151,7 @@ func TestMockToolProvider(t *testing.T) {
 		},
 	}
 
-	tools := provider.List()
+	tools := provider.ListForContext(context.Background())
 	if len(tools) != 2 {
 		t.Errorf("expected 2 tools, got %d", len(tools))
 	}
@@ -189,7 +189,7 @@ func TestMockResourceProvider(t *testing.T) {
 		},
 	}
 
-	resources := provider.List()
+	resources := provider.ListForContext(context.Background())
 	if len(resources) != 1 {
 		t.Errorf("expected 1 resource, got %d", len(resources))
 	}

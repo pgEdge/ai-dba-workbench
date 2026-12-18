@@ -434,6 +434,13 @@ llm:
   # value of 0 or less selects the default.
   max_tokens: 4096
 
+  # Sampling temperature for tier 3 reasoning calls, from 0 to 2
+  # (at most 1 when reasoning_provider is anthropic). Set it to off
+  # to send no temperature, for models that reject one (for example,
+  # claude-sonnet-5).
+  # Default: 0.1
+  # temperature: 0.1
+
   #-------------------------------------------------------------------------
   # Ollama Settings (local LLM)
   #-------------------------------------------------------------------------

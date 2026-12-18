@@ -42,6 +42,7 @@ configuration file:
 - [Connection Security Properties](#connection-security-properties)
 - [Database Properties](#database-properties)
     - [Using the statement_timeout Property](#using-the-statement_timeout-property)
+    - [Using the query_timeout Property](#using-the-query_timeout-property)
     - [Using the pool_max_conns Property](#using-the-pool_max_conns-property)
 - [Embedding Properties](#embedding-properties)
 - [LLM Proxy Properties](#llm-proxy-properties)
@@ -74,11 +75,11 @@ and authentication rate limiting.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `address` | string | `:8080` | Listen address |
-| `tls.enabled` | bool | `false` | Enable TLS |
+| `tls.enabled` | bool | `false` | Enable TLS (TLS 1.3 only); see [Direct TLS on the Server](../../admin-guide/tls-and-reverse-proxy.md#direct-tls-on-the-server) |
 | `tls.cert_file` | string | | Certificate file |
 | `tls.key_file` | string | | Private key file |
-| `tls.chain_file` | string | | Certificate chain |
-| `trusted_proxies` | list | `[]` | Trusted proxy CIDRs; required behind a reverse proxy when OIDC login is enabled |
+| `tls.chain_file` | string | | PEM file of intermediate certificates, sent after `cert_file`; other PEM blocks are ignored |
+| `trusted_proxies` | list | `[]` | Trusted proxy CIDRs; required behind a reverse proxy, since without it all clients share one login rate-limit count |
 | `cors_origin` | string | `""` | Allowed CORS origin |
 | `hsts_enabled` | bool | `false` | Send the Strict-Transport-Security header |
 | `auth.max_failed_attempts_before_lockout` | int | `10` | Lock after N failures (`0` disables); restart required |
@@ -127,6 +128,17 @@ the `__Host-` name prefix, so a sibling subdomain that can set cookies can log
 users in as an attacker. Set `trusted_proxies` to the reverse proxy's address,
 or set `auth.oidc.allow_unprefixed_state_cookie` to `true` to accept the risk.
 
+The server treats the two loopback addresses as one proxy: when
+`trusted_proxies` contains `127.0.0.1` or `::1`, for example through
+`127.0.0.1/32`, `127.0.0.0/8` or `::1/128`, the server also trusts the other
+loopback address, and adds no other address. For a proxy on the same
+host, point `proxy_pass` at `127.0.0.1` rather than `localhost` and list the
+loopback address in `trusted_proxies`. Because the server trusts both
+loopback addresses together, the address family cannot separate a trusted
+proxy from another local forwarder, such as `ssh`, `socat` or a container port
+forwarder that relays remote clients over loopback; the server treats any
+process that reaches it over loopback as a trusted proxy.
+
 The server likewise refuses to start, whether or not federated login is
 enabled, when `auth.oidc.auth_params` names a parameter the Workbench sets
 itself, such as `state` or `redirect_uri`; the Single Sign-On guide lists those
@@ -159,6 +171,12 @@ authentication is enabled. Browsers disallow combining
 `Access-Control-Allow-Origin: *` with `Access-Control-Allow-Credentials: true`
 per the Fetch spec. Use an explicit origin, or leave the option empty for
 same-origin deployments.
+
+The `cors_origin` value is also the only browser origin the MCP endpoint
+(`/mcp/v1`) accepts. The server answers a request to that endpoint with
+`403 Forbidden` when the request carries any other `Origin` header, or any
+`Origin` header at all when `cors_origin` is empty. MCP clients that send no
+`Origin` header are unaffected.
 
 In the following example, the `http` section allows cross-origin requests from
 a dedicated workbench host:
@@ -215,15 +233,19 @@ table lists the ranges that the server treats as internal:
 An IPv4-mapped IPv6 address, such as `::ffff:10.0.0.1`, counts as the IPv4
 address that it carries. Neither `allow_internal_networks` nor `allowed_hosts`
 lets the server connect to an unspecified, link-local or cloud metadata
-address, although a connection that names one can still be saved; see
+address, and a save request that supplies such a `host` or `hostaddr` is
+refused; see
 [Checking Addresses at Connect Time](#checking-addresses-at-connect-time).
-That refusal also covers an address in `::/96`, `::ffff:0:0:0/96`,
-`64:ff9b::/96` or `2002::/16` that embeds an unspecified, link-local or cloud
-metadata IPv4 address. For an address in the local-use NAT64 prefix
-`64:ff9b:1::/48`, the server reads the IPv4 address at every RFC 6052 offset
-that a sub-prefix of the /48 can use (/48, /56, /64 and /96), and refuses the
-address if any reading is in `169.254.0.0/16` or is `100.100.100.200`. Zero,
-private and public readings pass this refusal, so an ordinary server such as
+The cloud metadata addresses are the link-local ranges together with
+`fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254`, `100.100.100.200` and the
+Azure WireServer address `168.63.129.16`. That refusal also covers an address
+in `::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96` or `2002::/16` that embeds an
+unspecified, link-local or cloud metadata IPv4 address. For an address in the
+local-use NAT64 prefix `64:ff9b:1::/48`, the server reads the IPv4 address at
+every RFC 6052 offset that a sub-prefix of the /48 can use (/48, /56, /64 and
+/96), and refuses the address if any reading is in `169.254.0.0/16` or is
+`100.100.100.200` or `168.63.129.16`. Zero, private and public readings pass
+this refusal, so an ordinary server such as
 `64:ff9b:1::c633:6407` still connects wherever `allow_internal_networks` or
 `allowed_hosts` permits it. Reading every offset occasionally refuses a
 legitimate destination: an IPv4 address of the form x.169.254.y behind a /48
@@ -264,7 +286,10 @@ an address that `allowed_hosts` covers can permit the whole host name,
 including the name's other addresses. Each time the server connects to a
 monitored database, the server resolves the host name again and checks each
 address on its own, so a host name that later resolves to a refused address
-cannot reach that address; this check defeats DNS rebinding.
+cannot reach that address; this check defeats DNS rebinding. When the
+connection has a `hostaddr`, the server connects to that address instead and
+checks only that address; the server still checks the syntax of the stored
+`host`, but does not resolve it.
 
 At connect time, the server checks each resolved address in the following
 order, and the first rule that matches decides:
@@ -282,13 +307,20 @@ order, and the first rule that matches decides:
    `true`, and permits any other address.
 
 An address that an `allowed_hosts` range covers permits only that address, and
-the server connects only to the permitted addresses. The save-time check does
-not apply the always-refused addresses first, so a connection to a link-local
-address can be saved under `allow_internal_networks` or an `allowed_hosts`
-entry but never connects. When no resolved address is permitted, the connection
-attempt fails with an error that says the host resolves only to addresses that
-connections are not permitted to. The server's own connection to the datastore
-is not checked.
+the server connects only to the permitted addresses. The save-time check also
+refuses the always-refused addresses first, whether a `host` or `hostaddr` that
+the request supplies is such an address or a supplied `host` name resolves to
+one; a name is refused when any of its addresses is always refused, even if the
+server could connect to another of them. An update checks a `host` or
+`hostaddr` only when it differs from the stored value, so a stored connection
+that names such an address can still be edited, including from the server
+dialog, which sends the host back on every save, and the connect-time checks
+decide whether it connects. A host name
+that `allowed_hosts` lists is not resolved at save time and meets this check
+only when the server connects. When no resolved address is permitted, the
+connection attempt fails with an error that says the host resolves only to
+addresses that connections are not permitted to. The server's own connection
+to the datastore is not checked.
 
 The collector applies a fixed check of its own when the collector connects;
 see
@@ -359,7 +391,8 @@ for the server's datastore.
 | `pool_max_conns` | int | `20` | Max pool connections |
 | `pool_min_conns` | int | `0` | Min pool connections |
 | `pool_max_conn_idle_time` | string | `30m` | Max idle time |
-| `statement_timeout` | string | `30s` | Server-side statement timeout |
+| `statement_timeout` | string | `30s`; see below | Server-side statement timeout |
+| `query_timeout` | string | | Least time per request for queries |
 
 The server applies the defaults above to any option that neither the
 `database` section nor a `-db-*` command-line flag sets; a flag overrides the
@@ -377,9 +410,15 @@ server-side timeout is what actually frees the connection.
 
 The default of `30s` matches the longest deadline the server grants an
 ordinary datastore query, so the timeout rejects nothing that would otherwise
-have completed. Deleting a connection is the exception: the deletion also
-removes the connection's alerts, history and other dependent rows, so the
-server runs it with a transaction-local timeout of four minutes that overrides
+have completed. When `query_timeout` is set, or the datastore stores metrics
+in pgEdge ColdFront, the server compares the statement timeout with the least
+request deadline: `query_timeout` when set, otherwise two minutes on
+ColdFront. An unset value defaults to the larger of `30s` and that deadline,
+and an explicit non-zero value shorter than that deadline is raised to it, with
+a warning in the server log at startup; a longer value, or `0`, is used as
+given. Deleting a connection is the exception: the deletion also removes the
+connection's alerts, history and other dependent rows, so the server runs it
+with a transaction-local timeout of four minutes that overrides
 `statement_timeout`.
 
 The value accepts any Go duration string, such as `45s` or `1m30s`. The server
@@ -387,6 +426,39 @@ sends the value to PostgreSQL in whole milliseconds and drops any fraction, so
 the smallest effective timeout is `1ms`; a shorter value such as `500us`
 becomes `0`. A value of `0` disables the timeout; disabling the timeout is not
 recommended, because a single runaway query can then starve the pool.
+
+### Using the query_timeout Property
+
+The `query_timeout` option sets the least time the server allows any API
+request for its datastore queries. On a standard datastore, a request that
+reads connections, clusters or alerts has 10 seconds, and a request that
+aggregates metrics or builds an estate snapshot or timeline has 30 seconds;
+when the request fails to finish in time, the server logs a
+`context deadline exceeded` error. A request whose own deadline is longer
+than `query_timeout` keeps its own deadline, so the option can only raise a
+deadline.
+
+When `query_timeout` is not set, the server uses each request's own deadline
+on a standard datastore, and at least two minutes on a datastore that stores
+metrics in pgEdge ColdFront, whose metrics views have no indexes and can take
+tens of seconds to answer the first query on a new connection. For more
+information, see
+[Storing Metrics in pgEdge ColdFront](../collector/coldfront-metrics.md).
+
+The value accepts a positive Go duration string of up to `4m`, such as `90s`
+or `3m`, which leaves time for the server to write the response within the
+HTTP server's five-minute write timeout. When `statement_timeout` is not set,
+the statement timeout becomes the larger of `30s` and `query_timeout`; an
+explicit non-zero `statement_timeout` shorter than `query_timeout` is raised
+to `query_timeout`.
+
+In the following example, the `query_timeout` option gives every datastore
+request at least 90 seconds:
+
+```yaml
+database:
+  query_timeout: "90s"
+```
 
 ### Using the pool_max_conns Property
 
@@ -494,7 +566,7 @@ database analysis. The following table describes the LLM proxy options:
 | `gemini_api_key_file` | string | | Gemini key path |
 | `ollama_url` | string | `http://localhost:11434` | Ollama URL |
 | `max_tokens` | int | `4096` | Max output tokens per response |
-| `temperature` | float | `0.7` | Sampling temperature; `0` is honored |
+| `temperature` | float | unset (provider default) | Sampling temperature; `0` is honored |
 | `max_iterations` | int | `50` | Max tool-call iterations |
 | `compact_tool_descriptions` | string | `auto` | Tool description mode |
 | `timeout_seconds` | int | `120` | LLM HTTP request timeout |
@@ -502,7 +574,7 @@ database analysis. The following table describes the LLM proxy options:
 | `openai_base_url` | string | `https://api.openai.com/v1` | OpenAI base URL |
 | `gemini_base_url` | string | `https://generativelanguage.googleapis.com` | Gemini base URL |
 | `reasoning_effort` | string | | Reasoning effort level |
-| `prompt_caching` | string | | Prompt caching mode |
+| `prompt_caching` | string | `auto` | Prompt caching mode |
 | `extra_body` | mapping | | Extra request body fields (OpenAI only) |
 | `custom_headers` | mapping | | Headers sent to every provider |
 | `custom_headers_files` | mapping | | Header names mapped to secret files |
@@ -516,12 +588,20 @@ database analysis. The following table describes the LLM proxy options:
 
 ### Using the `temperature` Property
 
+The server sends a sampling temperature only when the configuration file sets
+the `temperature` option; otherwise each request omits the parameter and the
+provider's default applies. The setting covers the chat proxy, the AI
+Overview, the server analysis and alert reasoning. An explicit `0` is sent
+as-is; a negative value is treated as unset.
+
 Some models accept only their own default temperature; these models include
-`claude-sonnet-5`, the default model, and OpenAI's GPT-6 models. When a model
-rejects the configured `temperature`, the server resends the request without
-the setting and omits the setting from later requests. The model's own default
-then applies, so the `temperature` option has no effect, and the server does
-not log the change.
+`claude-sonnet-5`, the default model, and OpenAI's GPT-6 models. With the
+Anthropic and OpenAI providers, when a model rejects a configured
+`temperature`, the server resends that request without it, so the model's own
+default applies and the option has no effect. The server does not keep the
+adjustment between requests, so every request pays for the rejected attempt,
+and the server does not log the change. Leave the option unset for these
+models.
 
 ### Using the `max_tokens` Property
 
@@ -642,14 +722,15 @@ budget.
 ### Using the `prompt_caching` Property
 
 The `prompt_caching` option accepts `auto` or `off`; an unset value means
-`off`. With `auto`, Anthropic caches the tool list, the system prompt, and the
+`auto`. With `auto`, Anthropic caches the tool list, the system prompt, and the
 conversation so far, so each step of an Ask Ellie tool loop reads the unchanged
 part of the prompt from the cache instead of paying the full input rate for the
 part again. OpenAI and Gemini cache prompts automatically, so the option makes
 no difference for those providers; Ollama ignores the option.
 
 Anthropic charges more than the normal input rate to write a prompt to the
-cache, so leave the option off when requests rarely repeat a prompt.
+cache, so set the option to `off` to disable caching when requests rarely
+repeat a prompt.
 
 ### Using the `extra_body` Property
 

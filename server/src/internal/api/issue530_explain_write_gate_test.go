@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 )
 
@@ -410,9 +411,16 @@ func TestIssue530_RunSimpleStatementsTransactionDiscipline(t *testing.T) {
 	boom := errors.New("control statement failed")
 
 	// failOn returns an executor that fails on the named statement and
-	// records the statements it saw.
+	// records the statements it saw. Every control statement must carry
+	// the Workbench marker so that Top Queries can hide it (issue #960);
+	// the marker is checked here and then removed, so the cases below
+	// read as plain SQL.
 	failOn := func(target string, seen *[]string) func(context.Context, string) error {
 		return func(_ context.Context, sql string) error {
+			if !strings.Contains(sql, sqlmarker.Comment) {
+				t.Errorf("control statement %q lacks %q", sql, sqlmarker.Comment)
+			}
+			sql = strings.Replace(sql, " "+sqlmarker.Comment, "", 1)
 			*seen = append(*seen, sql)
 			if sql == target {
 				return boom

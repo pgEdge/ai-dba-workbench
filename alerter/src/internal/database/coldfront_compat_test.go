@@ -323,9 +323,12 @@ func TestLSNDiffBytesSQLMatchesPgLSN(t *testing.T) {
 }
 
 // collectorMetricsDDL matches each CREATE TABLE for a metrics.* table in
-// the collector's schema source, and collectorMetricsAlter each later
-// ADD COLUMN on one.
+// the collector's schema source, collectorMetricsAlter each later
+// ADD COLUMN on one, and collectorProbeAvailabilityDDL the
+// probe_availability table the pg_settings TLS flags join (#950).
 var (
+	collectorProbeAvailabilityDDL = regexp.MustCompile(
+		`(?s)CREATE TABLE IF NOT EXISTS probe_availability \(.*?\);`)
 	collectorMetricsDDL = regexp.MustCompile(
 		`(?s)CREATE TABLE IF NOT EXISTS metrics\.\w+ \(.*?\) PARTITION BY RANGE \(collected_at\);`)
 	collectorMetricsAlter = regexp.MustCompile(
@@ -333,10 +336,10 @@ var (
 )
 
 // newColdFrontCompatPool connects to the integration-test database and
-// creates a connections table and every metrics.* table from the
-// collector's own DDL, so the alerter's queries plan against the columns
-// and types the collector really creates. The schema is dropped when the
-// test ends.
+// creates a connections table, then probe_availability and every
+// metrics.* table from the collector's own DDL, so the alerter's queries
+// plan against the columns and types the collector really creates. The
+// schema is dropped when the test ends.
 func newColdFrontCompatPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
@@ -361,8 +364,15 @@ func newColdFrontCompatPool(t *testing.T) *pgxpool.Pool {
 		t.Skipf("Test database ping failed: %v", err)
 	}
 
+	availability := collectorProbeAvailabilityDDL.FindString(string(source))
+	if availability == "" {
+		t.Fatalf("%s no longer creates probe_availability in the expected "+
+			"form; update collectorProbeAvailabilityDDL", collectorProbeSeedPath)
+	}
+
 	teardown := []string{
 		`DROP SCHEMA IF EXISTS metrics CASCADE`,
+		`DROP TABLE IF EXISTS probe_availability CASCADE`,
 		`DROP TABLE IF EXISTS connections CASCADE`,
 	}
 	stmts := append(append([]string{}, teardown...),
@@ -372,6 +382,7 @@ func newColdFrontCompatPool(t *testing.T) *pgxpool.Pool {
 		    cluster_id INTEGER,
 		    deleted_at TIMESTAMPTZ
 		)`,
+		availability,
 		`CREATE SCHEMA metrics`)
 	stmts = append(stmts, creates...)
 	stmts = append(stmts, collectorMetricsAlter.FindAllString(string(source), -1)...)

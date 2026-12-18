@@ -522,9 +522,14 @@ func (d *Datastore) DeleteAutoDetectedCluster(ctx context.Context, autoKey strin
 	}
 	defer rollback.Tx(ctx, tx) //nolint:errcheck // no-op after commit
 
+	// FOR NO KEY UPDATE waits for a DeleteConnection that is deleting
+	// the cluster with its last server; once that commits the row is
+	// gone, and the placeholder below records the dismissal instead.
+	// It is the lock the UPDATE below takes anyway, so it still does
+	// not wait for the FOR KEY SHARE that lockClusterMembers holds.
 	var clusterID int
 	err = tx.QueryRow(ctx,
-		`SELECT id FROM clusters WHERE auto_cluster_key = $1`,
+		`SELECT id FROM clusters WHERE auto_cluster_key = $1 FOR NO KEY UPDATE`,
 		autoKey,
 	).Scan(&clusterID)
 
@@ -583,9 +588,11 @@ func (d *Datastore) DismissAutoDetectedClusterKeys(ctx context.Context, autoKeys
 	defer rollback.Tx(ctx, tx) //nolint:errcheck // no-op after commit
 
 	for _, autoKey := range autoKeys {
+		// FOR NO KEY UPDATE, as in DeleteAutoDetectedCluster, so a cluster
+		// deleted with its last server meanwhile gets a placeholder.
 		var clusterID int
 		err := tx.QueryRow(ctx,
-			`SELECT id FROM clusters WHERE auto_cluster_key = $1`,
+			`SELECT id FROM clusters WHERE auto_cluster_key = $1 FOR NO KEY UPDATE`,
 			autoKey,
 		).Scan(&clusterID)
 

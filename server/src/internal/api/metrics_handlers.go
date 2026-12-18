@@ -183,6 +183,9 @@ func parseMetricFilters(
 		IndexName:    ParseQueryString(r, "index_name"),
 		MountPoint:   ParseQueryString(r, "mount_point"),
 		QueryID:      queryID,
+		// exclude_system_schemas drops pg_catalog, information_schema
+		// and TOAST relations, as GET /api/v1/metrics/latest does.
+		ExcludeSystemSchemas: ParseQueryBool(r, "exclude_system_schemas"),
 	}, true
 }
 
@@ -294,7 +297,7 @@ func (h *MetricsHandler) handleMetricsQuery(
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	if !h.applyStatementDatabaseFilter(ctx, w, r, probeName, connectionIDs, &filters) {
@@ -374,7 +377,7 @@ func (h *MetricsHandler) handleLatestRows(
 		return // error already sent
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	if !h.applyStatementDatabaseFilter(ctx, w, r, probeName, connectionIDs, &filters) {
@@ -466,7 +469,7 @@ func (h *MetricsHandler) handleMetricsBaselines(
 		opts.DatabaseName = &dbName
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	pool := h.datastore.GetPool()
@@ -690,7 +693,7 @@ func (h *MetricsHandler) handleAnomalyComparison(
 		return // error already sent
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	loadFn := h.loadComparisonFn

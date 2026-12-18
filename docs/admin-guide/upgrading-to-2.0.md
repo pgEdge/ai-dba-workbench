@@ -280,8 +280,26 @@ addresses, or a range that holds them, in `allowed_hosts`. The
 server and the collector both refuse unspecified, link-local and cloud
 metadata addresses at connect time, whatever `allowed_hosts` or
 `allow_internal_networks` say, so neither connects to a link-local
-target. The server still accepts such a target when a connection is
-saved under `allow_internal_networks` or an `allowed_hosts` entry.
+target. The server also refuses such a target when a connection or a
+notification channel is saved; an update that changes a connection's
+host or hostaddr to such a target is refused, but an update that leaves
+them as stored is not checked, so an existing connection can still be
+edited. An existing connection whose hostaddr, or whose host when it
+has no hostaddr, is such an address never connects, so change it; one
+whose host name also resolves to a permitted address connects to that
+address.
+
+When a monitored connection's `host` resolves to more than one
+permitted address, the 2.0.0 collector connects to the first of them
+only, and does not try the others when that address does not answer;
+release 1.0.0 tried each address in turn. A host name that resolves to
+both an IPv6 and an IPv4 address, for example, is reached only on the
+first address returned. Set the connection's `hostaddr` to the address
+the collector should use when the first address of such a host does
+not accept connections. The 2.0.0 collector also abandons a host name
+lookup that takes longer than five seconds and records the connection
+as failed, so set `hostaddr` for a host whose name resolves more
+slowly.
 
 The internal ranges now include the IPv6 unspecified address `::`, the
 IPv4-compatible range `::/96`, the SIIT range `::ffff:0:0:0/96`, the NAT64
@@ -298,10 +316,10 @@ that no setting lifts also covers an address in `::/96`,
 those IPv4 addresses. For the local-use NAT64 prefix `64:ff9b:1::/48`,
 the refusal reads the IPv4 address at every RFC 6052 offset within the
 prefix, and refuses the address only if a reading is in `169.254.0.0/16`
-or is `100.100.100.200`. The server treats the rest of the /48 as
-internal under `allow_internal_networks` and `allowed_hosts`; the
-collector applies only the refusal, so the collector connects to any
-other address in the prefix.
+or is `100.100.100.200` or `168.63.129.16`. The server treats the rest
+of the /48 as internal under `allow_internal_networks` and
+`allowed_hosts`; the collector applies only the refusal, so the
+collector connects to any other address in the prefix.
 
 The alerter also refuses the NAT64 prefixes by default, and has no
 `allowed_hosts` option. On an IPv6-only alerter host that reaches
@@ -394,6 +412,55 @@ longer uses the `HTTP_PROXY` or `HTTPS_PROXY` environment variables; a
 server that reached a provider only through a proxy now fails the test.
 See [Test Sends](notification-channels/index.md#test-sends).
 
+### Server TLS Version
+
+Release 1.0.0 of the server accepted TLS 1.2 and TLS 1.3 when the server
+terminated TLS itself through the `http.tls` section of the configuration
+file. Release 2.0.0 accepts TLS 1.3 only, so a client limited to TLS 1.2
+that connected to release 1.0.0 is refused during the TLS handshake. The
+change does not affect an installation that serves the server over plain
+HTTP behind a reverse proxy, which is how the packaged configurations
+deploy the server.
+
+Before you upgrade, check that every client that connects to the server
+directly supports TLS 1.3. For a client that does not, place a reverse
+proxy in front of the server, using the
+[nginx configuration for the web client](../configuration/client.md#nginx-configuration)
+with its `ssl_protocols` directive replaced by the following directive, so
+that the proxy also accepts TLS 1.2 from clients:
+
+```nginx
+ssl_protocols TLSv1.2 TLSv1.3;
+```
+
+Accepting TLS 1.2 gives up the stronger protocol and the post-quantum key
+exchange for those clients; see
+[Direct TLS on the Server](tls-and-reverse-proxy.md#direct-tls-on-the-server).
+That configuration connects to the server over plain HTTP, as the
+[Recommended Topology](tls-and-reverse-proxy.md#recommended-topology)
+describes, so either set `http.tls.enabled` to `false` and bind the
+server's listener to an address that only the proxy can reach, or keep
+TLS on the server and change each `proxy_pass` URL from `http://` to
+`https://`. In either case, set the host and port of each `proxy_pass` URL
+to the server's `http.address`, and point clients at the proxy's address
+and port rather than the server's. In either case, add the proxy's address
+to `http.trusted_proxies`, as
+[Operator Responsibilities](tls-and-reverse-proxy.md#operator-responsibilities)
+describes; without it the server attributes every request to the proxy for
+rate limits and logs, and with federated login enabled it may refuse to
+start.
+
+A reverse proxy that connects to the server over HTTPS must also offer
+TLS 1.3 to the server, which needs nginx built against OpenSSL 1.1.1 or
+later; an nginx that uses an older library cannot connect to the server
+over HTTPS at all. nginx releases before 1.23.4 offer only TLS 1.2 and
+earlier to an upstream by default, so add the following directive
+alongside `proxy_pass` in those releases:
+
+```nginx
+proxy_ssl_protocols TLSv1.2 TLSv1.3;
+```
+
 ### Retired Alert Rule
 
 Release 2.0.0 retires the `table_bloat_ratio` alert rule. The upgrade
@@ -416,7 +483,10 @@ the property explicitly:
 - The server's datastore connection pool, `database.pool_max_conns`,
   grows from 4 to 20 connections.
 - The new `database.statement_timeout` property limits each server
-  query on the datastore to 30 seconds by default.
+  query on the datastore to 30 seconds by default; when
+  `database.query_timeout` is set, or the datastore stores metrics in
+  pgEdge ColdFront, the default is the larger of 30 seconds and that
+  query timeout.
 - The alerter's `baselines.lookback_days` property rises from 7 to 15
   days; if you set the property explicitly, raise the value to at least
   15.

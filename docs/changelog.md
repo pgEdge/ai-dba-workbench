@@ -10,52 +10,590 @@ project adheres to
 
 ## [Unreleased]
 
+## [2.0.0-beta2] - 2026-12-17
+
 ### Added
 
-- Add a top-level `make test-changed` target that runs `test-all` only
-  in the sub-projects a branch changes, including those that depend on
-  a changed shared package, collector schema, or example
-  configuration; set `BASE` to choose the comparison reference and
-  `DRY_RUN=1` to preview the selection.
-  (#846)
+- Add three built-in `connections` alert rules at info severity that
+  follow NSA's December 2026 post-quantum guidance:
+  `tls_hybrid_key_exchange_missing` reports a PostgreSQL 18 server whose
+  `ssl_groups` names no hybrid post-quantum group such as
+  `X25519MLKEM768`, or names one only with the optional `?` prefix;
+  `tls_min_protocol_below_1_3` reports a server whose
+  `ssl_min_protocol_version` is below TLS 1.3; and
+  `tls_hybrid_key_exchange_needs_upgrade` reports a PostgreSQL 17 or
+  earlier server, which cannot use hybrid key exchange. The first two
+  are enabled by default; `tls_hybrid_key_exchange_needs_upgrade` is
+  disabled by default, since only a major-version upgrade clears it.
+  All three stay quiet on servers with `ssl` off. (#950)
+
+- Add two built-in `connections` alert rules at info severity, enabled
+  by default, that report what sessions have actually negotiated:
+  `tls_sessions_below_1_3` counts sessions, replication included, using
+  TLS 1.2 or older, which cannot use hybrid post-quantum key exchange;
+  and `unencrypted_network_sessions` counts client and replication
+  sessions from a non-loopback address that use neither SSL nor GSSAPI
+  encryption. Each raises one alert per server whose object name lists
+  up to five offending sessions, and clears when the count returns to
+  0. PostgreSQL does not report the negotiated key-exchange group, so a
+  TLS 1.3 session cannot be confirmed as hybrid post-quantum. (#985)
+
+- Return active alert counts by severity from `GET /api/v1/alerts/counts`
+  in a `by_severity` object, which always holds `critical`, `warning`
+  and `info`; the server counts them in the same query as `total` and
+  `by_server`, so all three figures come from one snapshot. The
+  endpoint also accepts an optional `connection_ids` filter, which
+  narrows the counts to the listed connections the caller can see and
+  leaves out system alerts. (#901)
+
+- Add an optional `time_end` parameter (RFC 3339) to the
+  `get_alert_history` MCP tool, so an assistant checking whether an
+  alert fired at a given moment can bound the window at both ends
+  rather than paging back from now. The output header shows the
+  window, and the matching-alert count covers only that window.
+  A relative or omitted `time_start` (default seven days) now
+  counts back from `time_end`, and both bounds hold whatever the
+  database session's time zone.
+
+- Add the alerter `llm.temperature` option, which sets the sampling
+  temperature for tier 3 classification and alert re-evaluation. The
+  default stays at `0.1`; `off` sends no temperature, for models that
+  reject one, such as `claude-sonnet-5`. The alerter refuses to start
+  when the value is outside `0` to `2`, or above `1` when
+  `llm.reasoning_provider` is `anthropic`.
 
 ### Changed
 
-- Reorganise the documentation by task. Configuration reference pages
-  for the server, collector, alerter and web client moved from
-  `getting-started/configuration/` to a new top-level Configuration
-  section (`configuration/`), with separate pages for configuration file
-  properties, command-line options and environment variables.
-  Troubleshooting moved to a new `troubleshooting/` section with one
-  page per problem. The probe, alert rule and notification channel
-  pages in the Administrator's Guide are now split into one page per
-  topic or channel type.
+- Breaking: require TLS 1.3 on the server's built-in TLS listener
+  (`http.tls`); the listener now refuses TLS 1.2 connections, and
+  continues to offer Go's hybrid post-quantum key exchanges
+  (X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024) to clients
+  that support them. Clients limited to TLS 1.2 must upgrade or connect
+  through a reverse proxy configured to accept TLS 1.2. The commented
+  HTTPS example in the packaged nginx configuration now uses TLS 1.3
+  only, with an optional `ssl_ecdh_curve` line for post-quantum key
+  exchange when nginx loads OpenSSL 3.5 or later at runtime. SMTP
+  connections still accept TLS 1.2 or later for mail server
+  compatibility. See
+  [Upgrading to 2.0.0](admin-guide/upgrading-to-2.0.md#server-tls-version).
+  (#949)
 
-- Run the server and alerter test packages in parallel; each package
-  that uses the database now creates its own `<database>_pkg_<package>`
-  database, and the alerter's test database check accepts those names.
-  (#846)
+- Send a sampling temperature only when `llm.temperature` is set. The
+  server previously sent 0.7 to the chat proxy and 0.3 to the AI
+  Overview, server analysis and alert reasoning, so models that reject
+  temperature, such as `claude-sonnet-5`, failed and retried requests.
+  Unset, the parameter is now omitted and the provider default applies;
+  set `llm.temperature: 0.7` to restore the previous chat behaviour. An
+  explicit value, 0 included, now applies to all four features.
 
-- Run the client tests once in `make test-all`, which now runs the
-  coverage gate, the type checker, and the linter. The client imports
-  Material UI icons and components by path, and an ESLint rule rejects
-  imports from the package barrels. (#846)
+- Check `execute_explain` and `query_database` queries with one
+  shared statement guard. `execute_explain` now accepts a query that
+  starts with a comment, a `VALUES` or `TABLE` statement, and a `WITH`
+  query whose strings or comments contain words such as `delete`.
+  `query_database` now refuses input with more than one statement, and
+  a `WITH` query containing `INSERT`, `UPDATE`, `DELETE` or `MERGE`,
+  before it connects, rather than leaving both to the database. A
+  trailing semicolon is still accepted, and each refusal states the
+  form the tool accepts.
 
-- Speed up the server tests, which no longer hash passwords at the
-  production cost. (#846)
+- Default the server's `llm.prompt_caching` option to `auto`. With
+  Anthropic, each step of an Ask Ellie conversation and of the web
+  client's alert, server and query analyses now reads the tool list
+  and the system prompt from the cache. OpenAI and Gemini cache
+  prompts automatically and Ollama ignores the option, so other
+  providers are unaffected. Set `prompt_caching: off` to restore the
+  previous behaviour. The alerter's default is unchanged.
 
-- Run two Go and PostgreSQL combinations for the collector, server, and
-  alerter on pull requests, and the full matrix on pushes to `main`, on
-  a nightly schedule, and on manual runs. The client tests and ESLint
-  run on Node.js 22 only; Node.js 24 and 26 type-check and build the
-  client. (#846)
-
-- Cancel superseded pull request runs in CI, keep the Go build cache
-  current, install a prebuilt `golangci-lint`, build pull request
-  Docker images for `linux/amd64` only, and skip the Docker and E2E
-  workflows for changes that touch only test files. (#846)
+- Roll back, rather than commit, the transaction of each read-only MCP
+  tool (`query_database`, `execute_explain`, `count_rows`, `test_query`
+  and `query_datastore`), so nothing a statement creates in it outlives
+  the call.
 
 ### Fixed
+
+- Reject a negative `recent_window` or `max_tokens` in a
+  `POST /api/v1/chat/compact` request with `400 Bad Request`. A
+  negative `recent_window` previously made the handler panic and drop
+  the connection. The OpenAPI schema now states a minimum of 0 for
+  both fields, and a `recent_window` near the largest integer no
+  longer overflows and forces compaction. (#981)
+
+- Show each chunk's own relevance score in `similarity_search` results.
+  When the diversity filter picked chunks out of their ranked order,
+  each returned chunk carried the score of whichever chunk had held its
+  position in the ranking, so a lower-ranked chunk could be reported
+  with a higher score than it earned, and the other way round. (#982)
+
+- Stop federated login failing intermittently behind a reverse proxy on
+  the same host. A proxy that points at `localhost` reaches the server
+  over both `127.0.0.1` and `::1`, and when `http.trusted_proxies` listed
+  only one of them, the login start and callback could use different
+  state cookie names, so the callback rejected the login. The server now
+  trusts both loopback addresses when the list contains either one, and
+  the packaged nginx configuration and documentation examples proxy to
+  `127.0.0.1` rather than `localhost`. A bare IPv4-mapped entry such as
+  `::ffff:10.0.0.5` in `http.trusted_proxies` now trusts that single
+  IPv4 address; it previously became the IPv6 network `::/32`, which did
+  not trust the proxy at `10.0.0.5` but did trust `::1`. (#954)
+
+- Send the certificates from the server's `http.tls.chain_file` after
+  the server certificate in the TLS handshake. The server read the
+  chain file but then loaded the certificate and key again without it,
+  so it sent only the server certificate unless `cert_file` already
+  held the full chain, and clients that do not cache intermediate
+  certificates failed to verify it. The server now sends only the chain
+  file's certificates, never a private key or other PEM block from it,
+  skips any certificate it already sends, and refuses to start when the
+  chain file holds no certificates or a certificate that does not
+  decode or parse. (#952)
+
+- Keep an active anomaly alert's description current. The alerter
+  already updated the alert's value and z-score while the anomaly
+  continued, but the description, which is what the alert panel shows
+  for an anomaly alert, kept quoting the value the alert was raised
+  with. (#958)
+
+- Count a server that is not offline as a warning in the status
+  cards, the Health Overview chart and the estate cluster cards when
+  its alerts fire after the page has loaded, and stop counting it as
+  one once they clear. The client ignored a topology refresh in which
+  only the alert counts had changed, so these kept showing the server
+  as OK whilst the Active Alerts list showed its alerts, or as a
+  warning after its alerts had cleared. A refresh also no longer
+  switches the view back to the last server selected after you have
+  chosen a cluster or the estate. (#957)
+
+- Stop the query AI Overview from suggesting an index that already
+  exists. The overview now sends the model the statement's estimated
+  `EXPLAIN` plan, so it can see which indexes the query already uses,
+  and tells it not to recommend new indexes when no plan is available.
+  (#964)
+
+- Show the real client address as a query's last observed client when
+  the query ran with parallel workers. Parallel workers report the
+  leader's query ID without a client address, so a worker sampled
+  after its leader made a TCP client show as `local`; only client
+  backends and walsenders are now used to attribute a client. (#956)
+
+- Label the replication lag chart's y-axis ticks distinctly when lag
+  is below a millisecond. The ticks were rounded to whole
+  milliseconds, so they could all read `1 ms`; they now switch to
+  microseconds below a millisecond and keep the digits each tick
+  needs (`300 µs`, `600 µs`, `900 µs`, `1.2 ms`). (#962)
+
+- Show dates and times in the custom time range picker in the
+  browser's locale, so that, for example, a British browser shows
+  `DD/MM/YYYY` with a 24-hour clock; the picker previously used the US
+  format for every user. (#961)
+
+- Fix the "Hide monitoring queries" toggle on the Top Queries panel
+  leaving the statements the server sends to a monitored database around
+  the query tool's Run and Validate actions and Ask Ellie's database
+  tools: the `BEGIN`, `COMMIT` and `ROLLBACK` that wrap them,
+  `SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout`, the
+  savepoint statements, and the `EXPLAIN` commands behind the Query Plan
+  panel, query validation and Ellie's `execute_explain` and `test_query`
+  tools, along with the `DISCARD ALL` that resets each pooled
+  connection, the database list, the table and column metadata read when
+  a session first connects to a database, and the version query behind
+  Ellie's system information. These now carry the same marker as the
+  collector's statements. The statements that Run and Ellie execute on
+  the user's behalf stay visible, as does the `deallocate all` whose
+  text the database driver fixes. On PostgreSQL 16 and later,
+  `pg_stat_statements` counts every `BEGIN`, `COMMIT` and `ROLLBACK` run
+  by one role in one database as a single entry and keeps the text it
+  saw first, so those three are hidden only where the Workbench's tagged
+  statement was the first of its kind for that role and database, which
+  is the usual case when the Workbench connects with a role of its own.
+  The same rule applies to `EXPLAIN`: a user's `EXPLAIN` that matches
+  one the Workbench recorded first for that role and database, apart
+  from its constants, is counted in the Workbench's hidden entry.
+  PostgreSQL 15 and earlier versions keep each text as an entry of its
+  own, so there the Workbench's statements are always hidden and the
+  user's never are. As with the earlier marker, entries already in the
+  view keep their untagged text until the statistics for the Workbench's
+  connection role are reset on the monitored instance, as the Server
+  dashboard guide describes; avoid `pg_stat_statements_reset()` without
+  arguments, which discards every role's statistics. (#960)
+
+- Tell Ellie and the alert analysis to check `pg_stat_statements` and
+  sequential scans before blaming slowness on connection load, and give the
+  alert analysis the `query_datastore` tool so that it can find the statements
+  and tables responsible on the alerted connection and, for a database-scoped
+  alert, in the alerted database. Both also check for an existing index before
+  recommending one, request a plan without rerunning a slow statement,
+  recommend only PostgreSQL features, pgEdge products or software already in
+  use rather than third-party tools such as connection poolers, and convert
+  figures to the same unit and show the arithmetic for any speed-up or ratio.
+  Previously Ellie could blame a missing index on pool exhaustion and report a
+  13.9 s to 0.608 ms improvement as 23 times faster. (#959)
+
+- Give a SQL code block run from Ask Ellie or an AI report up to four
+  minutes, rather than 30 seconds, when it contains a maintenance
+  statement such as `CREATE INDEX`, `REINDEX` or `VACUUM`; the nginx
+  configurations that ship with the Workbench now allow `/api/` requests
+  300 seconds to match. When a `CREATE INDEX CONCURRENTLY` or
+  `REINDEX CONCURRENTLY` fails or times out, the error now names each
+  index left `INVALID` while it ran, with the `DROP INDEX CONCURRENTLY`
+  statement that removes it, and asks you to confirm that the index
+  belongs to this operation before dropping it, since another session
+  could have created one concurrently. While another index build on the
+  same table, or one your role cannot see, is still running, the error
+  gives a general warning rather than naming indexes. The catalog reads
+  behind this report carry the Workbench's marker, so the "Hide
+  monitoring queries" toggle on the Top Queries panel hides them. (#955)
+
+- Stop recording a probe run as collected when its query fails or its
+  metrics fail to store. Every probe is affected: one that keeps
+  failing after it has collected once now raises `metric_staleness`
+  rather than staying silent, and a failed store no longer raises
+  `probe_unavailable` for a probe that needs an extension. (#950)
+
+- Delete an auto-detected cluster when its last server is deleted,
+  rather than hiding it. The hidden cluster kept its name, so adding a
+  binary or logical replication cluster's servers again logged a
+  duplicate-key error on `clusters_group_name_unique` and left them
+  out of any cluster, and a Spock cluster whose nodes were added again
+  stayed hidden. A cluster the user deleted from the navigator stays
+  hidden as before. Deleting the cluster also removes its blackouts,
+  blackout schedules, alert thresholds, probe settings and notification
+  channel overrides, which the hidden cluster used to keep. Clusters
+  hidden by earlier server deletions are not removed retrospectively.
+  (#963)
+
+- Wrap long identifiers, URLs and inline code in chat replies, error
+  messages and system notices inside the message bubble rather than
+  letting them run past its right edge. Fenced code blocks and tables
+  still scroll horizontally.
+
+- Stop a table or view with no columns from failing every database
+  tool on its connection with `cannot scan NULL into *string`. The
+  relation is now listed with no columns, and the rest of the schema
+  loads as before.
+
+- Render a single-line fenced code block with no language tag in the
+  chat panel as a code block, with its own horizontal scroll and copy
+  button. The client rendered it as inline code, so a long line
+  widened the whole chat panel.
+
+- Return archive and recovery commands, such as `archive_command` and
+  `restore_command`, with their program name from
+  `GET /api/v1/metrics/latest`, the latest-rows mode of
+  `GET /api/v1/metrics/query` and timeline configuration change
+  events, as the collector stores them
+  (`PGPASSWORD=******** pgbackrest ********`), rather than replacing
+  the whole value with `********`. A value not already in that form is
+  still returned as `********`. (#911)
+
+- Accept the `*` wildcard (`All MCP Privileges`) in the server's
+  `-grant-privilege` and `-revoke-privilege` commands. The commands
+  reported "privilege '*' not found", so the wildcard could be granted
+  only through the REST API; they now resolve the identifier through
+  the same store call as the API. An unknown identifier is still
+  refused, with a pointer to `-list-privileges`. Revoking one privilege
+  from a group that holds `*` now says the group holds it through the
+  wildcard, rather than that the group does not hold it.
+
+- List only the tools the caller may run from the MCP endpoint's
+  `tools/list`, as `GET /api/v1/mcp/tools` already did. It listed every
+  tool to every authenticated user and token, so an MCP client offered
+  its model tools that `tools/call` then refused. The filter honours
+  group grants, the `*` wildcard, superuser status and API token MCP
+  scopes.
+
+- List only the resources the caller may read from the MCP endpoint's
+  `resources/list` and from the `read_resource` tool's `list` option.
+  Both listed every resource to every authenticated user and token,
+  while reading one was refused without the matching privilege.
+
+- Hide the collector's capability checks with the "Hide monitoring
+  queries" toggle on the Top Queries panel. Statements such as
+  `SELECT pg_is_in_recovery()`, the server version, extension, view and
+  column checks, the connectivity check and the node role counts of
+  publications, subscriptions and replication slots carried no
+  Workbench marker, so they stayed in the list with the toggle on. Every
+  recurring query the collector runs now carries the marker. On an
+  existing installation, reset the monitoring role's
+  `pg_stat_statements` statistics once, as the server dashboard page
+  describes, to hide the entries recorded before the upgrade; where the
+  datastore shares an instance with a monitored database, reset the
+  datastore role's statistics as well. (#912)
+
+- Collect replication slot metrics from PostgreSQL 13 servers. The
+  `pg_replication_slots` probe's query for servers without
+  `pg_stat_replication_slots` referred to a table alias that it never
+  declared, so every collection on PostgreSQL 13 failed.
+
+- Print alert values and thresholds in plain decimal in the
+  `get_alert_history` and `get_alert_rules` tools. A replication lag of
+  148897792 bytes against a 104857600-byte threshold read as
+  `1.48897792e+08` and `1.048576e+08`; both now print as exact integers,
+  and fractional values keep their own digits without an exponent.
+
+- Re-check the caller's access to the selected connection when
+  returning connection info. When the caller can no longer access the
+  connection, the `pg://connection_info` MCP resource, read directly or
+  through the `read_resource` tool, reports that the connection is no
+  longer accessible, clears the selection and records the refusal in
+  the audit log.
+
+- Stop the alert, server and query analyses in the web client from
+  showing a report that the output token limit (`llm.max_tokens`) cut
+  off as if it were complete. The client now asks the model to
+  continue the report up to twice and joins the parts; a report that
+  is still unfinished ends with a notice that it is incomplete and
+  suggests raising `llm.max_tokens`. An incomplete report is not
+  cached, so trying the analysis again runs a new one.
+
+- Stop the chat in the web client from losing or blanking replies.
+  Text the model wrote while it was still running tools, such as a
+  finding it reported before checking alert history, was never shown,
+  so the reply could lack its main answer; the reply now includes it.
+  When the model spent its whole output budget on reasoning, the chat
+  showed an empty reply and the next message in that conversation
+  could fail; the client now retries that request once and otherwise
+  shows an error, and marks a reply that the output limit cut short.
+  The chat also no longer runs a tool call that the output limit cut
+  off, which showed as a failed tool.
+
+- Refuse to register an MCP privilege named `*`, which is reserved for
+  `All MCP Privileges`. The `-register-privilege` command accepted it
+  and stored an ordinary privilege that a grant of `*` could never
+  reach, since grants resolve `*` to the wildcard.
+
+- Convert group grants of an MCP privilege named `*`, which earlier releases
+  could register, into the `All MCP Privileges` grant when the server upgrades
+  its authentication store. Such a grant already gave the group every MCP tool,
+  but revoking `*` did not remove it; the upgrade keeps the group's access,
+  records an audit event for each group it changes, and deletes the privilege
+  unless a token scope still names it, in which case it logs a warning naming
+  each such token on every start and deletes it once none does. Revoking `*`
+  now also removes any such grant, and a token scope naming the privilege no
+  longer counts as `All MCP Privileges` when the server decides what the token
+  may grant.
+
+- Keep what the model had already written when a chat reply in the web
+  client ends in an error, such as a failed model request, a tool that
+  kept failing or the step limit. The reply showed only the error; it
+  now shows the earlier text followed by the error.
+
+- Explain the statement as written in the `query_database` MCP tool.
+  The tool appended its `LIMIT` and `OFFSET` to an `EXPLAIN` statement,
+  which limited the statement being explained and so changed its plan;
+  it now pages the rows of the `EXPLAIN` output instead. (#943)
+
+- Return no more time buckets than requested from the `query_metrics`
+  MCP tool and `GET /api/v1/metrics/query`. Each result held one bucket
+  more than asked for, opening at the window's end, and a width that
+  was not a whole number of seconds was truncated in the query whilst
+  the tool's header printed it unrounded: 500 buckets over an hour
+  returned 515 buckets of 7 seconds under a header of 7.2 seconds. The
+  buckets now cover the window from its start up to but excluding its
+  end, and the width is rounded up to a whole second, so a window that
+  does not divide evenly gets fewer buckets than requested (450 of 8
+  seconds for that hour), as do the `query_datastore` tool's `buckets`.
+  A sample taken exactly at the window's end now belongs to the next
+  window. When the width does not divide the window, the buckets are
+  counted back from its end, so every bucket is full; the first bucket
+  starts up to one width before the requested start, includes the
+  samples in those seconds, and `time_start` and the tool's header
+  report that earlier start.
+
+- Keep `query_metrics` MCP tool results small enough for an assistant
+  to read. Seven days of `pg_stat_database` at the default 150 buckets
+  could exceed 70,000 characters, mostly averages printed to seventeen
+  significant digits. Each result now starts with a summary per metric
+  (minimum, maximum and their buckets, average, last value, the
+  largest rise between buckets, and the highest single sample, which a
+  bucket average would dilute), which answers most questions about a
+  spike alone. When `buckets` is omitted the tool uses at most 60
+  buckets, scaled to the time range and no narrower than the probe's
+  collection interval. A probe with more than 8 metrics returns the
+  summary only unless `metrics` names the columns or `series` is true.
+  Values are rounded to six significant digits, interval values are
+  given in seconds, and a range with no data says so rather than
+  listing empty buckets. The web client's analysis flows describe the
+  same behaviour.
+
+- Print every time in the `query_metrics`, `get_timeline_events`,
+  `get_alert_history` and `recall_memories` MCP tool results in UTC.
+  On a server running outside UTC, the bucket, event and alert times
+  were printed in the server's local zone under a window given in
+  UTC, and a memory's creation time was printed in the local zone with
+  a `UTC` suffix.
+
+- Stop the alert, server and query analyses in the web client from
+  losing their report. When the model spent its whole output budget on
+  reasoning, the analysis showed a blank report with no error; the
+  client now retries that request once and otherwise shows an error;
+  it also no longer runs a tool call that the output limit cut off.
+  When the model wrote its report while still running tools and its
+  last reply held only SQL or other fragments, that last reply
+  replaced the report; the client now keeps the earlier report.
+
+- List MCP tools in a stable order, sorted by name, from both
+  `tools/list` and `GET /api/v1/mcp/tools`. The order used to change
+  between requests, so the tool list the web client sends to the LLM
+  differed from request to request and prompt caching could not reuse
+  it.
+
+- Name the valid values in the `query_metrics` MCP tool's name errors,
+  so an assistant can correct its call after one error. The alert
+  analysis flow offers `query_metrics` without `list_probes` or
+  `describe_probe`, which the errors pointed to. An unknown probe now
+  lists the probe names, closest match first; unknown metrics, up to 10
+  distinct names with a count of the rest, are reported in one error
+  with the probe's metric columns, closest match first; and a metric
+  given with a probe prefix, or a probe name given as `probe.metric`,
+  shows the accepted form with an example. Alert metric names such as
+  `pg_stat_replication.lag_bytes` are computed by the alerter rather
+  than stored, and the error now says so. More than 40 valid names are
+  cut to the 10 closest, with the total.
+
+- Show where each alert metric's data comes from in the
+  `get_alert_rules` and `get_metric_baselines` MCP tools, so an
+  assistant analysing an alert queries the right columns first. Alert
+  metric names such as `pg_stat_database.deadlocks_delta` look like a
+  probe and a column, but the alerter computes them; a new
+  `query_metrics_source` column or section gives the probe and columns
+  to pass to `query_metrics` (for example `pg_stat_database:deadlocks`),
+  a stand-in marked `~`, or `none` when `query_metrics` cannot return
+  the value. The `query_metrics` tool's `metrics` parameter and its
+  unknown-metric error say the same, in the server and in the web
+  client's analysis flows.
+
+- Ship `pool.monitored_max_wait_seconds: 120` in the sample collector
+  configuration that the RPM and Debian packages install as
+  `/etc/pgedge/ai-dba-collector.yaml`. The default rose from 60 to 120
+  seconds in 2.0.0-beta1 (#308), but the sample still set 60, so packaged
+  installations kept timing out slow probes after 60 seconds. The
+  package manager keeps an existing configuration file that has been
+  edited, so set the value by hand on such an installation. (#904)
+
+- Store each `pg_stat_statements` row under the database the statement
+  ran in, resolved from its `dbid`, rather than under the database the
+  collector read the server-wide view through; on a connection that
+  monitors several databases, `database_name` on those rows from
+  `GET /api/v1/metrics/query` could name the wrong database. Rows
+  stored by earlier collectors keep the name of the database they were
+  read through until retention removes them. (#903)
+
+- Answer MCP notifications and client responses over HTTP with
+  `202 Accepted` and no body, as the Streamable HTTP transport
+  requires. The server previously answered them with `200` and a JSON
+  body, which strict clients such as Codex reject, loading no tools.
+
+- Show the event timeline on a pgEdge ColdFront metrics datastore.
+  Every timeline request, and the estate and scoped snapshots that
+  include it, previously failed with `operator does not exist: json =
+  json`, because ColdFront returns the `pg_ident.conf` mappings that
+  the timeline compares between snapshots as `json`, which has no
+  equality operator; the timeline now compares them as text. (#886)
+
+- Negotiate the MCP protocol version during `initialize`. The server
+  supports versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and
+  `2024-11-05`; it answers with the requested version when it supports
+  that version and with `2025-11-25` otherwise. Over HTTP, the server
+  previously always answered `2024-11-05`, and over stdio it echoed any
+  version the client sent. The HTTP endpoint now also answers an
+  unsupported `MCP-Protocol-Version` header with `400 Bad Request`, a
+  JSON-RPC batch with an `Invalid Request` error, and a request whose
+  `Origin` header does not match `cors_origin` with `403 Forbidden`.
+
+- Show an error with a Retry button in the web client's cluster
+  navigator when the server list fails to load. The navigator
+  previously showed "No servers configured", as though no connections
+  were registered; the error now stays in place, without being
+  re-announced, whilst a retry or the automatic refresh runs. (#890)
+
+- Stop the server's API requests timing out against a pgEdge ColdFront
+  datastore. The cluster, connection, alert, blackout, estate and
+  timeline requests allowed their datastore queries 10 or 30 seconds,
+  which a ColdFront metrics view can exceed on its own the first time a
+  connection queries it, so they failed with `context deadline
+  exceeded`. On a ColdFront datastore every request now has at least
+  two minutes, unless the new `database.query_timeout` server property
+  sets a different allowance, which it can do on any datastore. An
+  unset `statement_timeout` now defaults to the larger of `30s` and
+  that allowance. An explicit shorter non-zero value, such as the `30s`
+  that earlier example configuration files carried, is raised to the
+  allowance and the server logs a warning at startup; remove the line
+  to silence the warning. A value of `0` still disables the timeout,
+  and a longer value is kept. (#891)
+
+- Keep `query_datastore` MCP tool results small enough for an
+  assistant to read. A page of every `alerts` column could run to
+  more than two million characters, almost all of it cached AI
+  analysis text. `page_size` now defaults to 50 rows with a maximum
+  of 200; a larger value, up to the former maximum of 1000, is
+  lowered to 200 with a note rather than refused. When `columns` is
+  omitted, text and JSON values longer than 200 characters are cut
+  and marked; naming a column returns its values whole, and the
+  `aggregate` shape's group keys are never cut. The line
+  before the rows now gives the total number of matching rows, and an
+  empty page past the end names the last page.
+
+- Return metric baselines from the `get_metric_baselines` MCP tool
+  one page at a time, filtered and sorted, so a highest or lowest
+  value question takes one small call. The tool returned every
+  matching row, so one connection's baselines ran to more than 50,000
+  characters. It now returns 100 rows by default and accepts `limit`
+  (up to 100) and `offset` arguments, a `period_type` filter (`all`,
+  `hourly` or `daily`) and an `order_by` sort (`metric`, `mean_desc`,
+  `mean_asc` or `stddev_desc`); the line after the title states how
+  many baselines match and which offset holds the next page.
+
+- Return a table listing from the `get_schema_info` MCP tool when more
+  than 10 tables match, rather than every column of every table, so a
+  call filtered by schema stays small. A schema of 200 tables returned
+  more than 200,000 characters in one result; it now returns tables
+  100 at a time, with each table's column count, in under 6,000
+  characters a page. Columns are returned when 10 or fewer tables
+  match, for a named table, or on request with `detail` set to
+  `columns` (10 tables a page). The tool accepts a new `table_filter`
+  argument that matches part of a table name in any schema, and
+  `limit` and `offset` arguments; the line after the scope header
+  states how many tables match and which offset holds the next page.
+  The listing produced by `compact` now includes the column count.
+
+- Register the `get_blackouts` MCP tool as a grantable privilege. The
+  server never registered the tool, so it was refused to every user
+  except a superuser, including members of a group granted the tool by
+  name or through `All MCP Privileges`, and Ellie did not offer it to
+  them. Groups can now be granted the tool like the other alert tools.
+
+- Make the `get_alert_history` MCP tool say when more alerts matched
+  than it returned. A summary line under the header now gives the
+  number of matching alerts and the `offset` for the next page, or says
+  that every matching alert is shown; previously the output ended with
+  only a row count, so an assistant could read the newest page as the
+  whole history. Alerts that share a trigger time now page in a stable
+  order.
+
+- Stop one failing dashboard request from showing the "Disconnected"
+  dialog in the web client and logging the user out. Three consecutive
+  server or network errors from any requests previously declared the
+  connection lost, so a single panel retrying an endpoint that kept
+  answering with an error was enough. The client now first checks
+  whether the server still answers, and shows the dialog only when it
+  does not; otherwise the panel reports its own error and keeps
+  retrying. A session that has expired still shows the dialog at
+  once. (#872)
+
+- Show an error in the Event Timeline when its events cannot be loaded.
+  A failed request previously displayed `No events in this time range`,
+  so a failure looked like a range with no events; the pane now reads
+  `Failed to load timeline events` with the error, or `Reconnecting…`
+  while an automatic retry is pending. (#874)
+
+- Compute the dead tuple ratio in the server dashboard's Database
+  Summaries pane over each database's user tables only, as
+  `pg_stat_user_tables` does, excluding the `pg_catalog`,
+  `information_schema`, and `pg_toast*` schemas. The ratio previously
+  included the system catalogs, and the shared catalogs report the
+  same counts in every database, so databases with little data of
+  their own showed the same ratio. A database with no user tuples now
+  shows `0.0%`. (#868)
 
 - Apply the documented datastore defaults to a `database` section in
   the server configuration file. A section that omitted `host`, `port`,
@@ -64,12 +602,14 @@ project adheres to
   failed to start; the omitted fields now default to `localhost`,
   `5432`, `postgres`, and `prefer`, as they already did when the
   datastore was configured only through the `-db-*` flags. (#860)
+
 - Make the server's user, group, token, privilege, and audit commands,
   such as `-add-user`, exit with `configuration file not found` when
   `-config` names a file that does not exist, as start-up does. They
   previously ran with the default data directory and server secret,
   so a command could write to an `auth.db` the configured server never
   reads. (#861)
+
 - Deliver a new alert to every notification channel when one channel
   is slow. The alerter sent to the channels in turn within one shared
   30-second limit, so a channel that used up the limit left the
@@ -78,6 +618,362 @@ project adheres to
   time, each attempt with its own 30-second limit, and records an
   attempt that runs out of time as a failed attempt for the retry
   worker. (#836)
+
+- Stop the alerter from sending the same notification twice. The
+  retry worker sent every pending notification that was due without
+  claiming it first, so it could send a reminder that the reminder
+  worker was still sending, or a new alert whose first attempt had not
+  yet recorded its outcome. Each delivery attempt now claims its
+  notification for 40 seconds before sending it, and no other attempt
+  can claim it whilst that claim lasts; a send that is still running
+  when its claim expires can still be repeated by a retry, but its
+  late outcome no longer overwrites the retry's. A notification whose
+  alert or channel has been deleted is now marked failed rather than
+  retried indefinitely. (#866)
+
+- Show the number of client connections across the estate in the
+  estate dashboard's Total Connections tile, which showed the number
+  of servers. (#833)
+
+- Count only active alerts on the estate's servers in the estate
+  dashboard's Active Alerts tile, which stopped at 200 and included
+  acknowledged alerts, system alerts and alerts on other servers. (#834)
+
+- Stop the web client's page scrolling behind the dashboard. A chart
+  tooltip left near the edge of the window could make the whole page
+  scrollable, so scrolling to the end of a dashboard scrolled the
+  header and cluster navigator out of view; chart tooltips now also
+  close when the dashboard scrolls rather than staying on screen at
+  their old position. (#882)
+
+- List the cards in the server dashboard's Database Summaries section
+  in database name order. The `/api/v1/metrics/database-summaries`
+  endpoint returned the databases in a random order, so the cards
+  could move each time the dashboard loaded; it now sorts them by
+  name. (#875)
+
+- Correct the server's `-data-dir` help text and the `data_dir`
+  comments in the example configuration and installation guides, which
+  said the data directory holds conversation history. The directory
+  holds the authentication database (`auth.db`); the server stores
+  conversations in the PostgreSQL datastore. (#876)
+
+- Make the Database Dashboard's `Dead Tuple Ratio` tile and sparkline
+  report the database's ratio from the live and dead tuples totalled
+  across its user tables at each sample. The tile previously read the
+  latest sample of a single, arbitrary relation, so it could show 0.0%
+  for a database with millions of dead tuples. The `dead_tuple_ratio`
+  metric of `GET /api/v1/metrics/query` now totals every relation in a
+  sample before applying `aggregation=last`, and the endpoint accepts
+  `exclude_system_schemas` to leave out `pg_catalog`,
+  `information_schema`, and `pg_toast*` relations, as
+  `GET /api/v1/metrics/latest` does. (#869)
+
+- Show estate totals in the Transactions and Checkpoints graphs when
+  several servers are selected, rather than one line that jumped
+  between the servers' values. Commits per second and checkpoint write
+  and sync times are summed for each point in time, and the rollback
+  percentage is weighted by each server's commit rate. (#837)
+
+- Include active alerts on offline servers in the alert count on the
+  estate dashboard's cluster cards, and count a server whose collected
+  data is stale as a warning rather than online on the cluster cards,
+  the server status chart, the status panel and in the AI overview.
+  (#835)
+
+- Refuse unspecified, link-local and cloud metadata addresses when a
+  connection or notification channel is saved, as the server, collector
+  and alerter already did when connecting, so that a target that could
+  never connect fails with an immediate error instead of being saved.
+  The check applies whatever `allow_internal_networks` or
+  `allowed_hosts` say, and covers host names that resolve to such
+  addresses, except a connection host name that `allowed_hosts` lists
+  by name, which is not resolved when saved and is refused only when
+  the server connects. An update checks a connection's host and
+  hostaddr only when they change, so an existing connection can still
+  be edited. (#842)
+
+- Make the server verify a monitored connection that has both a `host`
+  and a `hostaddr` against the host name, as the collector already
+  does. The server connected to the `hostaddr` as though it were the
+  host, so with `sslmode=verify-full` it checked the certificate
+  against the IP address and sent no TLS server name, and the query
+  tools and the MCP tools failed against a certificate that names only
+  the host. (#840)
+
+- Make the collector and alerter connect to their datastore when a
+  datastore `hostaddr` is configured; previously PostgreSQL refused the
+  connection with `unrecognized configuration parameter "hostaddr"`, so
+  neither service could start. Both now connect to the `hostaddr`
+  address and use `host` for SSL certificate verification, as libpq
+  does. (#841)
+
+- Show top queries, and connections grouped by client, on a ColdFront
+  datastore whose DuckDB cannot install extensions. Both read the
+  client address through a cast to `inet`, which needs DuckDB's `inet`
+  extension, so they failed with an `Extension Autoloading Error` when
+  that extension was not already installed and
+  `duckdb.autoinstall_known_extensions` was off. The server now reads
+  the address as text, without needing the extension. (#889)
+
+- Count only the active alerts on the estate's servers in the estate
+  dashboard's Alert Distribution chart, which stopped at 200 alerts,
+  included acknowledged alerts, system alerts and alerts on other
+  servers, and never refreshed; the chart now refreshes with the rest
+  of the dashboard. The chart sends one counts request for each batch
+  of up to 100 servers, so each batch's severity counts come from one
+  snapshot, and a refresh no longer restarts a request that is still
+  loading the same servers, which kept the chart loading or showing
+  stale counts on a large estate. (#864, #901)
+
+- Store the `pg_stat_statements` statement list once per collection.
+  The collector read the server-wide view in every database that has
+  the extension installed and stored each statement once for each such
+  database, which multiplied the probe's write volume and datastore
+  size by the number of those databases; it now reads the view in the
+  first database that has the extension. The query detail charts and
+  the `query_metrics` tool count each reading once, so they keep their
+  history when that database changes and no longer multiply the
+  figures stored by earlier releases, and the latest-rows mode of
+  `/api/v1/metrics/query` returns each statement's newest reading once
+  rather than one reading per database it was read through. (#762)
+
+- Bound the size of a `query_database` MCP tool result. A `SELECT *`
+  over wide rows returned more than 200,000 characters at the default
+  limit of 100 rows. Values longer than 200 characters are now
+  truncated, with a marker giving the full length; a query that
+  selects one column reads values of up to 20,000 characters. Output
+  stops before the row that would take it past 20,000 characters, and
+  a `Result` line after the database name states the rows shown,
+  whether more exist, the offset of the next page and how many values
+  were truncated. The analysis flows' copy of the tool now accepts
+  `limit` and `offset`.
+
+- Make `SHOW` statements work in the `query_database` MCP tool. The
+  tool appended `LIMIT` and `OFFSET` to them, which is a syntax error
+  for `SHOW`, so `SHOW work_mem` failed with
+  `syntax error at or near "LIMIT"`. The tool now runs them unchanged
+  and applies `limit` and `offset` to the rows they return, so
+  `SHOW ALL` pages as a `SELECT` does.
+
+### Security
+
+- Breaking: [GHSA-8qvf-gm7c-2rg8](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8qvf-gm7c-2rg8)
+  (High): protect the REST API and the MCP endpoint against cross-site
+  request forgery, through which another site could have a signed-in
+  user's browser make changes such as creating a superuser account.
+  Cookie-authenticated write requests (any method other than `GET`,
+  `HEAD` or `OPTIONS`) to the REST API and the MCP endpoint, and every
+  request to `POST /api/v1/auth/login`, now require the browser to
+  mark them as coming from the web client's own origin or the
+  configured `http.cors_origin` (HTTP 403 otherwise), and refuse a
+  request body whose `Content-Type` is not `application/json` with
+  HTTP 415. Requests that authenticate with an `Authorization: Bearer`
+  token are unaffected. Upgrade note: a reverse proxy in front of the
+  server must forward the host the browser requested, including any
+  port, in `X-Forwarded-Host` or `Host`, and the scheme in
+  `X-Forwarded-Proto`; otherwise browser writes over plain HTTP are
+  refused with HTTP 403. The bundled Nginx configurations now send
+  `X-Forwarded-Host`; a login script that posts without
+  `Content-Type: application/json` must add it.
+
+- [GHSA-xr2f-26wx-pwqv](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-xr2f-26wx-pwqv)
+  (High): refuse more functions that run SQL given to them as text in
+  the read-only checks that the server applies to the query endpoint
+  and the MCP query tools, starting with the `tablefunc` extension's
+  `crosstab` and `connectby` functions, which the checks let through.
+  The documentation now describes these checks as guardrails against
+  accidental writes rather than a security boundary, and recommends
+  restricting the privileges of the database role that each monitored
+  connection uses; see
+  [Restricting What the Monitoring Role Can Do](admin-guide/monitored-database-privileges.md#restricting-what-the-monitoring-role-can-do).
+  `SECURITY.md` now explains that a way round the read-only checks is
+  fixed as hardening, without a security advisory, unless it also gets
+  past correctly configured database privileges. Because PostgreSQL can
+  read `name.function` as a call to `function`, the checks also count as
+  a write any query that names a qualified table or column whose name
+  matches, or starts like, one of these functions; the `query_database`
+  tool refuses such a query.
+
+- Breaking: [GHSA-6x6c-j5g5-73r4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-6x6c-j5g5-73r4)
+  (High): stop the server and the collector authenticating to
+  monitored hosts with the service account's default PostgreSQL
+  client certificate and password. A connection that did not set its
+  own `ssl_cert_path` and `ssl_key_path` fell back to
+  `~/.postgresql/postgresql.crt` and `postgresql.key` (or `PGSSLCERT`,
+  `PGSSLKEY` and a `PGSERVICE` entry), and one with no stored password
+  fell back to `PGPASSWORD`, a `PGSERVICE` entry or the service
+  account's `~/.pgpass`, which is looked up by the connection's host
+  whilst the connection dials its `hostaddr`. A user who can manage
+  connections could therefore have the Workbench send that
+  certificate, or a password meant for another server, to a host of
+  their choosing. A monitored connection now presents a client
+  certificate only when it names both files itself, and the server
+  refuses a connection that names only one of them; it sends the
+  password stored on the connection, or an empty password when none
+  is stored. Existing connections may break: a monitored connection
+  that relied on `.pgpass`, `PGPASSFILE`, `PGPASSWORD` or `PGSERVICE`
+  for its password stops authenticating, and no configuration option
+  restores the old behaviour. Store the password on each such
+  connection before upgrading, as
+  [Connection Management](admin-guide/connections.md) describes. The
+  datastore connection is unchanged.
+
+- [GHSA-hp5h-3xwq-cj77](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-hp5h-3xwq-cj77)
+  (Medium): stop `POST /api/v1/connections/{id}/query` reading a whole
+  result into server memory. The 500-row limit was a `LIMIT` appended
+  on the same line as the statement, which a trailing `--` comment
+  swallowed, which was skipped whenever the word `LIMIT` appeared
+  anywhere (such as in a subquery, when every row was also returned),
+  and which `TABLE` and `VALUES` statements never received; every row
+  was read before the result was cut. The endpoint now stops reading
+  after 501 rows for every statement that returns rows and stops the
+  statement there, and places any appended `LIMIT` on its own line. A
+  statement still sending rows when it is stopped loses its
+  connection, so the statements after it in the same request are
+  reported as not run. The query plan viewer adds a closing line to a
+  text plan that was cut short at that limit.
+
+- [GHSA-3q79-mhp9-2pq2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-3q79-mhp9-2pq2)
+  (Medium): stop a successful password login clearing the client
+  address's count of failed login attempts. Anyone holding a valid
+  account could interleave their own logins with password guesses
+  against other accounts, so the per-address failure limit (by default
+  10 failures in 15 minutes) never tripped; failures now expire only
+  when the rate-limit window passes. OIDC logins were not affected.
+  Behind a reverse proxy, `http.trusted_proxies` must be set so that
+  clients do not share one failure count; the server now warns at
+  start-up when password login is enabled and the list is empty.
+
+- [GHSA-c876-6f62-6xxp](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-c876-6f62-6xxp)
+  (Medium): stop the `count_rows` MCP tool's `where` argument reading
+  other tables. The argument accepted subqueries, set operations such as
+  `UNION`, and functions that read a table or run a query given as text,
+  for example `table_to_xml()` and `query_to_xml()`, so a user granted
+  `count_rows` but not `query_database` could read any other table that
+  the connection's role can read. The argument now accepts only a simple
+  predicate over the named table, rejecting `SELECT`, `TABLE`,
+  `EXISTS`, set operations and trailing clauses such as `ORDER BY` and
+  `LIMIT`; it may call only an allow-list of plain string, numeric,
+  date and time, array, JSON, text search, range and network
+  functions, cast only to an allow-list of built-in base types, and
+  qualify a name only when it is one of the table's own columns;
+  anything more needs `query_database`. The tool also refuses
+  relations in `pg_catalog`, `information_schema`, other `pg_` schemas
+  and those that belong to an extension, and returns only the SQLSTATE
+  of a database error, since the message can quote a row's value. An
+  unquoted column named `fetch` must now be written as `"fetch"`, and
+  a filter that uses field selection such as `(x).field` or a function
+  outside the allow-list is refused.
+
+- [GHSA-gj3p-3mhc-8gr4](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-gj3p-3mhc-8gr4)
+  (Medium): stop connection errors revealing which hosts and ports the
+  collector and server can reach. When the collector could not connect
+  to a monitored server it stored the driver's full error, which the
+  cluster and topology views, `list_connections` and connection alerts
+  returned, and an MCP session on a selected connection, the query
+  endpoints and the MCP query tools could report similar detail; that
+  error names the address and tells a refused connection from a
+  timeout, a TLS failure or a failed password, so a user who could
+  save a connection could use it to probe the network. Each now
+  reports only a generic message such as `unable to connect to the
+  database server` or `Failed to establish database connection`,
+  including when a probe runs out of time before it connects, and a
+  connect that times out during a query is reported as a connection
+  error rather than as a query timeout. The collector records a failed
+  connection no sooner than sixteen seconds after the probe started, so
+  the time at which the message appears no longer shows whether the
+  port refused the connection or did not answer; the collector abandons
+  a host name lookup after five seconds, so set the connection's
+  `hostaddr` for a name whose DNS server answers more slowly; when a
+  host name resolves to more than one address, the collector now
+  connects to the first address only, so set the connection's
+  `hostaddr` where another address should be used. A collector schema
+  migration replaces the error text already stored for connections and
+  in the description of every connection alert, whether active,
+  acknowledged or cleared, and discards any AI analysis cached for those
+  alerts. The collector no longer changes a connection's `updated_at`
+  time when it records or clears a connection error. This removes the
+  cause from the web client and from alerts, so administrators should
+  look in the collector log, or the server log for the server's own
+  connections, for the reason a connection fails.
+
+- [GHSA-j8cf-xq32-w83c](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-j8cf-xq32-w83c)
+  (Medium): make an email channel's Use TLS setting require encryption
+  on every port. On a port other than 465, the alerter and the server's
+  test send used STARTTLS only when the SMTP server offered it, and
+  otherwise sent the message unencrypted, along with the credentials
+  when the server was on a loopback address. They now fail the
+  delivery when the server does not offer STARTTLS or the upgrade
+  fails, including to a relay on a loopback address. With Use TLS off,
+  STARTTLS is still used when offered. Before upgrading, check email
+  channels against the upgrade note in
+  [Configuring Email Channels](admin-guide/notification-channels/email.md#use-tls-and-starttls),
+  because a channel that delivered before may now fail by design
+  rather than through an alerter fault.
+
+- [GHSA-8r4m-xjrg-xgc5](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-8r4m-xjrg-xgc5)
+  (Low): stop login attempts stalling authenticated requests. The
+  server held its authentication store's lock whilst bcrypt checked
+  each submitted password, including for unknown usernames, so a
+  stream of unauthenticated login attempts made every authenticated
+  request wait and processed logins one at a time. The password is
+  now checked with the lock released, and the lock is taken again
+  only to record a failed attempt, apply lockout, or confirm that the
+  account is unchanged before creating the session; creating a user,
+  changing a password, and provisioning or unlinking a federated
+  account also hash before taking the lock.
+
+- [GHSA-mvhj-gj2c-wjr2](https://github.com/pgEdge/ai-dba-workbench/security/advisories/GHSA-mvhj-gj2c-wjr2)
+  (Low): refuse the Azure WireServer address, `168.63.129.16`, as a
+  target for monitored connections, notification deliveries and test
+  sends, whatever `allow_internal_networks` or `allowed_hosts` says.
+  The address is public, so it passed the internal network check; it
+  now joins the always-refused cloud metadata addresses, together with
+  the IPv6 forms that embed it.
+
+- Build with, and require, Go 1.26.12 in place of Go 1.26.11, picking
+  up the security fixes in that release to the `mime`,
+  `mime/multipart` and `net/http` packages, and update
+  `github.com/jackc/pgx/v5` from 5.12.0 to 5.13.0, which fixes a panic
+  in `Rows.Values` when a server sends a row with fewer values than it
+  declared fields
+  ([GHSA-w9rp-vfrh-q8vv](https://github.com/jackc/pgx/security/advisories/GHSA-w9rp-vfrh-q8vv));
+  the server and collector read results from monitored servers with
+  that function. The other Go modules, including `golang.org/x/crypto`
+  v0.62.0 and `github.com/coreos/go-oidc/v3` v3.22.0, and the web
+  client's Node.js dependencies also take minor and patch updates.
+  (#992)
+
+- Send SMTP credentials without TLS only when the address the alerter
+  or the server's test send actually connected to is a loopback
+  address, rather than whenever the SMTP host is named `localhost`,
+  `127.0.0.1` or `::1`; a host named `localhost` that resolves
+  elsewhere no longer receives the credentials in the clear, whilst a
+  local relay reached on any loopback address still works without
+  TLS. (#843)
+
+- Check the supplied password against the stored hash on a failed
+  login for a disabled account, including one locked out after too
+  many failed attempts, rather than returning before any comparison;
+  this removes the large timing difference that showed the account
+  existed but was disabled. (#851)
+
+- Bound the connect to a monitored server at 10 seconds on the query,
+  query validation and database list endpoints and in the MCP tools,
+  and hold any failed connect until the 10 seconds have passed, so
+  that a refused port and a filtered port take the same time to
+  report and the reply time no longer serves as a port scan. The MCP
+  tools and resources now report every failed connect to the selected
+  connection with the same fixed message, which no longer names the
+  cause. A wrong host or port therefore takes 10 seconds to report.
+  (#850)
+
+- Run alert analysis only with its offered tools and declared
+  arguments, pinned to the alerted connection, and to the alerted
+  database for tools that take a database name, so an analysis saved
+  from now on cannot carry another connection's data to users who can
+  see the alert. (#988)
 
 ## [2.0.0-beta1] - 2026-11-12
 

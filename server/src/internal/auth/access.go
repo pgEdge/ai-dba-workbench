@@ -638,7 +638,7 @@ func (rc *RBACChecker) applyScopedMCPPrivileges(
 
 	for _, privID := range scope.MCPPrivileges {
 		priv, privErr := rc.authStore.GetMCPPrivilegeByID(privID)
-		if privErr == nil && priv != nil {
+		if privErr == nil && priv != nil && !isLegacyWildcardRow(priv) {
 			result.MCPPrivileges[priv.Identifier] = true
 		}
 	}
@@ -775,7 +775,7 @@ func (rc *RBACChecker) GetEffectivePrivileges(ctx context.Context) *EffectivePri
 					scopedMCPPrivs := make(map[string]bool)
 					for _, privID := range scope.MCPPrivileges {
 						priv, err := rc.authStore.GetMCPPrivilegeByID(privID)
-						if err == nil && priv != nil {
+						if err == nil && priv != nil && !isLegacyWildcardRow(priv) {
 							// Check if user has this privilege (specific or via wildcard "*")
 							if result.MCPPrivileges[priv.Identifier] || result.MCPPrivileges["*"] {
 								scopedMCPPrivs[priv.Identifier] = true

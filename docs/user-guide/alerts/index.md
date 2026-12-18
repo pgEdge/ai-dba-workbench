@@ -242,6 +242,20 @@ affected connection or database. Existing active alerts remain visible during a
 blackout; the blackout only prevents the alerter from creating new alerts. See
 [Managing Blackouts](blackouts.md) for details on maintenance windows.
 
+## Connection Alerts
+
+The alerter raises a critical connection alert while the
+collector cannot connect to a monitored server, and clears
+the alert once the collector connects again. The alert
+description always reads `unable to connect to the database
+server`, whatever the cause; the description omits the
+address and the reason, so that a user who can save a
+connection cannot use the alert to discover which hosts and
+ports the collector can reach. Connection alerts raised by
+earlier versions are rewritten to the same text on upgrade,
+and any AI analysis cached for them is discarded. The
+collector log records the full error for the administrator.
+
 ## System Alerts
 
 A system alert reports a fault in the Workbench itself rather than in a

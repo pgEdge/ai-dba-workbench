@@ -400,7 +400,7 @@ func TestServer_SetupShutdownHandler_Registers(t *testing.T) {
 // dependencies.
 type shutdownTestToolStub struct{}
 
-func (shutdownTestToolStub) List() []mcp.Tool { return nil }
+func (shutdownTestToolStub) ListForContext(context.Context) []mcp.Tool { return nil }
 func (shutdownTestToolStub) Execute(ctx context.Context, name string, args map[string]any) (mcp.ToolResponse, error) {
 	return mcp.ToolResponse{}, nil
 }

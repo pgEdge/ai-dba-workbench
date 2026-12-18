@@ -10,8 +10,11 @@
 package database
 
 import (
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestLoadMetadataFor_UnknownConnectionHidesConnString checks that the
@@ -281,5 +284,90 @@ func TestClose(t *testing.T) {
 
 	if len(client.connections) != 0 {
 		t.Errorf("After Close(), connections map has %d entries, want 0", len(client.connections))
+	}
+}
+
+func TestVectorColumnInfo(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		typeName sql.NullString
+		dataType string
+		isVector bool
+		dims     int
+	}{
+		{"not vector", sql.NullString{String: "int4", Valid: true}, "integer", false, 0},
+		{"null type name", sql.NullString{}, "vector(3)", false, 0},
+		{"vector with dimensions", sql.NullString{String: "vector", Valid: true}, "vector(1536)", true, 1536},
+		{"vector without dimensions", sql.NullString{String: "vector", Valid: true}, "vector", true, 0},
+		{"dimensions overflow int", sql.NullString{String: "vector", Valid: true}, "vector(99999999999999999999)", true, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			isVector, dims := vectorColumnInfo(tt.typeName, tt.dataType)
+			if isVector != tt.isVector || dims != tt.dims {
+				t.Errorf("vectorColumnInfo(%v, %q) = (%v, %d), want (%v, %d)",
+					tt.typeName, tt.dataType, isVector, dims, tt.isVector, tt.dims)
+			}
+		})
+	}
+}
+
+func TestMetadataLoadFailedReturnsErr(t *testing.T) {
+	t.Parallel()
+	want := errors.New("boom")
+	if got := metadataLoadFailed("postgres://u@192.0.2.1/x", time.Now(), want); got != want {
+		t.Errorf("metadataLoadFailed returned %v, want %v", got, want)
+	}
+}
+
+// TestAddMetadataRow checks that a row with NULL column fields, as the
+// metadata query returns for a relation with no columns, lists the
+// relation without a column, and that column rows accumulate.
+func TestAddMetadataRow(t *testing.T) {
+	md := make(map[string]TableInfo)
+
+	if addMetadataRow(md, metadataRow{schemaName: "s", tableName: "empty", tableType: "TABLE"}) {
+		t.Error("NULL column row: reported a column")
+	}
+	if e, ok := md["s.empty"]; !ok || e.TableType != "TABLE" || e.Columns == nil || len(e.Columns) != 0 {
+		t.Errorf("s.empty = %+v, %v; want a TABLE with an empty column list", e, ok)
+	}
+
+	vec := metadataRow{
+		schemaName:   "s",
+		tableName:    "t",
+		tableType:    "TABLE",
+		tableDesc:    "d",
+		columnName:   sql.NullString{String: "embedding", Valid: true},
+		dataType:     sql.NullString{String: "vector(3)", Valid: true},
+		isNullable:   sql.NullString{String: "YES", Valid: true},
+		typeName:     sql.NullString{String: "vector", Valid: true},
+		isPrimaryKey: true,
+	}
+	if !addMetadataRow(md, vec) {
+		t.Error("column row: reported no column")
+	}
+	idRow := metadataRow{
+		schemaName: "s",
+		tableName:  "t",
+		tableType:  "TABLE",
+		columnName: sql.NullString{String: "id", Valid: true},
+		dataType:   sql.NullString{String: "integer", Valid: true},
+	}
+	if !addMetadataRow(md, idRow) {
+		t.Error("second column row: reported no column")
+	}
+
+	tbl := md["s.t"]
+	if tbl.Description != "d" || len(tbl.Columns) != 2 {
+		t.Fatalf("s.t = %+v, want description d and two columns", tbl)
+	}
+	if c := tbl.Columns[0]; c.ColumnName != "embedding" || !c.IsVectorColumn || c.VectorDimensions != 3 || !c.IsPrimaryKey {
+		t.Errorf("first column = %+v", c)
+	}
+	if c := tbl.Columns[1]; c.ColumnName != "id" || c.DataType != "integer" || c.IsVectorColumn {
+		t.Errorf("second column = %+v", c)
 	}
 }

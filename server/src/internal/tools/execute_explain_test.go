@@ -90,7 +90,7 @@ func TestExecuteExplainValidation(t *testing.T) {
 				"query": "INSERT INTO users (name) VALUES ('test')",
 			},
 			expectError: true,
-			errorMsg:    "Only SELECT queries",
+			errorMsg:    "Only SELECT, WITH, VALUES and TABLE queries",
 		},
 		{
 			name: "UPDATE query rejected",
@@ -98,7 +98,7 @@ func TestExecuteExplainValidation(t *testing.T) {
 				"query": "UPDATE users SET name = 'test'",
 			},
 			expectError: true,
-			errorMsg:    "Only SELECT queries",
+			errorMsg:    "Only SELECT, WITH, VALUES and TABLE queries",
 		},
 		{
 			name: "DELETE query rejected",
@@ -106,7 +106,7 @@ func TestExecuteExplainValidation(t *testing.T) {
 				"query": "DELETE FROM users WHERE id = 1",
 			},
 			expectError: true,
-			errorMsg:    "Only SELECT queries",
+			errorMsg:    "Only SELECT, WITH, VALUES and TABLE queries",
 		},
 		{
 			name: "DDL query rejected",
@@ -114,7 +114,7 @@ func TestExecuteExplainValidation(t *testing.T) {
 				"query": "CREATE TABLE test (id INT)",
 			},
 			expectError: true,
-			errorMsg:    "Only SELECT queries",
+			errorMsg:    "Only SELECT, WITH, VALUES and TABLE queries",
 		},
 	}
 

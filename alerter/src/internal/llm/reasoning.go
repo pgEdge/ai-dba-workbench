@@ -43,9 +43,6 @@ var defaultReasoningModels = map[string]string{
 // caller builds a provider without going through config.NewConfig.
 const DefaultReasoningMaxTokens = 4096
 
-// reasoningTemperature keeps classification deterministic.
-const reasoningTemperature = 0.1
-
 // ErrNoTextContent reports that a reasoning response carried no usable
 // text. The engine treats a Classify error as a tier-3 failure (failing
 // safe to "alert") and records the message, so naming the likely cause
@@ -100,7 +97,6 @@ func (r *libReasoning) chat(ctx context.Context, systemPrompt, prompt string) (s
 		SystemPrompt: systemPrompt,
 		Messages:     []pgllm.Message{pgllm.UserText(prompt)},
 		MaxTokens:    pgllm.Int(r.maxTokens),
-		Temperature:  pgllm.Float(reasoningTemperature),
 	}
 	if r.cacheSystem {
 		req = anthropic.WithSystemCaching(req)
@@ -147,9 +143,10 @@ func (r *libReasoning) ReevaluationSystemPrompt() string {
 // an unset llm.max_tokens can never produce an unusable budget. apiKey and
 // baseURL are passed straight through to the library, and settings (the
 // provider section's reasoning_effort, prompt_caching and extra_body)
-// become the client's defaults.
+// become the client's defaults. A nil temperature is left off every
+// request.
 func newLibReasoning(provider, apiKey, model, baseURL string, maxTokens int,
-	settings llmsettings.Settings) (ReasoningProvider, error) {
+	temperature *float64, settings llmsettings.Settings) (ReasoningProvider, error) {
 	if model == "" {
 		model = defaultReasoningModels[provider]
 	}
@@ -161,6 +158,9 @@ func newLibReasoning(provider, apiKey, model, baseURL string, maxTokens int,
 		APIKey:  apiKey,
 		Model:   model,
 		BaseURL: baseURL,
+	}
+	if temperature != nil {
+		opts.Temperature = pgllm.Float(*temperature)
 	}
 	settings.Apply(&opts)
 	client, err := pgllm.NewClient(provider, opts)

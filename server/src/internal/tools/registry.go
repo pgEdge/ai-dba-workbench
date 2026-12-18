@@ -11,6 +11,8 @@ package tools
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
 )
@@ -47,12 +49,17 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return tool, exists
 }
 
-// List returns all registered tool definitions
+// List returns all registered tool definitions sorted by name. The list
+// is part of the prompt prefix sent to the LLM, so map iteration order
+// would defeat prompt caching.
 func (r *Registry) List() []mcp.Tool {
 	tools := make([]mcp.Tool, 0, len(r.tools))
 	for _, tool := range r.tools {
 		tools = append(tools, tool.Definition)
 	}
+	slices.SortFunc(tools, func(a, b mcp.Tool) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	return tools
 }
 

@@ -22,6 +22,15 @@ curl -X POST http://localhost:8080/mcp/v1 \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
+The response lists only the tools the token may call. Group privileges
+decide which tools the token's owner may use beyond those open to every
+user, and a token with an MCP scope is limited further to the tools in
+that scope, with two exceptions: a scope that includes `query_datastore`
+also allows `describe_datastore`, and every token can call `test_query`;
+see [Managing Tokens](../../admin-guide/managing-users-and-permissions/tokens.md).
+A superuser and a holder of the `*` privilege see every tool unless the
+token's scope narrows them.
+
 ## Monitored Database Tools
 
 These tools operate on monitored database connections. Each tool accepts
@@ -33,12 +42,39 @@ rather than ignoring it.
 
 | Tool | Description |
 |------|-------------|
-| `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
-| `get_schema_info` | Retrieves table and column information from a database. |
+| `query_database` | Executes SQL queries against a monitored database in a read-only transaction and refuses statements it recognises as writes. |
+| `get_schema_info` | Retrieves table and column information from a database; see the note below. |
 | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | `similarity_search` | Performs vector similarity search using pgvector. |
 | `count_rows` | Counts rows in a specified table. |
 | `test_query` | Validates SQL query correctness without executing the query. |
+
+The `get_schema_info` tool returns each matching table's columns when 10 or
+fewer tables match. When more tables match, the tool lists the tables
+instead, 100 per page, with each table's type, column count and description,
+and the line after the scope header states the number of matching tables
+and the offset of the next page. Called with no arguments on a database of
+more than 10 tables, the tool returns a summary of the tables in each
+schema. The tool accepts the following arguments:
+
+- `schema_name` restricts the result to one schema.
+- `table_name` returns the columns of one table and requires `schema_name`.
+- `table_filter` matches part of a table name, ignoring case, in any schema
+  unless `schema_name` is also given.
+- `vector_tables_only` restricts the result to tables with a pgvector column.
+- `detail` selects `auto` (the default), `tables` for the listing only, or
+  `columns` for column detail of up to 10 tables per page; `compact` set to
+  `true` is the same as `tables`.
+- `limit` sets the number of tables per page (at most 100, or 10 with
+  column detail), and `offset` skips tables for paging.
+
+The `execute_explain` and `query_database` tools each run exactly one
+statement. A trailing semicolon is allowed, and input that holds a second
+statement is refused before the tool connects. The `execute_explain` tool
+accepts a `SELECT`, `WITH`, `VALUES` or `TABLE` statement, and
+`query_database` also accepts `SHOW` and `EXPLAIN`; both ignore leading
+comments. Both refuse a `WITH` query that contains `INSERT`, `UPDATE`,
+`DELETE` or `MERGE` outside a string, quoted identifier or comment.
 
 A `SELECT` that calls a function with side effects, such as
 `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `set_config` or
@@ -50,6 +86,42 @@ holds on the connection. The `execute_explain` tool refuses to run
 false. The `test_query` tool refuses such a query when an `ANALYZE` or other
 `EXPLAIN` option precedes it, and the `count_rows` tool refuses such a call in
 its `where` clause in every case.
+
+!!! warning
+
+    These read-only checks are guardrails against accidental writes, not a
+    security boundary. The checks inspect the statement text, so they
+    cannot see SQL that the database builds at runtime, such as a
+    user-defined function that uses PL/pgSQL `EXECUTE`. The privileges of
+    the database role that the connection uses are what prevent writes; see
+    [Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails)
+    for the recommended role setup.
+
+The `query_database` tool returns at most 100 rows by default (`limit`
+accepts up to 1000) as tab-separated values, and bounds the size of
+each result:
+
+- A value longer than 200 characters is truncated and marked with its
+  full length, as in `…[truncated, 1512 chars]`; when the query selects
+  a single column, the cap is 20,000 characters.
+- Output stops before the row that would take it past 20,000
+  characters; the first row is always shown.
+- A `Result` line after the database name states the rows shown,
+  whether more rows exist, the `offset` of the next page and how many
+  values were truncated.
+
+The read-only MCP tools (`query_database`, `execute_explain`, `count_rows`,
+`test_query` and `query_datastore`) always roll back their transaction, so
+nothing a statement creates in it outlives the call.
+
+The `count_rows` tool's `where` clause filters only the named table. The
+clause may use that table's columns, literals, operators and a fixed set of
+built-in functions and types; the tool refuses subqueries, set operations,
+qualified names that are not the table's columns, and any function or type
+outside that set. The tool also refuses system catalog tables and tables
+that belong to an extension, with or without a `where` clause. When the
+database rejects a clause, the reply gives only the error code and a short
+hint.
 
 ## Datastore Tools
 
@@ -216,7 +288,7 @@ The following table describes the `query_datastore` parameters:
 | Parameter | Description |
 |-----------|-------------|
 | `source` | The source to query, as listed by `describe_datastore`; required. |
-| `columns` | The columns to return; defaults to every column of the source, or names the columns to aggregate with the `aggregate` shape. |
+| `columns` | The columns to return; defaults to every column of the source, with text and JSON values longer than 200 characters cut, or names the columns to aggregate with the `aggregate` shape. |
 | `connection_ids` | Limits the results to these connection IDs; defaults to every accessible connection, and naming an inaccessible connection returns an error. Applies only to metric sources and to sources scoped by connection or alert. |
 | `time_start` | The start of the time range, as a relative duration such as `1h` or `7d` counted back from `time_end`, `now`, or an RFC 3339 timestamp; metric sources default to one hour before `time_end`. |
 | `time_end` | The end of the time range, in the same forms as `time_start`; metric sources default to `now`. |
@@ -227,7 +299,7 @@ The following table describes the `query_datastore` parameters:
 | `buckets` | Divides the time range into between 1 and 500 time buckets; `aggregate` shape on a source with a time column only. |
 | `order_by` | An array of at most 20 ordering terms, each with a `column` and an optional `direction` of `asc` or `desc`. |
 | `page` | The page of results to return; defaults to 1. The product of `page` and `page_size` may be at most 100000. |
-| `page_size` | The rows per page; defaults to 100, with a maximum of 1000. |
+| `page_size` | The rows per page; defaults to 50, with a maximum of 200. A value from 201 to 1000 is lowered to 200, and the response says so. |
 | `explain` | When `true`, returns the query plan from `EXPLAIN` (never `EXPLAIN ANALYZE`) instead of rows. Available only to callers who can access every connection, because plan row estimates are computed over the whole table. |
 
 The time range applies only to sources with a time column, and the one-hour
@@ -245,11 +317,22 @@ A filter on a time column takes an RFC 3339 timestamp or `now` as the `value`.
 The server breaks ties in the ordering using the row's key columns, so pages
 are stable when many rows share the same ordering value.
 
-The tool returns results as tab-separated values; when more rows exist, the
-response names the page to request next. Each query runs in a read-only
-transaction with a statement timeout. When a query fails at run time, the tool
-returns a general message rather than the database error, and the server logs
-the detail.
+The tool returns results as tab-separated values. The line before the rows
+gives the row range, the total number of matching rows and, when more rows
+exist, the page to request next; an empty page past the end names the last
+page. The count stops at 100000 rows, so a larger total is reported as more
+than 100000, and the total is left out if counting fails.
+
+When `columns` is omitted, each text or JSON value longer than 200 characters
+is cut to its first 200 characters and marked with the number of characters
+left out; masking runs first, so a cut never exposes part of a masked value.
+Name the column in `columns` to return its values whole. The `aggregate`
+shape returns its `group_by` values whole, so that each group stays
+distinct.
+
+Each query runs in a read-only transaction with a statement timeout. When a
+query fails at run time, the tool returns a general message rather than the
+database error, and the server logs the detail.
 
 ### Querying Change-Tracked Probes
 
@@ -334,7 +417,7 @@ These tools query alert data from the monitoring system.
 
 | Tool | Description |
 |------|-------------|
-| `get_alert_history` | Queries alerts for monitored connections. |
+| `get_alert_history` | Queries alerts for monitored connections, newest first, within an optional `time_start` to `time_end` window; the output states how many alerts matched and the `offset` of the next page. |
 | `get_alert_rules` | Queries alert rules and their effective thresholds. |
 | `get_metric_baselines` | Queries statistical baselines for anomaly detection. |
 | `get_blackouts` | Queries blackout periods and recurring schedules for monitored connections. |
@@ -370,6 +453,11 @@ tool. The following resources are available:
 |--------------|-------------|
 | `pg://system_info` | PostgreSQL server information including version and platform. |
 | `pg://connection_info` | Current database connection details. |
+
+The `pg://connection_info` resource checks access to the selected
+connection on every read. When the caller can no longer access it, the
+resource reports that the connection is no longer accessible and clears
+the selection.
 
 Administrators can disable resources in the server configuration.
 

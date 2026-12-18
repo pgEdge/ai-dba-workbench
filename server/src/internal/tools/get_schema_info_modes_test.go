@@ -77,7 +77,7 @@ func TestGetSchemaInfoModes(t *testing.T) {
 		{
 			name: "compact vector tables",
 			args: map[string]any{"compact": true, "vector_tables_only": true},
-			want: []string{"schema\ttable\ttype\ttable_desc\n", "search\tdocs\tTABLE"},
+			want: []string{"schema\ttable\ttype\tcolumns\ttable_desc\n", "search\tdocs\tTABLE\t2"},
 			notWant: []string{
 				"app\tt00",
 			},

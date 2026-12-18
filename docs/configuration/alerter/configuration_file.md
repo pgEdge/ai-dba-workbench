@@ -47,7 +47,7 @@ PostgreSQL datastore.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `host` | string | `localhost` | Server hostname |
-| `hostaddr` | string | None | Server IP address. Not currently usable: the alerter's PostgreSQL driver does not recognize `hostaddr` and passes it to the server as a setting, so the connection fails. Set `host` to the IP address instead. |
+| `hostaddr` | string | None | Server IP address. The alerter connects to this address instead of looking up `host`, but still verifies the server's SSL certificate against `host`; `hostaddr` must be a literal IPv4 or IPv6 address. |
 | `database` | string | `ai_workbench` | Database name |
 | `username` | string | `postgres` | Database username |
 | `password` | string | None | Database password |
@@ -187,6 +187,11 @@ failed attempt and retries the delivery on the `retry_backoff_minutes`
 schedule. The alerter marks the notification `failed` once the
 `max_retry_attempts` attempts run out.
 
+Each delivery attempt claims its notification for 40 seconds, the 30-second
+attempt limit plus up to 10 seconds to record the outcome, so that no other
+attempt sends the same notification in that time. If the alerter stops during
+an attempt, the notification is retried once the claim expires.
+
 ### Delivery Address Checks
 
 The alerter checks the address of every notification delivery when the
@@ -210,13 +215,14 @@ The alerter refuses some addresses whatever the setting says: the unspecified
 addresses (`0.0.0.0/8` and `::`), link-local unicast and multicast addresses
 (including `169.254.0.0/16`, which holds most cloud instance metadata
 services, and `fe80::/10`), and the metadata addresses `fd00:ec2::254`,
-`fd00:ec2::23`, `fd20:ce::254` and `100.100.100.200`. An address in `::/96`,
-`::ffff:0:0:0/96`, `64:ff9b::/96` or `2002::/16` that embeds one of these
-IPv4 addresses is refused in the same way. An address in the local-use NAT64
-prefix `64:ff9b:1::/48` is refused when the IPv4 address at any RFC 6052
-offset within the prefix is in `169.254.0.0/16` or is `100.100.100.200`; any
-other address in the prefix follows `allow_internal_networks` like the other
-internal ranges. See
+`fd00:ec2::23`, `fd20:ce::254` and `100.100.100.200`, and the Azure
+WireServer address `168.63.129.16`. An address in `::/96`, `::ffff:0:0:0/96`,
+`64:ff9b::/96` or `2002::/16` that embeds one of these IPv4 addresses is
+refused in the same way. An address in the local-use NAT64 prefix
+`64:ff9b:1::/48` is refused when the IPv4 address at any RFC 6052 offset
+within the prefix is in `169.254.0.0/16` or is `100.100.100.200` or
+`168.63.129.16`; any other address in the prefix follows
+`allow_internal_networks` like the other internal ranges. See
 [Connection Security Properties](../server/configuration_file.md#using-the-allow_internal_networks-property)
 for the offsets read.
 

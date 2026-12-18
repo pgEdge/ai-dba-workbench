@@ -224,7 +224,7 @@ every tool in the table:
 
 | Group | Tool | Description |
 |---|---|---|
-| Monitored Database | `query_database` | Executes read-only SQL queries against a monitored database and refuses write statements. |
+| Monitored Database | `query_database` | Executes SQL queries against a monitored database in a read-only transaction and refuses statements it recognises as writes. |
 | Monitored Database | `get_schema_info` | Retrieves table and column information from a database. |
 | Monitored Database | `execute_explain` | Runs EXPLAIN or EXPLAIN ANALYZE on a query. |
 | Monitored Database | `similarity_search` | Performs vector similarity search using pgvector. |
@@ -291,6 +291,22 @@ The command confirms the grant:
 ```console
 Granted privilege 'query_database' to group 'dba-team'
 ```
+
+To grant `All MCP Privileges`, pass `*` as the identifier; quote it so the
+shell does not expand it. The wildcard grant replaces the group's individual
+MCP grants, and `-revoke-privilege` accepts `*` in the same way:
+
+```bash
+./bin/ai-dba-server -grant-privilege -group dba-team -privilege '*'
+```
+
+The command refuses an identifier that is not registered and names the
+`-list-privileges` command, which lists the identifiers you can grant.
+Revoking one privilege from a group that holds `*` reports that the group
+holds it through the wildcard; revoking `*` removes every MCP privilege.
+
+The `*` identifier is reserved for `All MCP Privileges`, so the
+`-register-privilege` command refuses to register a privilege named `*`.
 
 You can revoke an MCP privilege at the command line with the
 `-revoke-privilege` command:

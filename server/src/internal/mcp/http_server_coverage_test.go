@@ -11,10 +11,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -123,30 +128,217 @@ func TestRunHTTPRunsTheShutdownHook(t *testing.T) {
 	}
 }
 
-// TestLoadTLSConfigAppendsTheChain checks that each PEM block in the
-// chain file is appended to the served certificate, and that a missing
-// chain file is reported.
+// TestLoadTLSConfigAppendsTheChain checks that each certificate in the
+// chain file not already served is appended to the served certificate,
+// that other PEM blocks such as private keys are never appended, and
+// that an unreadable, empty or malformed chain file is reported.
 func TestLoadTLSConfigAppendsTheChain(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile := writeSelfSignedCert(t, dir)
+	interFile, _ := writeSelfSignedCert(t, t.TempDir())
 	server := NewServer(&mockToolProvider{})
 
-	tlsConfig, err := server.loadTLSConfig(&HTTPConfig{
-		CertFile: certFile, KeyFile: keyFile, ChainFile: certFile,
+	readPEM := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", path, err)
+		}
+		return data
+	}
+	leafPEM, keyPEM, interPEM := readPEM(certFile), readPEM(keyFile), readPEM(interFile)
+	interBlock, _ := pem.Decode(interPEM)
+
+	writeChain := func(name string, parts ...[]byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, bytes.Join(parts, nil), 0600); err != nil {
+			t.Fatalf("failed to write %s: %v", name, err)
+		}
+		return path
+	}
+
+	tests := []struct {
+		name      string
+		certFile  string
+		chainFile string
+		wantCerts int
+		wantErr   string
+	}{
+		{
+			name:      "intermediate is appended",
+			chainFile: writeChain("chain.pem", interPEM),
+			wantCerts: 2,
+		},
+		{
+			name: "combined file sends no key and no second leaf",
+			chainFile: writeChain("combined.pem", leafPEM, interPEM, keyPEM,
+				[]byte("trailing text\n")),
+			wantCerts: 2,
+		},
+		{
+			name:      "intermediate repeated in the chain file is sent once",
+			chainFile: writeChain("twice.pem", interPEM, interPEM),
+			wantCerts: 2,
+		},
+		{
+			name:      "intermediate already in the certificate file is sent once",
+			certFile:  writeChain("fullchain.pem", leafPEM, interPEM),
+			chainFile: writeChain("only-chain.pem", interPEM),
+			wantCerts: 2,
+		},
+		{
+			name:      "chain file holding only the leaf adds nothing",
+			chainFile: certFile,
+			wantCerts: 1,
+		},
+		{
+			name:      "key-only file is refused",
+			chainFile: keyFile,
+			wantErr:   "no PEM CERTIFICATE blocks found",
+		},
+		{
+			name:      "non-PEM file is refused",
+			chainFile: writeChain("garbage.pem", []byte("not a certificate\n")),
+			wantErr:   "no PEM CERTIFICATE blocks found",
+		},
+		{
+			name: "malformed certificate is refused",
+			chainFile: writeChain("malformed.pem", pem.EncodeToMemory(
+				&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")})),
+			wantErr: "failed to parse certificate",
+		},
+		{
+			name: "undecodable certificate after the leaf is refused",
+			chainFile: writeChain("undecodable.pem", leafPEM, []byte(
+				"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n")),
+			wantErr: "failed to decode a PEM CERTIFICATE block",
+		},
+		{
+			name:      "missing file is refused",
+			chainFile: filepath.Join(dir, "absent-chain.pem"),
+			wantErr:   "failed to read certificate chain",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cf := certFile
+			if tt.certFile != "" {
+				cf = tt.certFile
+			}
+			tlsConfig, err := server.loadTLSConfig(&HTTPConfig{
+				CertFile: cf, KeyFile: keyFile, ChainFile: tt.chainFile,
+			})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("loadTLSConfig returned %v, want an error containing %q",
+						err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadTLSConfig returned %v", err)
+			}
+			served := tlsConfig.Certificates[0].Certificate
+			if len(served) != tt.wantCerts {
+				t.Fatalf("certificate has %d blocks, want %d", len(served), tt.wantCerts)
+			}
+			for i, der := range served {
+				if _, err := x509.ParseCertificate(der); err != nil {
+					t.Errorf("served block %d is not a certificate: %v", i, err)
+				}
+			}
+			if tt.wantCerts == 2 && !bytes.Equal(served[1], interBlock.Bytes) {
+				t.Error("second served certificate is not the intermediate")
+			}
+		})
+	}
+
+	tlsConfig, err := server.loadTLSConfig(&HTTPConfig{CertFile: certFile, KeyFile: keyFile})
+	if err != nil {
+		t.Fatalf("loadTLSConfig returned %v", err)
+	}
+	if tlsConfig.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %#x, want TLS 1.3", tlsConfig.MinVersion)
+	}
+	if tlsConfig.CurvePreferences != nil {
+		t.Errorf("CurvePreferences = %v, want nil so Go's post-quantum default applies",
+			tlsConfig.CurvePreferences)
+	}
+}
+
+// TestLoadTLSConfigHandshake checks over an in-memory connection that
+// the served configuration refuses a TLS 1.2 client, and that a default
+// client negotiates TLS 1.3 with the hybrid X25519MLKEM768 key exchange.
+func TestLoadTLSConfigHandshake(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	certFile, keyFile := writeSelfSignedCert(t, dir)
+	serverConfig, err := NewServer(&mockToolProvider{}).loadTLSConfig(&HTTPConfig{
+		CertFile: certFile, KeyFile: keyFile,
 	})
 	if err != nil {
 		t.Fatalf("loadTLSConfig returned %v", err)
 	}
-	if n := len(tlsConfig.Certificates[0].Certificate); n != 2 {
-		t.Errorf("certificate has %d blocks, want 2 with the chain appended", n)
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatalf("failed to read the certificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to add the test certificate to the root pool")
 	}
 
-	_, err = server.loadTLSConfig(&HTTPConfig{
-		CertFile: certFile, KeyFile: keyFile,
-		ChainFile: filepath.Join(dir, "absent-chain.pem"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "failed to read certificate chain") {
-		t.Errorf("loadTLSConfig returned %v, want a chain read error", err)
+	tests := []struct {
+		name       string
+		maxVersion uint16
+		wantErr    bool
+	}{
+		{name: "TLS 1.2 client is refused", maxVersion: tls.VersionTLS12, wantErr: true},
+		{name: "default client uses TLS 1.3 and ML-KEM", wantErr: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			serverConn, clientConn := net.Pipe()
+			defer clientConn.Close()
+			serverDone := make(chan error, 1)
+			go func() {
+				tlsServer := tls.Server(serverConn, serverConfig)
+				err := tlsServer.Handshake()
+				// Closing unblocks a client still waiting on the pipe.
+				serverConn.Close()
+				serverDone <- err
+			}()
+
+			client := tls.Client(clientConn, &tls.Config{
+				ServerName: "localhost",
+				RootCAs:    roots,
+				MinVersion: tls.VersionTLS12,
+				MaxVersion: tt.maxVersion,
+			})
+			clientErr := client.Handshake()
+			serverErr := <-serverDone
+
+			if tt.wantErr {
+				if clientErr == nil || serverErr == nil {
+					t.Fatalf("handshake errors: client %v, server %v; want both to fail",
+						clientErr, serverErr)
+				}
+				return
+			}
+			if clientErr != nil || serverErr != nil {
+				t.Fatalf("handshake errors: client %v, server %v; want none",
+					clientErr, serverErr)
+			}
+			state := client.ConnectionState()
+			if state.Version != tls.VersionTLS13 {
+				t.Errorf("negotiated version %#x, want TLS 1.3", state.Version)
+			}
+			if state.CurveID != tls.X25519MLKEM768 {
+				t.Errorf("negotiated key exchange %v, want X25519MLKEM768", state.CurveID)
+			}
+		})
 	}
 }
 
@@ -245,8 +437,8 @@ func TestHandleHTTPRequestBodyErrors(t *testing.T) {
 }
 
 // TestHandleHTTPRequestDebugAndTracing runs a successful and a failing
-// request with debug logging and tracing enabled, and checks that the
-// trace file records both. Tracing is process-wide and cannot be
+// request and a notification with debug logging and tracing enabled, and
+// checks that the trace file records all three. Tracing is process-wide and cannot be
 // turned off again, so this enables it for the rest of the package's
 // tests, which do not depend on it. The trace file is set up once in
 // TestMain, so a repeated run appends to it; only the lines this run
@@ -273,13 +465,19 @@ func TestHandleHTTPRequestDebugAndTracing(t *testing.T) {
 	if resp := postMCP(t, server, `{"jsonrpc":"2.0","id":2,"method":"no/such/method"}`); resp.Error == nil {
 		t.Error("an unknown method succeeded")
 	}
+	w := httptest.NewRecorder()
+	server.handleHTTPRequest(w, httptest.NewRequest(http.MethodPost, "/mcp/v1",
+		strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)))
+	if w.Code != http.StatusAccepted {
+		t.Errorf("notification status = %d, want 202", w.Code)
+	}
 
 	data, err := os.ReadFile(traceFile)
 	if err != nil {
 		t.Fatalf("failed to read the trace file: %v", err)
 	}
 	added := data[len(before):]
-	if got := strings.Count(string(added), "\n"); got < 4 {
+	if got := strings.Count(string(added), "\n"); got < 6 {
 		t.Errorf("this run added %d trace entries, want a request and a response for each call:\n%s", got, added)
 	}
 }

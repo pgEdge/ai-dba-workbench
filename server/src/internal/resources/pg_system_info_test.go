@@ -12,6 +12,8 @@ package resources
 import (
 	"strings"
 	"testing"
+
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 func TestParseVersionString(t *testing.T) {
@@ -158,5 +160,14 @@ func TestParseVersionStringWithVariations(t *testing.T) {
 	}
 	if !strings.Contains(result2.Compiler, "gcc") {
 		t.Errorf("Expected compiler to contain 'gcc', got %s", result2.Compiler)
+	}
+}
+
+// TestSystemInfoQueryTagged checks that the system information query
+// carries the marker the Top Queries panel hides (issue #960).
+func TestSystemInfoQueryTagged(t *testing.T) {
+	if !strings.HasPrefix(strings.TrimSpace(systemInfoQuery),
+		"SELECT "+sqlmarker.Comment) {
+		t.Errorf("systemInfoQuery is not tagged: %q", systemInfoQuery)
 	}
 }

@@ -146,6 +146,31 @@ func (d *Datastore) queryMetricValuesWithDBAndObject(ctx context.Context, sql st
 	return results, nil
 }
 
+// queryMetricValuesWithObject executes a SQL query that returns rows with
+// four columns (connection_id, object_name, value, collected_at) and scans
+// them into MetricValue structs with no database. object_name may be NULL,
+// which leaves ObjectName nil.
+func (d *Datastore) queryMetricValuesWithObject(ctx context.Context, sql string) ([]MetricValue, error) {
+	rows, err := d.queryInternal(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []MetricValue
+	for rows.Next() {
+		var mv MetricValue
+		if err := rows.Scan(&mv.ConnectionID, &mv.ObjectName, &mv.Value, &mv.CollectedAt); err != nil {
+			return nil, err
+		}
+		results = append(results, mv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 // GetLatestMetricValues retrieves the most recent values for a metric across all connections.
 // This queries the collected data tables to find current metric values.
 func (d *Datastore) GetLatestMetricValues(ctx context.Context, metricName string) ([]MetricValue, error) {
@@ -164,6 +189,8 @@ func (d *Datastore) GetLatestMetricValues(ctx context.Context, metricName string
 		results, err = d.queryMetricValuesWithDB(ctx, cfg.latestSQL)
 	case scanWithDBObject:
 		results, err = d.queryMetricValuesWithDBAndObject(ctx, cfg.latestSQL)
+	case scanWithObject:
+		results, err = d.queryMetricValuesWithObject(ctx, cfg.latestSQL)
 	default:
 		return nil, fmt.Errorf("unknown scan type for metric %s: %w",
 			metricName, ErrMetricNotSupported)
@@ -238,6 +265,15 @@ func (d *Datastore) dropDeletedConnections(ctx context.Context, values []MetricV
 // the clearWhenAbsent field on metricQueryConfig and GitHub issue #407.
 func (d *Datastore) MetricClearsWhenAbsent(metricName string) bool {
 	return metricRegistry[metricName].clearWhenAbsent
+}
+
+// MetricRefreshesObjectName reports whether an open alert on metricName
+// should take the object_name of each new violating value, rather than
+// keep the one it was raised with. It is false for a metric the registry
+// does not know. See the refreshObjectName field on metricQueryConfig and
+// GitHub issue #985.
+func (d *Datastore) MetricRefreshesObjectName(metricName string) bool {
+	return metricRegistry[metricName].refreshObjectName
 }
 
 // MetricProbeName returns the collector probe that fills the metrics table

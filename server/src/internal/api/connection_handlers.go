@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgedge/ai-workbench/pkg/connstring"
 	"github.com/pgedge/ai-workbench/pkg/sslpaths"
 	"github.com/pgedge/ai-workbench/server/internal/auth"
 	"github.com/pgedge/ai-workbench/server/internal/database"
@@ -49,6 +51,12 @@ type ConnectionHandler struct {
 	// purgeNudge starts the background purge of a deleted connection's
 	// metrics; see SetPurgeNudge. It may be nil.
 	purgeNudge func()
+
+	// queryPoolHook, when set, receives the temporary pool executeQuery
+	// opens, after it has connected and before any statement runs. Tests
+	// use it to close the pool and reach the handler's acquire and begin
+	// failure branches; it is nil in production.
+	queryPoolHook func(*pgxpool.Pool)
 }
 
 // SetDenialRecorder installs the function used to audit refused
@@ -95,18 +103,30 @@ func (h *ConnectionHandler) validateConnectionTarget(w http.ResponseWriter, host
 	if host != nil {
 		if err := h.hostValidator.ValidateHost(*host); err != nil {
 			log.Printf("[ERROR] Invalid host validation: %v", err)
-			RespondError(w, http.StatusBadRequest, "Invalid host")
+			RespondError(w, http.StatusBadRequest, targetRefusalMessage("Invalid host", err))
 			return false
 		}
 	}
 	if hostaddr != nil && *hostaddr != "" {
 		if err := h.hostValidator.ValidateHostAddr(*hostaddr); err != nil {
 			log.Printf("[ERROR] Invalid hostaddr validation: %v", err)
-			RespondError(w, http.StatusBadRequest, "Invalid hostaddr")
+			RespondError(w, http.StatusBadRequest, targetRefusalMessage("Invalid hostaddr", err))
 			return false
 		}
 	}
 	return true
+}
+
+// targetRefusalMessage is the response to a host or hostaddr that
+// validation refused: prefix alone, or, for an always-blocked address,
+// prefix followed by ErrAlwaysBlockedHost's message, which names
+// neither the host nor the address but tells the user that no
+// configuration change will make the target usable.
+func targetRefusalMessage(prefix string, err error) string {
+	if errors.Is(err, ErrAlwaysBlockedHost) {
+		return prefix + ": " + ErrAlwaysBlockedHost.Error()
+	}
+	return prefix
 }
 
 // validateSSLFilePaths checks the sslcert, sslkey and sslrootcert paths
@@ -132,10 +152,39 @@ func (h *ConnectionHandler) validateSSLFilePaths(w http.ResponseWriter, sslCert,
 	return false
 }
 
-// changedSSLPath returns the SSL path an update request supplies, or nil
-// when the request leaves the field out or repeats the stored value, so
-// that validateSSLFilePaths checks only a path the request changes.
-func changedSSLPath(requested *string, stored sql.NullString) *string {
+// validateClientCertPair responds 400 and returns false when a
+// connection would name only one of its client certificate and key.
+// The values are the ones the connection will hold once the request is
+// applied, "" meaning unset. A monitored connection that does not name
+// both sends no client certificate (connstring.NeedsSSLCertModeDisable),
+// so a half pair would silently drop the certificate the user chose;
+// before that rule it failed when pgx parsed it.
+func validateClientCertPair(w http.ResponseWriter, sslCert, sslKey string) bool {
+	if err := connstring.CheckClientCertPair(sslCert, sslKey); err != nil {
+		RespondError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
+// effectiveSSLPath returns the value an SSL path field will hold once an
+// update request is applied: the requested value when the request sets
+// one, and the stored value otherwise.
+func effectiveSSLPath(requested *string, stored sql.NullString) string {
+	if requested != nil {
+		return *requested
+	}
+	if stored.Valid {
+		return stored.String
+	}
+	return ""
+}
+
+// changedValue returns the value an update request supplies for a
+// field, or nil when the request leaves the field out or repeats the
+// stored value, so that validateConnectionTarget and
+// validateSSLFilePaths check only a value the request changes.
+func changedValue(requested *string, stored sql.NullString) *string {
 	if requested != nil && stored.Valid && *requested == stored.String {
 		return nil
 	}
@@ -234,7 +283,7 @@ func (h *ConnectionHandler) handleConnections(w http.ResponseWriter, r *http.Req
 
 // listConnections handles GET /api/v1/connections
 func (h *ConnectionHandler) listConnections(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	connections, err := h.datastore.GetAllConnections(ctx)
@@ -368,6 +417,9 @@ func (h *ConnectionHandler) createConnection(w http.ResponseWriter, r *http.Requ
 	if !h.validateSSLFilePaths(w, req.SSLCert, req.SSLKey, req.SSLRootCert) {
 		return
 	}
+	if !validateClientCertPair(w, derefString(req.SSLCert), derefString(req.SSLKey)) {
+		return
+	}
 
 	// Validate port
 	if err := h.hostValidator.ValidatePort(req.Port); err != nil {
@@ -376,7 +428,7 @@ func (h *ConnectionHandler) createConnection(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	// Create connection
@@ -507,7 +559,7 @@ func (h *ConnectionHandler) getConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	conn, err := h.datastore.GetConnection(ctx, id)
@@ -545,7 +597,7 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 
 	hasManageConns := h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	conn, ok := h.loadConnectionForChange(ctx, w, r, id, "update")
@@ -582,20 +634,31 @@ func (h *ConnectionHandler) updateConnection(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Validate host and hostaddr if being updated (SSRF protection)
-	if !h.validateConnectionTarget(w, req.Host, req.HostAddr) {
+	// The server dialog sends the host and every SSL path back on each
+	// save, so only a value that differs from the stored one is checked
+	// (SSRF protection for the host and hostaddr): a stored target that
+	// the current rules would refuse, such as one the always-blocked
+	// floor now catches, must not block an unrelated edit, whilst any
+	// newly entered value is still held to them. The stored values are
+	// checked again when the server connects (BuildConnectionString and
+	// the dial policy for the target, checkStoredSSLPaths for the SSL
+	// paths), so leaving them in place grants nothing.
+	if !h.validateConnectionTarget(w,
+		changedValue(req.Host, sql.NullString{String: conn.Host, Valid: true}),
+		changedValue(req.HostAddr, conn.HostAddr)) {
 		return
 	}
-	// The server dialog sends every SSL path back on each save, so only
-	// a path that differs from the stored one is checked: a value stored
-	// before the path rules existed must not block an unrelated edit,
-	// whilst any newly entered path is still held to them. The stored
-	// value is checked again when the server connects
-	// (BuildConnectionString), so leaving it in place grants nothing.
 	if !h.validateSSLFilePaths(w,
-		changedSSLPath(req.SSLCert, conn.SSLCert),
-		changedSSLPath(req.SSLKey, conn.SSLKey),
-		changedSSLPath(req.SSLRootCert, conn.SSLRootCert)) {
+		changedValue(req.SSLCert, conn.SSLCert),
+		changedValue(req.SSLKey, conn.SSLKey),
+		changedValue(req.SSLRootCert, conn.SSLRootCert)) {
+		return
+	}
+	// The pair is checked as it will be stored, so an update cannot
+	// leave a connection, new or legacy, holding only one of the two.
+	if !validateClientCertPair(w,
+		effectiveSSLPath(req.SSLCert, conn.SSLCert),
+		effectiveSSLPath(req.SSLKey, conn.SSLKey)) {
 		return
 	}
 
@@ -663,7 +726,7 @@ func (h *ConnectionHandler) deleteConnection(w http.ResponseWriter, r *http.Requ
 
 	hasManageConns := h.rbacChecker.HasAdminPermission(r.Context(), auth.PermManageConnections)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	conn, ok := h.loadConnectionForChange(ctx, w, r, id, "delete")
@@ -703,6 +766,11 @@ func (h *ConnectionHandler) deleteConnection(w http.ResponseWriter, r *http.Requ
 
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// listDatabasesTimeout bounds listing a connection's databases. The
+// listing runs on the monitored server, not the datastore, so it is not
+// raised by Datastore.QueryTimeout.
+const listDatabasesTimeout = 30 * time.Second
 
 // Refusal messages for a caller who can see a connection but may not
 // change it.
@@ -768,7 +836,7 @@ func (h *ConnectionHandler) listDatabases(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), listDatabasesTimeout)
 	defer cancel()
 
 	databases, err := h.datastore.ListDatabases(ctx, connectionID)
@@ -832,7 +900,7 @@ func (h *ConnectionHandler) getCurrentConnection(w http.ResponseWriter, r *http.
 	}
 
 	// Get connection details
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	conn, err := h.datastore.GetConnection(ctx, session.ConnectionID)
@@ -885,7 +953,7 @@ func (h *ConnectionHandler) setCurrentConnection(w http.ResponseWriter, r *http.
 	}
 
 	// Verify the connection exists
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	conn, err := h.datastore.GetConnection(ctx, req.ConnectionID)
@@ -930,7 +998,7 @@ func (h *ConnectionHandler) getConnectionContext(w http.ResponseWriter, r *http.
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
 	connCtx, err := h.datastore.GetConnectionContext(ctx, connectionID)
@@ -990,7 +1058,7 @@ func (h *ConnectionHandler) handleGetConnectionCluster(w http.ResponseWriter, r 
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	info, err := h.datastore.GetConnectionClusterInfo(ctx, connectionID)
@@ -1087,7 +1155,7 @@ func (h *ConnectionHandler) handleUpdateConnectionCluster(w http.ResponseWriter,
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.ShortQueryTimeout)
 	defer cancel()
 
 	// A caller must not move a connection into a cluster whose members

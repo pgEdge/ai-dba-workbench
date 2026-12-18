@@ -102,6 +102,7 @@ type OpenAPISchema struct {
 	Enum                 []string                  `json:"enum,omitempty"`
 	Default              any                       `json:"default,omitempty"`
 	Nullable             bool                      `json:"nullable,omitempty"`
+	Minimum              *int                      `json:"minimum,omitempty"`
 	Example              any                       `json:"example,omitempty"`
 }
 
@@ -133,7 +134,7 @@ func BuildOpenAPISpec() *OpenAPISpec {
 		OpenAPI: "3.0.3",
 		Info: OpenAPIInfo{
 			Title:       "AI DBA Workbench API",
-			Version:     "2.0.0-beta1",
+			Version:     "2.0.0-beta2",
 			Description: "REST API for AI DBA Workbench - PostgreSQL monitoring and AI-assisted database administration",
 		},
 		Servers: []OpenAPIServer{
@@ -271,8 +272,8 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"username":           {Type: "string", Description: "Database username"},
 				"password":           {Type: "string", Description: "Database password"},
 				"ssl_mode":           {Type: "string", Description: "SSL mode"},
-				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
-				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"},
+				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"},
 				"ssl_root_cert_path": {Type: "string", Description: "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
 				"is_shared":          {Type: "boolean", Description: "Whether the connection is shared"},
 				"is_monitored":       {Type: "boolean", Description: "Whether the connection is monitored"},
@@ -290,8 +291,8 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"username":           {Type: "string", Description: "Database username"},
 				"password":           {Type: "string", Description: "Database password"},
 				"ssl_mode":           {Type: "string", Description: "SSL mode"},
-				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
-				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
+				"ssl_cert_path":      {Type: "string", Description: "Absolute path of the client SSL certificate file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_key_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"},
+				"ssl_key_path":       {Type: "string", Description: "Absolute path of the client SSL private key file, which the server reads itself when it connects. The path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file. Set together with ssl_cert_path, or leave both empty: a request that would leave the connection with only one of the two is refused with status 400, and without both no client certificate is sent"},
 				"ssl_root_cert_path": {Type: "string", Description: "Absolute path of the root certificate file that verifies the database server certificate, or system to use the platform trust store, which is always allowed. The server reads the file itself when it connects. A path must not contain '..' or a control character, and must resolve, following symbolic links, to a location inside the directory named by the server's connection_security.ssl_cert_dir option; while that option is unset, any path is refused with status 400. An empty string names no file"},
 				"is_shared":          {Type: "boolean", Description: "Whether the connection is shared"},
 				"is_monitored":       {Type: "boolean", Description: "Whether the connection is monitored"},
@@ -506,7 +507,8 @@ func buildSchemas() map[string]*OpenAPISchema {
 			},
 		},
 		"AlertCountsResult": {
-			Type: "object",
+			Type:     "object",
+			Required: []string{"total", "by_server", "by_severity", "system"},
 			Properties: map[string]*OpenAPISchema{
 				"total": {Type: "integer", Format: "int64", Description: "Active alerts the caller may see, system alerts included"},
 				"by_server": {
@@ -514,7 +516,20 @@ func buildSchemas() map[string]*OpenAPISchema {
 					AdditionalProperties: &OpenAPISchema{Type: "integer", Format: "int64"},
 					Description:          "Active alert count keyed by connection ID; system alerts are never included",
 				},
+				"by_severity": {
+					Ref: "#/components/schemas/AlertSeverityCounts",
+				},
 				"system": {Type: "integer", Format: "int64", Description: "Active system alerts, which belong to no connection"},
+			},
+		},
+		"AlertSeverityCounts": {
+			Type:        "object",
+			Description: "Active alert counts by severity, from the same snapshot as the other counts; every alert counted in total is counted here, system alerts included, so the three fields sum to total",
+			Required:    []string{"critical", "warning", "info"},
+			Properties: map[string]*OpenAPISchema{
+				"critical": {Type: "integer", Format: "int64", Description: "Active critical alerts"},
+				"warning":  {Type: "integer", Format: "int64", Description: "Active warning alerts"},
+				"info":     {Type: "integer", Format: "int64", Description: "Active info alerts"},
 			},
 		},
 		"AcknowledgeRequest": {
@@ -951,8 +966,8 @@ func buildSchemas() map[string]*OpenAPISchema {
 					Type:  "array",
 					Items: &OpenAPISchema{Ref: "#/components/schemas/Message"},
 				},
-				"max_tokens":    {Type: "integer", Description: "Maximum tokens to target", Default: 100000},
-				"recent_window": {Type: "integer", Description: "Number of recent messages to always keep", Default: 10},
+				"max_tokens":    {Type: "integer", Description: "Maximum tokens to target; 0 uses the default", Default: 100000, Minimum: new(0)},
+				"recent_window": {Type: "integer", Description: "Number of recent messages to always keep; 0 uses the default", Default: 10, Minimum: new(0)},
 				"keep_anchors":  {Type: "boolean", Description: "Keep anchor messages"},
 				"options":       {Type: "object", Description: "Advanced compaction options"},
 			},
@@ -1294,7 +1309,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"auth_type":      {Type: "string", Description: "Webhook auth type (e.g. bearer, basic)", Nullable: true},
 				"smtp_host":      {Type: "string", Description: "SMTP host (email)", Nullable: true},
 				"smtp_port":      {Type: "integer", Description: "SMTP port (email)"},
-				"smtp_use_tls":   {Type: "boolean", Description: "Whether the SMTP connection uses TLS"},
+				"smtp_use_tls":   {Type: "boolean", Description: "Whether the SMTP connection requires TLS: implicit TLS on port 465, and STARTTLS on any other port"},
 				"from_address":   {Type: "string", Description: "From address (email)", Nullable: true},
 				"from_name":      {Type: "string", Description: "From name (email)", Nullable: true},
 				// The Telegram chat ID addresses the destination chat
@@ -1351,7 +1366,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"smtp_port":               {Type: "integer", Description: "SMTP port (email)"},
 				"smtp_username":           {Type: "string", Description: "SMTP username (email). On PUT: omit to keep existing, empty string to clear, value to replace."},
 				"smtp_password":           {Type: "string", Description: "SMTP password (email). On PUT: omit to keep existing, empty string to clear, value to replace."},
-				"smtp_use_tls":            {Type: "boolean", Description: "Use TLS for SMTP (email)"},
+				"smtp_use_tls":            {Type: "boolean", Description: "Require TLS for SMTP (email): implicit TLS on port 465, and STARTTLS on any other port. Defaults to true on POST"},
 				"from_address":            {Type: "string", Description: "From address (email)"},
 				"from_name":               {Type: "string", Description: "From name (email)"},
 				"telegram_bot_token":      {Type: "string", Description: "Telegram bot token, in the form <bot id>:<token> (telegram). Required on POST for telegram channels and ignored on POST for every other channel type. On PUT: omit to keep existing, empty string to clear, value to replace. A PUT that changes channel_type to telegram revalidates the stored token. Never returned; the response exposes telegram_bot_token_set instead."},
@@ -1492,17 +1507,25 @@ func buildSchemas() map[string]*OpenAPISchema {
 						"\"1h\" or \"custom\"; \"1h\" when the parameter " +
 						"was omitted"},
 				"time_start": {Type: "string", Format: "date-time",
-					Description: "Start of the resolved window"},
+					Description: "Start of the first bucket: the resolved " +
+						"window start, or up to one bucket earlier when " +
+						"the bucket width does not divide the window, so " +
+						"that every bucket is full and the last ends at " +
+						"time_end"},
 				"time_end": {Type: "string", Format: "date-time",
 					Description: "End of the resolved window"},
 				"bucket_seconds": {Type: "integer",
 					Description: "Width of one bucket in whole seconds, as " +
-						"the query used it, with a one second floor"},
+						"the query used it: the window over the bucket " +
+						"count, rounded up, with a one second floor"},
 				"buckets": {Type: "integer",
-					Description: "Number of buckets the window was divided " +
-						"into: the requested count, reduced when the " +
-						"probe's collection interval is too wide to fill " +
-						"that many"},
+					Description: "Number of buckets covering the window " +
+						"from time_start up to but excluding time_end, " +
+						"and so the most points a series holds: the " +
+						"requested count, reduced when the probe's " +
+						"collection interval is too wide to fill that " +
+						"many, or when rounding the width up to whole " +
+						"seconds covers the window in fewer"},
 				"aggregation": {Type: "string",
 					Description: "Aggregation applied within each bucket"},
 				"series": {Type: "array",
@@ -1652,7 +1675,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 				"size_pretty":        {Type: "string", Description: "Human-readable database size"},
 				"cache_hit_ratio":    {Ref: "#/components/schemas/CacheHitRatioData"},
 				"transaction_rate":   {Type: "number", Description: "Transactions per second"},
-				"dead_tuple_ratio":   {Type: "number", Description: "Dead tuples as a percentage of live plus dead tuples"},
+				"dead_tuple_ratio":   {Type: "number", Description: "Dead tuples as a percentage of live plus dead tuples across the database's user tables in the latest pg_stat_all_tables snapshot of the window, excluding the pg_catalog, information_schema and pg_toast* schemas as pg_stat_user_tables does; 0 when the database has no user tuples"},
 				"active_connections": {Type: "integer", Description: "Backends connected to the database at the most recent collection"},
 			},
 		},
@@ -1661,7 +1684,7 @@ func buildSchemas() map[string]*OpenAPISchema {
 			Properties: map[string]*OpenAPISchema{
 				"queryid":              {Type: "string", Description: "Query ID as a decimal string, since the 64-bit value cannot be represented exactly in JavaScript"},
 				"database_name":        {Type: "string", Description: "Database name where the query was executed, resolved from pg_stat_statements.dbid; when the dbid cannot be resolved, one of the databases the statistics were collected through"},
-				"sample_database_name": {Type: "string", Description: "Database the statistics were collected through, which is the database_name of the query's pg_stat_statements metric rows; pass this, not database_name, to /api/v1/metrics/query for the query's time series"},
+				"sample_database_name": {Type: "string", Description: "The database_name of the pg_stat_statements metric row this entry's lifetime figures come from, which is the newest row in the window in which the query ran, or the newest row when it ran in none. The collector stores the statement's own database there, resolved from dbid, but rows from earlier collectors, and statements whose database has been dropped, carry the database the statistics were collected through instead, so for the query's time series pass the statement's database as statement_database_name to /api/v1/metrics/query, without database_name"},
 				"username":             {Type: "string", Description: "Database role that ran the query; empty when the role could not be resolved"},
 				"query":                {Type: "string", Description: "Query text, cut to 65,536 characters, with passwords in known forms masked as ******** on a best-effort basis; a password in another form is returned as stored"},
 				"calls":                {Type: "integer", Format: "int64", Description: "Total call count"},
@@ -2576,11 +2599,14 @@ func buildPaths() map[string]OpenAPIPathItem {
 
 		"/alerts/counts": {
 			Get: &OpenAPIOperation{
-				Summary:     "Get alert counts by server",
-				Description: "Returns counts of active alerts grouped by server, with system alerts counted separately",
+				Summary:     "Get alert counts by server and severity",
+				Description: "Returns counts of active alerts grouped by server and by severity from one snapshot, with system alerts counted separately. With connection_ids, the counts cover only those of the listed connections the caller may see, and system alerts are left out",
 				OperationID: "getAlertCounts",
 				Tags:        []string{"Alerts"},
 				Security:    bearerAuth,
+				Parameters: []OpenAPIParameter{
+					queryParamString("connection_ids", "Count only these connection IDs (comma-separated), intersected with the connections the caller may see; invalid entries are ignored, and system alerts are excluded"),
+				},
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("AlertCountsResult", "Alert counts"),
 					"401": jsonResponse("ErrorResponse", "Unauthorized"),
@@ -2739,7 +2765,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/timeline/events": {
 			Get: &OpenAPIOperation{
 				Summary:     "List timeline events",
-				Description: "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, or the whole of any other credential value, masked as ********",
+				Description: "Returns timeline events within a time range. A configuration change to a setting that can hold a credential, such as primary_conninfo, is still reported, with the passwords in a connection string, the arguments and environment variable values of an archive or recovery command such as archive_command, or the whole of any other credential value, masked as ********",
 				OperationID: "listTimelineEvents",
 				Tags:        []string{"Timeline"},
 				Security:    bearerAuth,
@@ -3895,14 +3921,27 @@ func buildPaths() map[string]OpenAPIPathItem {
 					queryParamString("statement_database_name",
 						"pg_stat_statements only, with exactly one "+
 							"connection: keep the rows of statements that "+
-							"ran in this database. database_name on that "+
-							"probe names the database the statistics were "+
-							"collected through, which carries every "+
-							"database's statements, so this is the filter "+
-							"that matches a Top Queries row. A statement "+
+							"ran in this database. The collector stores "+
+							"the statement's own database in database_name, "+
+							"but rows from earlier collectors name the "+
+							"database the statistics were collected "+
+							"through, which carries every database's "+
+							"statements, so this is the filter that "+
+							"matches a Top Queries row. A statement "+
 							"whose database ID no longer resolves to a name "+
 							"is attributed to the database it was collected "+
-							"through, as Top Queries does"),
+							"through, as Top Queries does. Omit "+
+							"database_name with it: the database the "+
+							"statistics are collected through can change "+
+							"between collections, and each reading is "+
+							"counted once whichever database it was "+
+							"collected through"),
+					queryParamBool("exclude_system_schemas",
+						"Exclude pg_catalog, information_schema and "+
+							"pg_toast* schemas, as pg_stat_user_tables "+
+							"does and as on /metrics/latest. Only for a "+
+							"probe with a schemaname column; any other "+
+							"probe is rejected with 400"),
 					queryParamInt("buckets", "Number of time buckets, "+
 						"1 to 500 (default 150). The count is clamped so "+
 						"that no bucket is narrower than the probe's "+
@@ -3923,10 +3962,24 @@ func buildPaths() map[string]OpenAPIPathItem {
 						"it advanced by, or a session time counter suffixed "+
 						"with _sessions for the average number of sessions "+
 						"it represents; or dead_tuple_ratio on a probe "+
-						"exposing n_live_tup and n_dead_tup. A real column of "+
+						"exposing n_live_tup and n_dead_tup, computed from "+
+						"the live and dead tuples totalled across every "+
+						"relation the filters keep at each sample (a "+
+						"sample with no tuples, or with "+
+						"exclude_system_schemas no user relations, is "+
+						"0). Within a bucket, last takes the percentage "+
+						"of the latest sample's totals, while avg, sum, "+
+						"min and max all add up the live and dead totals "+
+						"of every sample in the bucket and take the "+
+						"percentage of those sums, so a bucket can be "+
+						"nonzero under avg although its latest sample is "+
+						"0. A real column of "+
 						"that name always takes precedence, and a suffix on "+
 						"a column of the wrong kind (for example _per_sec "+
-						"on a gauge) is rejected with 400."),
+						"on a gauge) is rejected with 400. Applies to "+
+						"bucketed queries only: when limit or order_by "+
+						"is set, the endpoint returns the latest raw rows "+
+						"and ignores metrics."),
 				},
 				Responses: map[string]OpenAPIResponse{
 					"200": jsonResponse("MetricsQueryResult", "Metrics query results"),
@@ -4042,7 +4095,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/metrics/database-summaries": {
 			Get: &OpenAPIOperation{
 				Summary:     "Get database summaries",
-				Description: "Returns per-database summaries for a connection",
+				Description: "Returns per-database summaries for a connection, ordered by database name",
 				OperationID: "getDatabaseSummaries",
 				Tags:        []string{"Metrics"},
 				Security:    bearerAuth,
@@ -4164,7 +4217,7 @@ func buildPaths() map[string]OpenAPIPathItem {
 		"/metrics/latest": {
 			Get: &OpenAPIOperation{
 				Summary:     "Get latest probe snapshot",
-				Description: "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
+				Description: "Returns the most recent collected row for each unique entity in a probe table, with optional filtering, sorting, and pagination. Credentials are masked on a best-effort basis: a connection string setting such as primary_conninfo is returned as stored only when the masking finds no password in it (as when the collector has already masked its passwords), an archive or recovery command such as archive_command is returned as stored only when it is already in the redacted form the collector stores, keeping its program name, other credential settings, secret hba options, non-empty hba errors and passwords in known forms in free text are replaced with ********, free text is cut to 65,536 characters, row images are returned as text, and secret-named columns are omitted. A password in another form is returned as stored",
 				OperationID: "getLatestSnapshot",
 				Tags:        []string{"Metrics"},
 				Security:    bearerAuth,

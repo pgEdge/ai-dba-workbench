@@ -73,6 +73,44 @@ healthy one at all. (A wholly unreachable server is far cheaper,
 around 1.5 to 2 slots, because `connect_timeout=10` fails its connect
 in ten seconds.)
 
+When that timeout expires, `executeProbeForConnection` stores
+`database.StoredConnectionError` and removes the pool only if the
+initial `GetConnection` failed (nothing was connected); a probe that
+connected and then ran out of time records a failed `probe_availability`
+row instead. A timeout spent waiting for one of the connection's
+`max_connections_per_server` slots is neither: `GetConnectionForDatabase`
+wraps `database.ErrNoConnectionSlot`, and the scheduler logs it through
+`logSlotWait` and skips the run without marking the server offline,
+because a busy server is reachable and `RemovePool` would block on the
+connections other probes hold. `stored_connection_error_test.go` and
+`TestExecuteProbe_ConnectionRequestFailures` cover the three cases.
+A changed error is not written until `failedConnectFloor`
+(`database.MonitoredLookupTimeout`, 5 s, plus
+`database.MonitoredConnectTimeout`, 10 s, plus `failedConnectMargin`,
+1 s, for the setup between the probe's start and pgx's dial) has passed
+since the probe started, so a refused port and a filtered one are
+stored at the same time. pgx resolves the host on the caller's context
+before its `connect_timeout` starts, so the pool's `BeforeConnect` wraps
+the lookup in `lookupWithin(MonitoredLookupTimeout, ...)` (inside
+`resolveOnce`, so `prefer` waits for it once); without that bound a
+slow DNS answer delays a filtered port past the floor but not a refused
+one. Changing either constant without the floor reopens the gap.
+`scheduleFailedConnect` defers the write to a per-connection timer
+(`ps.afterFunc`, tracked in `ps.wg`, one per connection in
+`ps.pendingFailures`), so the probe releases its slots at once; only a
+probe that executed (`executed`) cancels it
+(`TestExecuteProbeForConnection_CancelsHeldFailure` pins the call and
+its gate), and `Stop` drops them. The
+floor holds only because `firstAddressOnly` in `monitored_pool.go`
+truncates the lookup to one address (pgx gives each address its own
+`connect_timeout`) and the pool's `BeforeConnect` wraps each connect's
+lookup in `resolveOnce`, so the TLS and plain-text attempts of
+`sslmode=prefer` dial the same address even when the name's records
+rotate. The integration TestMain records the production
+floor in `productionFailedConnectFloor`, then sets
+`defaultFailedConnectFloor = 0`; tests inject `ps.now` and a
+`fakeTimers.afterFunc` rather than waiting.
+
 `scheduler.max_concurrent_probes_per_connection` (default 2) is the
 answer: each connection gets its own counting semaphore in
 `ps.connSlots`, created lazily by `connSlotsFor` on first acquisition.

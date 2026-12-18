@@ -38,6 +38,14 @@ func HandleCompact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Messages array cannot be empty", http.StatusBadRequest)
 		return
 	}
+	if req.MaxTokens < 0 {
+		http.Error(w, "max_tokens cannot be negative", http.StatusBadRequest)
+		return
+	}
+	if req.RecentWindow < 0 {
+		http.Error(w, "recent_window cannot be negative", http.StatusBadRequest)
+		return
+	}
 
 	// Set defaults for optional fields
 	if req.MaxTokens == 0 {

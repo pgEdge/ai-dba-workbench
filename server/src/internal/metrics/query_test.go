@@ -371,7 +371,7 @@ func TestBuildMetricsQuery(t *testing.T) {
 			t.Errorf("nil QueryID changed SQL:\n%s\n---\n%s",
 				withoutField, withEmptyField)
 		}
-		if strings.Contains(withEmptyField, "queryid") {
+		if strings.Contains(withEmptyField, "queryid = $") {
 			t.Error("nil QueryID must not add a queryid clause")
 		}
 		if len(argsA) != len(argsB) {
@@ -563,6 +563,10 @@ func TestToFloat64(t *testing.T) {
 			if result != tt.expected {
 				t.Errorf("toFloat64(%v) = %v, want %v",
 					tt.input, result, tt.expected)
+			}
+			if r, o := ToFloat64(tt.input); r != result || o != ok {
+				t.Errorf("ToFloat64(%v) = %v, %v; toFloat64 gave %v, %v",
+					tt.input, r, o, result, ok)
 			}
 		})
 	}
@@ -2042,6 +2046,10 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 		for _, c := range []string{
 			`SUM("n_live_tup")`,
 			`SUM("n_dead_tup")`,
+			// The bucket stage sums the per-sample totals for any
+			// aggregation but last.
+			`CASE WHEN SUM("live_tup") + SUM("dead_tup") = 0 THEN 0`,
+			`ELSE SUM("dead_tup")::float`,
 			`* 100.0`,
 			`END AS dead_tuple_ratio`,
 			`ratio_buckets.dead_tuple_ratio`,
@@ -2053,6 +2061,9 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 		}
 		if strings.Contains(query, "rate_buckets") {
 			t.Error("ratio-only query should not reference rate_buckets")
+		}
+		if strings.Contains(query, "array_agg(") {
+			t.Errorf("avg must not take the last sample:\n%s", query)
 		}
 		if len(args) != 4 {
 			t.Errorf("expected 4 args, got %d", len(args))
@@ -2240,7 +2251,7 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("dead_tuple_ratio last uses latest sample not SUM", func(t *testing.T) {
+	t.Run("dead_tuple_ratio last uses latest sample's totals", func(t *testing.T) {
 		query, _, err := BuildDerivedMetricsQuery(
 			"pg_stat_all_tables",
 			[]DerivedMetric{{
@@ -2251,9 +2262,16 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		// The relations of each sample are totalled first, and "last"
+		// then picks the latest sample's totals, never one relation's
+		// raw counts (issue #869).
 		for _, c := range []string{
-			`(array_agg("n_live_tup" ORDER BY collected_at DESC))[1]`,
-			`(array_agg("n_dead_tup" ORDER BY collected_at DESC))[1]`,
+			`SUM("n_live_tup") AS live_tup`,
+			`SUM("n_dead_tup") AS dead_tup`,
+			`GROUP BY collected_at`,
+			`(array_agg("live_tup" ORDER BY collected_at DESC))[1]`,
+			`(array_agg("dead_tup" ORDER BY collected_at DESC))[1]`,
+			`FROM ratio_samples`,
 			`END AS dead_tuple_ratio`,
 			`* 100.0`,
 		} {
@@ -2261,9 +2279,52 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 				t.Errorf("query missing %q\n---\n%s", c, query)
 			}
 		}
-		if strings.Contains(query, `SUM("n_live_tup")`) ||
-			strings.Contains(query, `SUM("n_dead_tup")`) {
-			t.Errorf("last aggregation should not SUM tuple counts:\n%s", query)
+		if strings.Contains(query, `array_agg("n_live_tup"`) ||
+			strings.Contains(query, `array_agg("n_dead_tup"`) {
+			t.Errorf("last aggregation must not pick a single relation's counts:\n%s", query)
+		}
+	})
+
+	t.Run("exclude system schemas filters every derived CTE", func(t *testing.T) {
+		query, args, err := BuildDerivedMetricsQuery(
+			"pg_stat_all_tables",
+			[]DerivedMetric{
+				{OutputName: "dead_tuple_ratio", Kind: DerivedDeadTupleRatio},
+				{OutputName: "seq_scan_per_sec", BaseColumn: "seq_scan", Kind: DerivedPerSec},
+			},
+			[]string{"schemaname", "relname"}, nil, 1, start, end, 60, "last",
+			MetricFilters{ExcludeSystemSchemas: true}, testMaxElapsed)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// The rate samples and the rate lookback's pre-window sample
+		// lookup filter rows with it in their WHERE clauses.
+		rateCTE := query[strings.Index(query, "rate_samples AS ("):strings.Index(query, "rate_buckets AS (")]
+		if n := strings.Count(rateCTE, SystemSchemaPredicate); n != 2 {
+			t.Errorf("expected the system-schema predicate in the rate "+
+				"samples and lookback, found %d:\n%s", n, rateCTE)
+		}
+		// The ratio samples keep every row of the sample in WHERE, so a
+		// sample with only system relations still exists, and apply the
+		// predicate to the sums instead, counting such a sample as 0.
+		ratioCTE := query[strings.Index(query, "ratio_samples AS ("):strings.Index(query, "ratio_buckets AS (")]
+		userRows := "FILTER (WHERE " + SystemSchemaPredicate + ")"
+		for _, c := range []string{
+			`CASE WHEN COUNT(*) ` + userRows + ` = 0 THEN 0 ELSE SUM("n_live_tup") ` + userRows + ` END AS live_tup`,
+			`CASE WHEN COUNT(*) ` + userRows + ` = 0 THEN 0 ELSE SUM("n_dead_tup") ` + userRows + ` END AS dead_tup`,
+		} {
+			if !strings.Contains(ratioCTE, c) {
+				t.Errorf("ratio samples missing %q:\n%s", c, ratioCTE)
+			}
+		}
+		where := ratioCTE[strings.Index(ratioCTE, "WHERE connection_id"):]
+		if strings.Contains(where, SystemSchemaPredicate) {
+			t.Errorf("ratio samples must not drop system rows in WHERE:\n%s", ratioCTE)
+		}
+		// The predicate binds nothing: 4 base arguments plus the gap
+		// bound and lookback bound of the rate CTE.
+		if len(args) != 6 {
+			t.Errorf("expected 6 args, got %d: %v", len(args), args)
 		}
 	})
 
@@ -2416,15 +2477,19 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			// Both stages: the per-sample totals, then the bucket
+			// stage summing those totals rather than picking one.
 			for _, c := range []string{
 				`SUM("n_live_tup")`,
 				`SUM("n_dead_tup")`,
+				`SUM("live_tup")`,
+				`SUM("dead_tup")`,
 			} {
 				if !strings.Contains(query, c) {
 					t.Errorf("query missing %q\n---\n%s", c, query)
 				}
 			}
-			if strings.Contains(query, `array_agg("n_dead_tup"`) {
+			if strings.Contains(query, `array_agg(`) {
 				t.Errorf("%s aggregation should not use array_agg:\n%s",
 					agg, query)
 			}
@@ -2504,15 +2569,15 @@ func TestRateSampleExpr(t *testing.T) {
 
 func TestRatioTupleExpr(t *testing.T) {
 	t.Run("standard aggregation uses SUM", func(t *testing.T) {
-		expr := ratioTupleExpr("avg", "n_dead_tup")
-		if expr != `SUM("n_dead_tup")` {
+		expr := ratioTupleExpr("avg", "dead_tup")
+		if expr != `SUM("dead_tup")` {
 			t.Errorf("unexpected expr: %s", expr)
 		}
 	})
 
 	t.Run("last aggregation uses ordered array_agg", func(t *testing.T) {
-		expr := ratioTupleExpr("last", "n_live_tup")
-		want := `(array_agg("n_live_tup" ORDER BY collected_at DESC))[1]`
+		expr := ratioTupleExpr("last", "live_tup")
+		want := `(array_agg("live_tup" ORDER BY collected_at DESC))[1]`
 		if expr != want {
 			t.Errorf("expected %q, got %q", want, expr)
 		}
@@ -2566,7 +2631,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 				t.Errorf("rate_samples must exclude pre-window rows:\n%s", query)
 			}
 			// The upper bound and the argument layout are untouched.
-			if !strings.Contains(query, "collected_at <= $4") {
+			if !strings.Contains(query, "collected_at < $4") {
 				t.Error("query missing the window upper bound")
 			}
 			// The gap bound is $5 and the lookback's lower bound $6,
@@ -2644,7 +2709,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 		if strings.Contains(query, "MAX(collected_at)") {
 			t.Errorf("ratio-only query must not look back:\n%s", query)
 		}
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("ratio query missing the plain window bounds:\n%s", query)
 		}
 	})
@@ -2664,7 +2729,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 			t.Errorf("expected exactly 1 lookback subquery, got %d:\n%s", n, query)
 		}
 		// The ratio CTE still uses the unwidened lower bound.
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("ratio CTE lost its plain window bounds:\n%s", query)
 		}
 	})
@@ -2682,7 +2747,7 @@ func TestBuildDerivedMetricsQueryLookback(t *testing.T) {
 		if strings.Contains(query, "MAX(collected_at)") {
 			t.Errorf("raw query must not look back:\n%s", query)
 		}
-		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at <= $4") {
+		if !strings.Contains(query, "connection_id = $2 AND collected_at >= $3 AND collected_at < $4") {
 			t.Errorf("raw query missing the plain window bounds:\n%s", query)
 		}
 		if len(args) != 4 {
@@ -2695,15 +2760,12 @@ func TestMetricQueryParts(t *testing.T) {
 	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2025, 1, 1, 1, 0, 0, 0, time.UTC)
 
-	t.Run("where matches metricQueryBase", func(t *testing.T) {
+	t.Run("leading args", func(t *testing.T) {
 		filters := MetricFilters{SchemaName: "public", TableName: "orders"}
 		parts := metricQueryClauses("pg_stat_all_tables", 7, start, end, time.Minute, filters)
-		whereSQL, args := metricQueryBase("pg_stat_all_tables", 7, start, end, time.Minute, filters)
-		if parts.where() != whereSQL {
-			t.Errorf("where() = %q, metricQueryBase = %q", parts.where(), whereSQL)
-		}
-		if len(parts.args) != len(args) {
-			t.Fatalf("arg count mismatch: %d vs %d", len(parts.args), len(args))
+		args := parts.args
+		if len(args) != 6 {
+			t.Fatalf("expected 6 args, got %d: %v", len(args), args)
 		}
 		if args[0] != "60 seconds" || args[1] != 7 {
 			t.Errorf("unexpected leading args: %v", args[:2])
@@ -2718,7 +2780,7 @@ func TestMetricQueryParts(t *testing.T) {
 		}
 		for _, want := range []string{
 			"connection_id = $2",
-			"collected_at <= $4",
+			"collected_at < $4",
 			`FROM metrics."pg_stat_all_tables"`,
 		} {
 			if !strings.Contains(got, want) {
@@ -2738,7 +2800,7 @@ func TestMetricQueryParts(t *testing.T) {
 			t.Errorf("filterClauses mutated: %v", parts.filterClauses)
 		}
 		if got := parts.where(); got !=
-			"connection_id = $2 AND collected_at >= $3 AND collected_at <= $4 AND schemaname = $5" {
+			"connection_id = $2 AND collected_at >= $3 AND collected_at < $4 AND schemaname = $5" {
 			t.Errorf("second where() differs: %q", got)
 		}
 	})
@@ -2819,13 +2881,13 @@ func TestBuildDerivedMetricsQueryEntityPartition(t *testing.T) {
 
 	t.Run("several entity keys are quoted and listed in order", func(t *testing.T) {
 		query, _, err := BuildDerivedMetricsQuery(
-			"pg_stat_statements", derived[:1],
-			[]string{"database_name", "queryid", "userid", "dbid", "toplevel"}, nil,
+			"pg_stat_user_indexes", derived[:1],
+			[]string{"database_name", "schemaname", "relname", "indexrelname"}, nil,
 			1, start, end, 60, "avg", MetricFilters{}, testMaxElapsed)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := `PARTITION BY "database_name", "queryid", "userid", "dbid", "toplevel" ORDER BY collected_at`
+		want := `PARTITION BY "database_name", "schemaname", "relname", "indexrelname" ORDER BY collected_at`
 		if !strings.Contains(query, want) {
 			t.Errorf("query missing %q\n---\n%s", want, query)
 		}
@@ -3125,6 +3187,163 @@ func TestBucketWidth(t *testing.T) {
 			if got != tt.want {
 				t.Errorf("BucketWidth(%v, %d) = %v, want %v",
 					tt.span, tt.buckets, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBucketCountLongWindow(t *testing.T) {
+	// A window of a century or more overflowed the count's ceiling into
+	// a negative count and an aligned start after the end. Past about
+	// 292 years the span saturates at the longest Duration.
+	tests := []struct {
+		name       string
+		start, end time.Time
+		buckets    int
+	}{
+		{"206 years in 1 bucket",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1},
+		{"206 years in 2 buckets",
+			time.Date(1820, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 2},
+		{"a saturated span in 1 bucket",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 1},
+		{"a saturated span in 2 buckets",
+			time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			width := BucketWidth(tt.start, tt.end, tt.buckets)
+			if width <= 0 || width%time.Second != 0 {
+				t.Errorf("width = %v, want a positive whole number of seconds", width)
+			}
+			if count := BucketCount(tt.start, tt.end, tt.buckets); count < 1 {
+				t.Errorf("count = %d, want at least one", count)
+			}
+			if first := AlignedWindowStart(tt.start, tt.end, tt.buckets); first.After(tt.end) {
+				t.Errorf("aligned start %s is after the end %s", first, tt.end)
+			}
+		})
+	}
+}
+
+// bucketCountCases are the windows and requested counts the bucket count
+// tests run over, shared by the unit and database tests so that both pin
+// the same widths and counts. A width that is not a whole number of
+// seconds is rounded up, so the count may fall below the request but
+// never exceeds it. wantLead is how far before the requested start the
+// buckets begin, so that the last one ends at the window end: zero when
+// the width divides the span, as it does for the dashboard presets.
+var bucketCountCases = []struct {
+	name      string
+	span      time.Duration
+	buckets   int
+	wantWidth time.Duration
+	wantCount int
+	wantLead  time.Duration
+}{
+	{"an hour in 500 buckets", time.Hour, 500, 8 * time.Second, 450, 0},
+	{"an hour in 7 buckets", time.Hour, 7, 515 * time.Second, 7, 5 * time.Second},
+	{"an hour in 1 bucket", time.Hour, 1, time.Hour, 1, 0},
+	{"an hour in the default 60 buckets", time.Hour, 60, time.Minute, 60, 0},
+	{"a week in the default 56 buckets", 7 * 24 * time.Hour, 56, 3 * time.Hour, 56, 0},
+	{"a week in 500 buckets", 7 * 24 * time.Hour, 500, 1210 * time.Second, 500, 200 * time.Second},
+	{"a minute floored at one second", time.Minute, 150, time.Second, 60, 0},
+	{"76 minutes in 150 buckets", 4560 * time.Second, 150, 31 * time.Second, 148, 28 * time.Second},
+}
+
+func TestBucketWidthAndCount(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	for _, tt := range bucketCountCases {
+		t.Run(tt.name, func(t *testing.T) {
+			end := start.Add(tt.span)
+			width := BucketWidth(start, end, tt.buckets)
+			if width != tt.wantWidth {
+				t.Errorf("width = %v, want %v", width, tt.wantWidth)
+			}
+			if width%time.Second != 0 {
+				t.Errorf("width %v is not whole seconds", width)
+			}
+			count := BucketCount(start, end, tt.buckets)
+			if count != tt.wantCount {
+				t.Errorf("count = %d, want %d", count, tt.wantCount)
+			}
+			if count > tt.buckets {
+				t.Errorf("count %d exceeds the %d requested", count, tt.buckets)
+			}
+			// The buckets start up to one width early and the last one
+			// ends exactly at the end.
+			first := AlignedWindowStart(start, end, tt.buckets)
+			if want := start.Add(-tt.wantLead); !first.Equal(want) {
+				t.Errorf("aligned start = %s, want %s", first, want)
+			}
+			if lead := start.Sub(first); lead < 0 || lead >= width {
+				t.Errorf("aligned start is %v before the start, want [0, %v)",
+					lead, width)
+			}
+			if last := first.Add(time.Duration(count) * width); !last.Equal(end) {
+				t.Errorf("last bucket ends at %s, want the end %s", last, end)
+			}
+			// The aligned window has the same width and count, so a
+			// caller may pass either window.
+			if w := BucketWidth(first, end, tt.buckets); w != width {
+				t.Errorf("aligned window width = %v, want %v", w, width)
+			}
+			if n := BucketCount(first, end, tt.buckets); n != count {
+				t.Errorf("aligned window count = %d, want %d", n, count)
+			}
+		})
+	}
+}
+
+func TestAlignedWindowStartEdges(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		end     time.Time
+		buckets int
+		want    time.Time
+	}{
+		{"an empty window keeps its start", start, 10, start},
+		{"a reversed window keeps its start", start.Add(-time.Hour), 10, start},
+		{"a window shorter than the floored width is one full bucket",
+			start.Add(500 * time.Millisecond), 10,
+			start.Add(500*time.Millisecond - time.Second)},
+		{"one bucket over an uneven span is the span rounded up",
+			start.Add(time.Hour + 500*time.Millisecond), 1,
+			start.Add(-500 * time.Millisecond)},
+		{"a zero bucket count is one bucket", start.Add(time.Hour), 0, start},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AlignedWindowStart(start, tt.end, tt.buckets); !got.Equal(tt.want) {
+				t.Errorf("AlignedWindowStart = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBucketCountEdges(t *testing.T) {
+	start := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		end     time.Time
+		buckets int
+		want    int
+	}{
+		{"an empty window has none", start, 10, 0},
+		{"a reversed window has none", start.Add(-time.Hour), 10, 0},
+		{"a zero bucket count is one bucket", start.Add(time.Hour), 0, 1},
+		{"a sub-second remainder is rounded up", start.Add(3601 * time.Second), 3600, 1801},
+		{"a nanosecond remainder is rounded up", start.Add(time.Hour + 1), 60, 60},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BucketCount(start, tt.end, tt.buckets); got != tt.want {
+				t.Errorf("BucketCount = %d, want %d", got, tt.want)
 			}
 		})
 	}

@@ -86,7 +86,7 @@ All datastore options are nested under the `datastore:` key in the YAML file.
 | Option | Type | Default | Required | Command-line Flag | Example | Description | Notes |
 |--------|------|---------|----------|--------------------|---------|-------------|-------|
 | `host` | string | `localhost` | No | `-pg-host` | `host: db.example.com` | PostgreSQL server hostname or IP address | |
-| `hostaddr` | string | none | No | `-pg-hostaddr` | `hostaddr: 192.168.1.100` | PostgreSQL server IP address | Not currently usable: the collector's PostgreSQL driver does not recognize `hostaddr` and passes it to the server as a setting, so the connection fails. Set `host` to the IP address instead. |
+| `hostaddr` | string | none | No | `-pg-hostaddr` | `hostaddr: 192.168.1.100` | PostgreSQL server IP address | The collector connects to this address instead of looking up `host`, but still verifies the server's SSL certificate against `host`; `hostaddr` must be a literal IPv4 or IPv6 address. |
 | `database` | string | `ai_workbench` | Yes | `-pg-database` | `database: metrics` | Database name for the datastore | |
 | `username` | string | `postgres` | Yes | `-pg-username` | `username: ai_workbench` | Username for the datastore connection | |
 | `password_file` | string (file path) | none | No | `-pg-password-file` | `password_file: /etc/ai-workbench/collector/pw.txt` | Path to a file containing the datastore password | Plain text, password only. An inline `password` setting takes precedence, and the collector then does not read this file. |
@@ -141,7 +141,7 @@ command-line flags are not available for pool options.
 | `datastore_max_wait_seconds` | integer | `60` | 1 | `datastore_max_wait_seconds: 120` | Maximum wait time in seconds for an available datastore connection. | Probe storage fails if the timeout expires. |
 | `max_connections_per_server` | integer | `3` | 1 | `max_connections_per_server: 5` | Maximum number of connections the collector keeps open to each monitored server, counting idle connections as well as those in use. | The limit applies to each monitored connection, not to the collector as a whole; the server component's own connections to monitored servers are not covered. |
 | `monitored_max_idle_seconds` | integer | `300` (5 minutes) | 0 | `monitored_max_idle_seconds: 600` | Maximum idle time in seconds for monitored connections. | A value of `0` leaves the connection library's default of 30 minutes in effect. |
-| `monitored_max_wait_seconds` | integer | `120` | 1 | `monitored_max_wait_seconds: 60` | Maximum time in seconds for each monitored probe execution, including waiting for an available monitored connection and running the probe. | Probe execution fails if the timeout expires. |
+| `monitored_max_wait_seconds` | integer | `120` | 1 | `monitored_max_wait_seconds: 60` | Maximum time in seconds for each monitored probe execution, including waiting for an available monitored connection and running the probe. | A probe that has not connected when the limit expires marks the connection offline; one that has connected is recorded as timed out. |
 
 The `max_connections_per_server` limit covers every database on the server, so
 a probe that visits each database in turn closes idle connections to other
@@ -273,20 +273,21 @@ collector refuses only the following fixed set of addresses:
 - The IPv4 link-local multicast range `224.0.0.0/24` and every IPv6 multicast
   address of link-local scope, such as `ff02::1`.
 - The cloud metadata addresses `fd00:ec2::254`, `fd00:ec2::23`,
-  `fd20:ce::254` and `100.100.100.200`.
+  `fd20:ce::254` and `100.100.100.200`, and the Azure WireServer address
+  `168.63.129.16`.
 - An address in `::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96` or `2002::/16`
   that embeds one of these IPv4 addresses.
 - An address in the local-use NAT64 prefix `64:ff9b:1::/48` whose IPv4
   address, read at any RFC 6052 offset within the prefix, is in
-  `169.254.0.0/16` or is `100.100.100.200`.
+  `169.254.0.0/16` or is `100.100.100.200` or `168.63.129.16`.
 
 The collector allows loopback and private addresses, because a collector
 routinely monitors servers on the same host or network. The server refuses
 the same set of addresses when the server connects, whatever the server's
 `connection_security` settings say, so neither component connects to a
 link-local target. When no resolved address passes, the connection attempt
-fails with an error that says the host resolves only to addresses that
-connections are not permitted to.
+fails, and the collector log records an error that says the host resolves
+only to addresses that connections are not permitted to.
 
 ## Guidelines for Tuning the Collector
 
@@ -305,6 +306,4 @@ To choose values for the pool and timeout settings:
   create.
 - keep the default wait timeouts of 60 seconds in `datastore_max_wait_seconds`
   and 120 seconds in `monitored_max_wait_seconds` for most environments, and
-  use a longer value for workloads that arrive in bursts. The example
-  configuration file sets `monitored_max_wait_seconds` to 60 explicitly, which
-  is shorter than the built-in default.
+  use a longer value for workloads that arrive in bursts.

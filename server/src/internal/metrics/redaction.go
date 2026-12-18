@@ -11,6 +11,7 @@ package metrics
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -165,16 +166,8 @@ func RedactedText(value string) string {
 // reaches it.
 func credentialSettingCondition(name string) string {
 	lhs := "lower(" + name + ")"
-	quoted := make([]string, len(credentialSettings))
-	for i, v := range credentialSettings {
-		quoted[i] = "'" + v + "'"
-	}
-	exempt := make([]string, len(nonCredentialSettings))
-	for i, v := range nonCredentialSettings {
-		exempt[i] = "'" + v + "'"
-	}
-	return "(" + lhs + " IN (" + strings.Join(quoted, ", ") + ") OR (" +
-		secretNameMatch(lhs) + " AND " + lhs + " NOT IN (" + strings.Join(exempt, ", ") + ")))"
+	return "(" + lhs + " IN (" + sqlNameList(credentialSettings) + ") OR (" +
+		secretNameMatch(lhs) + " AND " + lhs + " NOT IN (" + sqlNameList(nonCredentialSettings) + ")))"
 }
 
 // secretNameMatch is true when the lower-cased name lhs matches a
@@ -207,40 +200,75 @@ func MaskedSetting(value, name string) string {
 // conninfoSettings are the credentialSettings whose value is a libpq
 // connection string, such as primary_conninfo, rather than a shell
 // command or an opaque secret.
-var conninfoSettings = func() []string {
+var conninfoSettings = settingsWhere(pgsettings.IsConnectionStringSetting)
+
+// shellCommandSettings are the credentialSettings whose value is a shell
+// command, such as archive_command, from which pgsettings.RedactValue
+// keeps the program name.
+var shellCommandSettings = settingsWhere(pgsettings.IsShellCommandSetting)
+
+// settingsWhere returns the credentialSettings for which match is true.
+func settingsWhere(match func(string) bool) []string {
 	var out []string
 	for _, name := range credentialSettings {
-		if pgsettings.IsConnectionStringSetting(name) {
+		if match(name) {
 			out = append(out, name)
 		}
 	}
 	return out
+}
+
+// redactedShellCommandPattern matches exactly the values
+// pgsettings.RedactShellCommand returns other than RedactedValue and a
+// command of blanks alone: leading NAME=RedactedValue assignments,
+// then, unless the command was assignments alone, a plain program name
+// followed by RedactedValue if it had arguments. Such a value is its
+// own redaction, so it holds nothing pgsettings.RedactValue would hide.
+var redactedShellCommandPattern = func() string {
+	masked := regexp.QuoteMeta(RedactedValue)
+	assignment := "[A-Za-z_][A-Za-z0-9_]*=" + masked
+	return "^(" + assignment + " )*(" + assignment + "|[A-Za-z0-9_./+~-]+( " + masked + ")?)$"
 }()
 
-// RedactedSetting returns SQL that masks a pg_settings value: on a row
+// sqlNameList returns names as a comma-separated list of SQL literals.
+// Every name is a constant from pkg/pgsettings, checked by
+// TestCredentialSettingLiteralsAreSafe, so nothing from the caller
+// reaches it.
+func sqlNameList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, v := range names {
+		quoted[i] = "'" + v + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// RedactedSetting returns SQL that masks a pg_settings value. On a row
 // whose setting name, the column reference name, is a connection string
 // setting, the value is kept as stored when the credential patterns
 // (RedactedText) leave it unchanged, as they leave a value the collector
 // already redacted with pgsettings.RedactValue, and is otherwise
-// replaced whole by RedactedValue; on a row naming any other setting
-// that can carry a credential, a non-empty value is replaced by
-// RedactedValue, as MaskedSetting replaces it. An empty or NULL value is
-// kept. A connection string is never returned partly rewritten, because
-// a pattern that takes a quote with the text it masks moves libpq's
-// quote boundaries, so the pgsettings.RedactValue pass the server runs
-// on the result could then read a password as part of another option's
-// quoted value and miss it. GET /api/v1/metrics/latest, the latest-rows
-// mode of GET /api/v1/metrics/query and the timeline's configuration
-// changes use it, and query_datastore, which returns rows with no
-// further redaction, keeps MaskedSetting.
+// replaced whole by RedactedValue. On a row naming a shell command
+// setting, such as archive_command, the value is kept as stored when it
+// is already in the form pgsettings.RedactShellCommand returns, as the
+// collector stores it (PGPASSWORD=******** pgbackrest ********), and is
+// otherwise replaced whole. On a row naming any other setting that can
+// carry a credential, a non-empty value is replaced by RedactedValue,
+// as MaskedSetting replaces it. An empty or NULL value is kept. A value
+// is never returned partly rewritten, because a pattern that takes a
+// quote with the text it masks moves libpq's quote boundaries, so the
+// pgsettings.RedactValue pass the server runs on the result could then
+// read a password as part of another option's quoted value and miss it.
+// GET /api/v1/metrics/latest, the latest-rows mode of
+// GET /api/v1/metrics/query and the timeline's configuration changes
+// use it, and query_datastore, which returns rows with no further
+// redaction, keeps MaskedSetting.
 func RedactedSetting(value, name string) string {
-	quoted := make([]string, len(conninfoSettings))
-	for i, v := range conninfoSettings {
-		quoted[i] = "'" + v + "'"
-	}
-	return "CASE WHEN lower(" + name + ") IN (" + strings.Join(quoted, ", ") + ") AND " + value +
+	return "CASE WHEN lower(" + name + ") IN (" + sqlNameList(conninfoSettings) + ") AND " + value +
 		" <> '' THEN CASE WHEN " + RedactedText(value) + " = " + value + "::text THEN " + value +
-		" ELSE '" + RedactedValue + "' END ELSE " + MaskedSetting(value, name) + " END"
+		" ELSE '" + RedactedValue + "' END WHEN lower(" + name + ") IN (" + sqlNameList(shellCommandSettings) +
+		") AND " + value + " <> '' THEN CASE WHEN " + value + "::text ~ " +
+		sqlStringLiteral(redactedShellCommandPattern) + " THEN " + value + " ELSE '" + RedactedValue +
+		"' END ELSE " + MaskedSetting(value, name) + " END"
 }
 
 // ColumnMask is how a probe column is masked before it is returned.

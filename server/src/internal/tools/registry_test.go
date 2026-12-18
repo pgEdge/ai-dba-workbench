@@ -11,6 +11,7 @@ package tools
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/pgedge/ai-workbench/server/internal/mcp"
@@ -309,4 +310,43 @@ func TestExecute(t *testing.T) {
 			t.Errorf("Response text = %q, want %q", response.Content[0].Text, "Version 2")
 		}
 	})
+}
+
+func TestListReturnsToolsSortedByName(t *testing.T) {
+	want := []string{"alpha", "bravo", "charlie", "delta", "echo"}
+
+	tests := []struct {
+		name  string
+		order []string
+	}{
+		{name: "empty registry", order: nil},
+		{name: "single tool", order: []string{"alpha"}},
+		{name: "already sorted", order: want},
+		{name: "reversed", order: []string{"echo", "delta", "charlie", "bravo", "alpha"}},
+		{name: "interleaved", order: []string{"charlie", "alpha", "echo", "bravo", "delta"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := NewRegistry()
+			for _, name := range tt.order {
+				registry.Register(name, Tool{Definition: mcp.Tool{Name: name}})
+			}
+
+			expected := slices.Clone(tt.order)
+			slices.Sort(expected)
+
+			// Map iteration order varies between calls, so one call
+			// could come back sorted by chance.
+			for i := 0; i < 50; i++ {
+				got := make([]string, 0, len(tt.order))
+				for _, tool := range registry.List() {
+					got = append(got, tool.Name)
+				}
+				if !slices.Equal(got, expected) {
+					t.Fatalf("call %d: List() = %v, want %v", i, got, expected)
+				}
+			}
+		})
+	}
 }

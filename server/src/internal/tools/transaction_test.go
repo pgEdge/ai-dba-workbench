@@ -10,31 +10,17 @@
 package tools
 
 import (
+	"errors"
+	"fmt"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pgedge/ai-workbench/server/internal/database"
 )
 
 // ---------------------------------------------------------------------------
 // ManagedTx tests
 // ---------------------------------------------------------------------------
-
-func TestManagedTxCommitMarksCommitted(t *testing.T) {
-	// We cannot test the full transaction flow without a database,
-	// but we can verify the zero-value behavior of the struct.
-	mt := &ManagedTx{}
-
-	// Before commit, committed should be false
-	if mt.committed {
-		t.Error("expected committed to be false initially")
-	}
-
-	// Tx and ctx start as their zero values.
-	if mt.Tx != nil {
-		t.Error("expected Tx to be nil initially")
-	}
-	if mt.ctx != nil {
-		t.Error("expected ctx to be nil initially")
-	}
-}
 
 func TestReadOnlyTxTypeAlias(t *testing.T) {
 	// Verify ReadOnlyTx is an alias for ManagedTx
@@ -48,4 +34,16 @@ func TestReadOnlyTxTypeAlias(t *testing.T) {
 	// Avoid unused variable warning
 	_ = rot
 	_ = mt
+}
+
+func TestBeginTxErrorText(t *testing.T) {
+	t.Parallel()
+	connectErr := fmt.Errorf("pool: %w", &pgconn.ConnectError{Config: &pgconn.Config{}})
+	if got := beginTxErrorText(connectErr); got != database.FailedConnectText {
+		t.Errorf("connect error: got %q, want %q", got, database.FailedConnectText)
+	}
+	other := errors.New("dial tcp 192.0.2.1:5432: i/o timeout")
+	if got := beginTxErrorText(other); got != "Failed to begin transaction" {
+		t.Errorf("other error: got %q, want the fixed text", got)
+	}
 }

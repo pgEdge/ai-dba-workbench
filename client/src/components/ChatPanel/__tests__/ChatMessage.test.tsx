@@ -229,6 +229,69 @@ describe('ChatMessage', () => {
             expect(screen.getByText('An error occurred')).toBeInTheDocument();
         });
 
+        it('wraps long words and keeps line breaks in the error', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: 'An error occurred',
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByText('An error occurred')).toHaveStyle({
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+            });
+        });
+
+        it('renders text written before the error as Markdown', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [
+                    {
+                        type: 'text',
+                        text: '## Findings\n\nThe **outlier** is `pg_stat`.'
+                            + '\n\n```sql\nSELECT 1;\n```',
+                    },
+                    { type: 'text', text: 'An error occurred' },
+                ],
+                activity: [
+                    {
+                        name: 'query_database',
+                        status: 'completed',
+                        connectionId: 3,
+                        databaseName: 'appdb',
+                    },
+                ],
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByRole('heading', { name: 'Findings' }))
+                .toBeInTheDocument();
+            expect(screen.getByText('outlier').tagName).toBe('STRONG');
+            expect(screen.getByText('pg_stat').tagName).toBe('CODE');
+            const block = screen.getByTestId('chat-sql-block');
+            expect(block).toHaveTextContent('SELECT 1;');
+            expect(JSON.parse(block.dataset.targets ?? '{}').targets)
+                .toEqual([{ connectionId: 3, databaseName: 'appdb' }]);
+            expect(screen.queryByText(/##|\*\*|```/)).not.toBeInTheDocument();
+            expect(screen.getByText('An error occurred')).toHaveStyle({
+                wordBreak: 'break-word',
+            });
+        });
+
+        it('shows the last text block alone as the error', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'An error occurred' }],
+                isError: true,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByText('An error occurred')).toBeInTheDocument();
+            expect(screen.queryByRole('heading')).not.toBeInTheDocument();
+        });
+
         it('renders error timestamp', () => {
             const message: ChatMessageData = {
                 role: 'assistant',
@@ -372,6 +435,112 @@ describe('ChatMessage', () => {
             renderWithTheme(<ChatMessage message={message} mode="dark" />);
 
             expect(screen.getByText('SELECT')).toBeInTheDocument();
+        });
+
+        it('keeps inline code inline with no copy button', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: 'Use the `SELECT` statement',
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const code = screen.getByText('SELECT');
+            expect(code.tagName).toBe('CODE');
+            expect(screen.queryByTestId('copy-button')).not.toBeInTheDocument();
+        });
+
+        it('renders a single-line untagged fence as a code block', () => {
+            const line = 'x'.repeat(300);
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: '```\n' + line + '\n```',
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(screen.getByTestId('copy-button')).toBeInTheDocument();
+            expect(screen.getByText(line).closest('code')).toHaveClass(
+                'language-text',
+            );
+        });
+    });
+
+    describe('long unbroken tokens', () => {
+        const longToken = 'a'.repeat(120);
+
+        const wordBreakOf = (el: Element) =>
+            window.getComputedStyle(el).getPropertyValue('word-break');
+
+        it('sets break-word once on the assistant bubble', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: `See ${longToken} and \`code_${longToken}\`.`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            expect(
+                wordBreakOf(screen.getByTestId('chat-assistant-bubble')),
+            ).toBe('break-word');
+        });
+
+        it.each([
+            ['paragraph', longToken, 'P'],
+            ['inline code', `See \`${longToken}\``, 'CODE'],
+            ['unordered list', `- ${longToken}`, 'LI'],
+            ['ordered list', `1. ${longToken}`, 'LI'],
+            ['h1', `# ${longToken}`, 'H5'],
+            ['h2', `## ${longToken}`, 'H6'],
+            ['h3', `### ${longToken}`, 'H6'],
+            ['h4', `#### ${longToken}`, 'H4'],
+        ])('lets %s inherit break-word', (_kind, content, tag) => {
+            const message: ChatMessageData = { role: 'assistant', content };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const el = screen.getByText(longToken);
+            expect(el.tagName).toBe(tag);
+            expect(
+                el.closest('[data-testid="chat-assistant-bubble"]'),
+            ).not.toBeNull();
+            // No ancestor below the bubble may reset the inherited value.
+            for (
+                let node: Element | null = el;
+                node && node.getAttribute('data-testid')
+                    !== 'chat-assistant-bubble';
+                node = node.parentElement
+            ) {
+                expect(wordBreakOf(node)).not.toBe('normal');
+            }
+        });
+
+        it.each([
+            ['error', { role: 'assistant', isError: true }],
+            ['system', { role: 'system' }],
+        ] as const)('lets %s bubbles break long words', (_kind, extra) => {
+            const message: ChatMessageData = {
+                ...extra,
+                content: `Request failed: https://example.com/${longToken}`,
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const text = screen.getByText(/^Request failed: /);
+            expect(wordBreakOf(text)).toBe('break-word');
+        });
+
+        it('keeps a table nested in a list scrolling', () => {
+            const message: ChatMessageData = {
+                role: 'assistant',
+                content: [
+                    `- item`,
+                    '',
+                    `  | col_${longToken} |`,
+                    '  |---|',
+                    '  | 1 |',
+                ].join('\n'),
+            };
+            renderWithTheme(<ChatMessage message={message} mode="dark" />);
+
+            const wrapper = screen.getByTestId('chat-table-container');
+            expect(wrapper.closest('ul')).not.toBeNull();
+            expect(wordBreakOf(wrapper)).toBe('normal');
         });
     });
 

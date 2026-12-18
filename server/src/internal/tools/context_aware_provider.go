@@ -47,8 +47,13 @@ type ContextAwareProvider struct {
 	mu               sync.RWMutex
 	clientRegistries map[*database.Client]*Registry
 
-	// Hidden tools registry (not advertised to LLM but available for execution)
+	// Hidden tools registry: not listed, but executed through the same
+	// authentication and privilege checks as listed tools
 	hiddenRegistry *Registry
+
+	// exemptTools replaces rbacExemptTools when non-nil, so a test can
+	// exempt a tool without writing to the package-global map.
+	exemptTools map[string]bool
 }
 
 // authSessionAdapter adapts auth.AuthStore to database.SessionProvider
@@ -277,8 +282,8 @@ type resourceReaderAdapter struct {
 	registry *resources.ContextAwareRegistry
 }
 
-func (a *resourceReaderAdapter) List() []mcp.Resource {
-	return a.registry.List()
+func (a *resourceReaderAdapter) ListForContext(ctx context.Context) []mcp.Resource {
+	return a.registry.ListForContext(ctx)
 }
 
 func (a *resourceReaderAdapter) Read(ctx context.Context, uri string) (mcp.ResourceContent, error) {
@@ -310,10 +315,24 @@ func (p *ContextAwareProvider) RegisterTools(ctx context.Context) error {
 	return nil
 }
 
-// List returns all registered tool definitions
-// Note: This returns ALL tools without RBAC filtering. Use ListForContext for filtered results.
-func (p *ContextAwareProvider) List() []mcp.Tool {
+// AllToolsUnfiltered returns every registered tool definition without
+// RBAC filtering. It must never reach a caller: listings go through
+// ListForContext. Its only production use is CompactDescriptions.
+func (p *ContextAwareProvider) AllToolsUnfiltered() []mcp.Tool {
 	return p.baseRegistry.List()
+}
+
+// CompactDescriptions maps each registered tool's name to its compact
+// description, omitting tools that have none. The LLM proxy applies
+// these to the tools a client sends, so it needs no tool definitions.
+func (p *ContextAwareProvider) CompactDescriptions() map[string]string {
+	descs := make(map[string]string)
+	for _, t := range p.AllToolsUnfiltered() {
+		if t.CompactDescription != "" {
+			descs[t.Name] = t.CompactDescription
+		}
+	}
+	return descs
 }
 
 // rbacExemptTools lists tools that bypass MCP tool RBAC filtering.
@@ -321,6 +340,11 @@ func (p *ContextAwareProvider) List() []mcp.Tool {
 // settings. Connection-level RBAC still applies within the tool handler.
 var rbacExemptTools = map[string]bool{
 	"test_query": true, // Query validation never returns data; gating it would prevent tokens from validating their own queries
+}
+
+// IsRBACExempt reports whether the tool called name runs without an MCP privilege.
+func IsRBACExempt(name string) bool {
+	return rbacExemptTools[name]
 }
 
 // rbacCompanionTools maps a tool to another tool whose grant also admits
@@ -337,11 +361,20 @@ var rbacCompanionTools = map[string]string{
 // canAccessTool reports whether the caller in ctx may list and run the
 // tool called name.
 func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) bool {
-	if rbacExemptTools[name] || p.rbacChecker.CanAccessMCPItem(ctx, name) {
+	if p.isExempt(name) || p.rbacChecker.CanAccessMCPItem(ctx, name) {
 		return true
 	}
 	companion, ok := rbacCompanionTools[name]
 	return ok && p.rbacChecker.CanAccessMCPItem(ctx, companion)
+}
+
+// isExempt reports whether the tool called name bypasses MCP tool RBAC
+// for this provider.
+func (p *ContextAwareProvider) isExempt(name string) bool {
+	if p.exemptTools != nil {
+		return p.exemptTools[name]
+	}
+	return IsRBACExempt(name)
 }
 
 // toolDenialTarget names a refused tool as a denial target: tools/ and
@@ -351,6 +384,11 @@ func (p *ContextAwareProvider) canAccessTool(ctx context.Context, name string) b
 func (p *ContextAwareProvider) toolDenialTarget(name string) string {
 	if tool, ok := p.baseRegistry.Get(name); ok {
 		return "tools/" + tool.Definition.Name
+	}
+	if p.hiddenRegistry != nil {
+		if tool, ok := p.hiddenRegistry.Get(name); ok {
+			return "tools/" + tool.Definition.Name
+		}
 	}
 	return unmatchedToolTarget
 }
@@ -470,17 +508,6 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 		return response, err
 	}
 
-	// Check if this is a hidden tool
-	// Hidden tools don't require authentication and are not advertised to LLM
-	if p.hiddenRegistry != nil {
-		if _, exists := p.hiddenRegistry.Get(name); exists {
-			// Tool found in hidden registry - execute it without auth validation
-			// Note: AuthStore uses SQLite which persists automatically
-			response, err := p.hiddenRegistry.Execute(ctx, name, args)
-			return logAndReturn(response, err)
-		}
-	}
-
 	// Check if this tool is enabled in the builtins configuration
 	// read_resource is always enabled as it's used to list resources
 	if name != "read_resource" && !p.cfg.Builtins.Tools.IsToolEnabled(name) {
@@ -495,7 +522,7 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 		}, nil)
 	}
 
-	// Validate token for ALL non-hidden tools
+	// Validate token for every tool, hidden ones included
 	if tokenHash == "" {
 		return logAndReturn(mcp.ToolResponse{}, fmt.Errorf("no authentication token found in request context"))
 	}
@@ -515,6 +542,15 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 			},
 			IsError: true,
 		}, nil)
+	}
+
+	// Hidden only means unlisted: the token and privilege checks above
+	// apply, since tokenless login moved to /api/auth/login.
+	if p.hiddenRegistry != nil {
+		if _, exists := p.hiddenRegistry.Get(name); exists {
+			response, err := p.hiddenRegistry.Execute(ctx, name, args)
+			return logAndReturn(response, err)
+		}
 	}
 
 	// Check if this is a stateless tool that doesn't require a per-token database client
@@ -580,25 +616,14 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 	// Get the appropriate database client for this request
 	dbClient, err := p.getClient(ctx)
 	if err != nil {
-		// Extract the root cause error for cleaner display
-		rootErr := err
-		for {
-			if unwrapped := errors.Unwrap(rootErr); unwrapped != nil {
-				rootErr = unwrapped
-			} else {
-				break
-			}
-		}
-
 		// Log the full error chain for debugging
 		fmt.Fprintf(os.Stderr, "ERROR: Failed to get database client for tool '%s': %v\n", name, err)
 
-		// Show the root cause to the client for actionable feedback
 		return logAndReturn(mcp.ToolResponse{
 			Content: []mcp.ContentItem{
 				{
 					Type: "text",
-					Text: fmt.Sprintf("Database connection error: %v", rootErr),
+					Text: clientErrorText(err),
 				},
 			},
 			IsError: true,
@@ -612,6 +637,23 @@ func (p *ContextAwareProvider) Execute(ctx context.Context, name string, args ma
 	// Execute the tool using the client-specific registry
 	response, err := registry.Execute(ctx, name, args)
 	return logAndReturn(response, err)
+}
+
+// clientErrorText is the reply to a tool call whose database client
+// could not be resolved. A failed connect to the selected server gets
+// fixed text, since the cause's text tells a refused port from a
+// filtered one (issue #850); any other failure, such as no connection
+// being selected or access being denied, does not depend on the target
+// and shows its root cause, which tells the user what to do.
+func clientErrorText(err error) string {
+	if errors.Is(err, database.ErrConnectFailed) {
+		return database.FailedConnectText
+	}
+	rootErr := err
+	for unwrapped := errors.Unwrap(rootErr); unwrapped != nil; unwrapped = errors.Unwrap(rootErr) {
+		rootErr = unwrapped
+	}
+	return fmt.Sprintf("Database connection error: %v", rootErr)
 }
 
 // getClient returns the appropriate database client based on authentication state

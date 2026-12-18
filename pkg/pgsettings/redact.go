@@ -127,6 +127,14 @@ func IsConnectionStringSetting(name string) bool {
 	return conninfoSettings[strings.ToLower(name)]
 }
 
+// IsShellCommandSetting reports whether the named setting holds a shell
+// command, such as archive_command, from which RedactValue keeps the
+// program name as RedactShellCommand describes. ssl_passphrase_command
+// is not one: its whole value is redacted.
+func IsShellCommandSetting(name string) bool {
+	return shellCommandSettings[strings.ToLower(name)]
+}
+
 // RedactValue returns value with any credential removed, given the name
 // of the setting it belongs to. A connection string keeps everything but
 // its passwords; a shell command keeps its program name and the names of

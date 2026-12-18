@@ -334,9 +334,9 @@ slot invalidated because it stayed idle for longer than
 
 ## Reviewing Database Summaries
 
-The `Database Summaries` pane lists all databases on the server with high-level
-metrics for each database. Click a database tile to navigate to the
-[database dashboard](database.md) for that database.
+The `Database Summaries` pane lists all databases on the server in database
+name order, with high-level metrics for each database. Click a database tile
+to navigate to the [database dashboard](database.md) for that database.
 
 ![Reviewing Database Summaries](../../images/database_summaries.png)
 
@@ -346,6 +346,13 @@ ends in the past shows the sizes, connection counts, and dead tuple ratios of
 that moment rather than the present values. The cache hit ratio on each tile is
 a per-interval value, and displays `--` when the database had no block access
 in the latest interval.
+
+The dead tuple ratio on each tile is the dead tuples as a percentage of the live
+plus dead tuples across the database's user tables, the tables that
+`pg_stat_user_tables` lists. Tables in the `pg_catalog`, `information_schema`,
+and `pg_toast*` schemas are not counted, so the shared system catalogs, which
+report the same counts in every database, do not set the ratio. A database
+with no user tuples, such as one with no tables of its own, shows `0.0%`.
 
 ## Reviewing Connections
 
@@ -430,10 +437,41 @@ so each change returns the pane to its first page.
 
 The `Hide monitoring queries` toggle filters out the Workbench's own monitoring
 queries from the list. The toggle is on by default to focus on application
-queries. The toggle does not hide every Workbench query: the server's own
-queries against the datastore, the collector's probe configuration queries, and
-most of the alerter's datastore queries carry no marker, so those queries stay
-in the list, under the datastore database, with the toggle on.
+queries. The toggle matches on the text of each statement, so it hides any
+statement that contains `ai_dba_wb_internal`, including one of your own. The
+toggle does not hide every Workbench query: the server's own queries against
+the datastore, most of the alerter's datastore queries, the collector's `BEGIN`
+and `COMMIT` statements, and the schema and ColdFront checks that the collector
+runs once at startup carry no marker, so those statements stay in the list,
+under the datastore database, with the toggle on. The `deallocate all`
+statement that the server sends to a monitored database each time it returns a
+connection to its pool also stays in the list, because the database driver
+that the server uses fixes its text.
+
+The toggle also hides the statements that the server sends to a monitored
+database around the query tool's `Run` and `Validate` actions, the query plan
+panel, and Ask Ellie's database tools: the `BEGIN`, `COMMIT`, and `ROLLBACK`
+statements that wrap them, `SET TRANSACTION READ ONLY`, `SET LOCAL
+statement_timeout`, the savepoint statements, and the `EXPLAIN` commands that
+produce query plans. The toggle hides the `DISCARD ALL` statement that resets
+each pooled connection, the query that lists a server's databases, the query
+that reads a database's tables and columns when a session first connects to it,
+and the query that reads a server's version for Ask Ellie as well. The
+statements that you or Ask Ellie run stay in the list.
+
+On PostgreSQL 16 and later, `pg_stat_statements` records every `BEGIN`, every
+`COMMIT`, and every `ROLLBACK` that one role runs in one database as a single
+entry, and keeps the text of the first one that it saw; the toggle hides those
+three entries only when the Workbench's statement was the first, which is the
+usual case when the Workbench connects with a role of its own. The same rule
+works the other way for `EXPLAIN`: `pg_stat_statements` replaces constants with
+placeholders, so if you run an `EXPLAIN` with the same options and the same
+query apart from its constants as one that the Workbench recorded first for
+that role and database, your calls are counted in the Workbench's hidden entry;
+turn the toggle off to see them. PostgreSQL 15 and earlier versions record
+each different text of these statements as an entry of its own and do not
+replace the constants in an `EXPLAIN`, so on those versions the toggle always
+hides the Workbench's statements and never hides yours.
 
 On an existing installation, the toggle hides only the statements that
 PostgreSQL first recorded after the upgrade. `pg_stat_statements` identifies a
@@ -454,6 +492,13 @@ following example, the command resets the statistics for a role named
 ```sql
 SELECT pg_stat_statements_reset('workbench_monitor'::regrole::oid);
 ```
+
+The collector also runs marked queries against the datastore, as the role that
+it uses to connect to the datastore. If the datastore shares an instance with a
+monitored database, reset the statistics for that role too, in the same way;
+the reset also discards the statistics of the server's and the alerter's
+datastore queries, which belong to the Workbench rather than to your
+applications.
 
 The `regrole` cast stops the command with a `role does not exist` error when
 the name is wrong; without the cast, the function receives a NULL user and

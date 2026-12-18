@@ -363,55 +363,6 @@ func TestGetMetricBaselinesInvalidConnectionIDIntegration(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ManagedTx: Commit actually marks committed
-// ---------------------------------------------------------------------------
-
-// TestManagedTxCommitMarksCommittedIntegration exercises the full
-// ManagedTx.Commit() path against a real database, confirming that
-// committed is set to true on successful commit and that the deferred
-// rollback becomes a no-op afterwards. The unit test in transaction_test.go
-// only verifies the zero-value of the struct, which, as CodeRabbit noted,
-// does not test Commit() at all.
-func TestManagedTxCommitMarksCommittedIntegration(t *testing.T) {
-	pool, _, cleanup := newToolsTestPool(t)
-	defer cleanup()
-
-	ctx := context.Background()
-
-	rot, errResp, txCleanup := BeginReadOnlyTx(ctx, pool)
-	if errResp != nil {
-		t.Fatalf("BeginReadOnlyTx returned error response: %v", errResp)
-	}
-	defer txCleanup()
-
-	if rot == nil {
-		t.Fatal("expected non-nil ManagedTx")
-	}
-	if rot.committed {
-		t.Error("expected committed to be false before Commit()")
-	}
-	if rot.Tx == nil {
-		t.Error("expected Tx to be set after BeginReadOnlyTx")
-	}
-
-	// Exercise the transaction to prove it is live.
-	var one int
-	if err := rot.Tx.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
-		t.Fatalf("failed to execute SELECT 1 in ReadOnly transaction: %v", err)
-	}
-	if one != 1 {
-		t.Errorf("expected SELECT 1 to return 1, got %d", one)
-	}
-
-	if err := rot.Commit(); err != nil {
-		t.Fatalf("Commit() returned unexpected error: %v", err)
-	}
-	if !rot.committed {
-		t.Error("expected committed to be true after successful Commit()")
-	}
-}
-
-// ---------------------------------------------------------------------------
 // list_connections: RBAC filtering message distinction
 // ---------------------------------------------------------------------------
 

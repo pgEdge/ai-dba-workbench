@@ -66,7 +66,10 @@ CREATE TABLE metrics.pg_stat_activity (
     usename          text,
     client_addr      inet,
     client_hostname  text,
-    query_id         bigint
+    query_id         bigint,
+    -- Defaulted so that fixtures not concerned with backend types seed
+    -- client backends, which is what last_client attributes clients from.
+    backend_type     text        DEFAULT 'client backend'
 );
 
 CREATE TABLE metrics.pg_stat_database (
@@ -356,29 +359,46 @@ func TestTopQueries_StatementTimeoutIsTransactionLocal(t *testing.T) {
 		t.Fatalf("Failed to set session statement_timeout: %v", err)
 	}
 
-	var inTx string
-	h.topQueriesTimeoutFn = func(ctx context.Context, tx pgx.Tx) error {
-		if err := setTopQueriesStatementTimeout(ctx, tx); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `SHOW statement_timeout`).Scan(&inTx)
+	// The second case is a datastore with a query timeout floor, as on
+	// ColdFront (issue #891): the statement timeout follows the raised
+	// deadline rather than stopping the aggregation at 30 seconds.
+	tests := []struct {
+		name      string
+		datastore *database.Datastore
+		want      string
+	}{
+		{"plain PostgreSQL", database.NewTestDatastore(pool), "30s"},
+		{"query timeout floor", database.NewTestDatastoreWithQueryTimeoutFloor(
+			pool, database.ColdFrontQueryTimeout), "2min"},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h.datastore = tt.datastore
+			var inTx string
+			h.topQueriesTimeoutFn = func(ctx context.Context, tx pgx.Tx, timeout time.Duration) error {
+				if err := setTopQueriesStatementTimeout(ctx, tx, timeout); err != nil {
+					return err
+				}
+				return tx.QueryRow(ctx, `SHOW statement_timeout`).Scan(&inTx)
+			}
 
-	rec := callTopQueries(t, h, "connection_id=4242&query_text=select")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
-	}
-	if inTx != "30s" {
-		t.Errorf("statement_timeout in transaction = %q, want \"30s\"", inTx)
-	}
+			rec := callTopQueries(t, h, "connection_id=4242&query_text=select")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+			}
+			if inTx != tt.want {
+				t.Errorf("statement_timeout in transaction = %q, want %q", inTx, tt.want)
+			}
 
-	var after string
-	if err := pool.QueryRow(ctx, `SHOW statement_timeout`).Scan(&after); err != nil {
-		t.Fatalf("Failed to read session statement_timeout: %v", err)
-	}
-	if after != sessionTimeout {
-		t.Errorf("session statement_timeout = %q after the handler, want %q",
-			after, sessionTimeout)
+			var after string
+			if err := pool.QueryRow(ctx, `SHOW statement_timeout`).Scan(&after); err != nil {
+				t.Fatalf("Failed to read session statement_timeout: %v", err)
+			}
+			if after != sessionTimeout {
+				t.Errorf("session statement_timeout = %q after the handler, want %q",
+					after, sessionTimeout)
+			}
+		})
 	}
 }
 
@@ -390,7 +410,7 @@ func TestTopQueries_StatementTimeoutFailureReportsError(t *testing.T) {
 	h, _, cleanup := newTopQueriesTestHandler(t)
 	defer cleanup()
 
-	h.topQueriesTimeoutFn = func(context.Context, pgx.Tx) error {
+	h.topQueriesTimeoutFn = func(context.Context, pgx.Tx, time.Duration) error {
 		return errors.New("injected failure")
 	}
 
@@ -549,7 +569,8 @@ func TestTopQueries_LastClientAttribution(t *testing.T) {
 	// Query 1001 was seen twice inside the window, from two different
 	// clients, so the newer sample must win. Query 1002 was only seen
 	// before the window opened. Query 1005 was seen once, with no
-	// resolved hostname, as happens when log_hostname is off. Query 1003
+	// resolved hostname, as happens when log_hostname is off, and over
+	// IPv6, so the address must come back without its /128. Query 1003
 	// never appears with a query_id at all. The other connection's
 	// sample for 1003 must not leak in.
 	if _, err := pool.Exec(ctx, `INSERT INTO metrics.pg_stat_activity
@@ -558,7 +579,7 @@ func TestTopQueries_LastClientAttribution(t *testing.T) {
         VALUES ($1, $3, 100, 'alpha', 10, 'alice', '192.0.2.10', 'app-old.example.com', 1001),
                ($1, $2, 100, 'alpha', 10, 'alice', '192.0.2.20', 'app-new.example.com', 1001),
                ($1, $4, 100, 'alpha', 10, 'alice', '192.0.2.30', 'stale.example.com', 1002),
-               ($1, $2, 200, 'beta', 20, 'bob', '198.51.100.7', NULL, 1005),
+               ($1, $2, 200, 'beta', 20, 'bob', '2001:db8::7', NULL, 1005),
                ($5, $2, 100, 'alpha', 10, 'alice', '203.0.113.9', 'other.example.com', 1003)`,
 		topQueriesConnID, newest, older, outsideWindow,
 		topQueriesConnID+1); err != nil {
@@ -589,7 +610,7 @@ func TestTopQueries_LastClientAttribution(t *testing.T) {
 		{"1001", strPtr("192.0.2.20"), strPtr("app-new.example.com"), &newest},
 		{"1002", nil, nil, nil},
 		{"1003", nil, nil, nil},
-		{"1005", strPtr("198.51.100.7"), nil, &newest},
+		{"1005", strPtr("2001:db8::7"), nil, &newest},
 	}
 	for _, tc := range tests {
 		t.Run("queryid_"+tc.queryID, func(t *testing.T) {
@@ -1283,13 +1304,14 @@ func TestTopQueries_NullQueryRowIsRetained(t *testing.T) {
 
 // seedLastClientKeyFixture seeds a snapshot in which one queryid was
 // observed running under two different (database, role) pairs, alongside a
-// backend that connected over a Unix-domain socket and a statement that was
-// never caught in flight. It returns the snapshot time and the two activity
-// sample times.
+// backend that connected over a Unix-domain socket, a parallel worker that
+// must not be attributed as a client, a statement seen only on a logical
+// walsender, and a statement that was never caught in flight. It returns
+// the snapshot time and the three activity sample times.
 func seedLastClientKeyFixture(
 	t *testing.T,
 	pool *pgxpool.Pool,
-) (latest, alphaSeen, localSeen time.Time) {
+) (latest, alphaSeen, localSeen, walsenderSeen time.Time) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -1297,6 +1319,7 @@ func seedLastClientKeyFixture(
 	alphaSeen = latest.Add(-20 * time.Minute)
 	localSeen = latest.Add(-3 * time.Minute)
 	betaSeen := latest.Add(-2 * time.Minute)
+	walsenderSeen = latest.Add(-4 * time.Minute)
 
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -1325,11 +1348,15 @@ func seedLastClientKeyFixture(
          1, 40, 20, 200, 2),
         ($1, $2, 2003, 10, 100, 'alpha', 'SELECT unseen', 30, 100, 3,
          1, 30, 30, 300, 3),
+        ($1, $2, 2004, 10, 100, 'alpha', 'COPY sync', 40, 50, 1,
+         1, 20, 40, 400, 4),
         ($1, $3, 2001, 10, 100, 'alpha', 'SELECT shared', 0, 0, 0,
          0, 0, 0, 0, 0),
         ($1, $3, 2002, 10, 100, 'alpha', 'SELECT socket', 0, 0, 0,
          0, 0, 0, 0, 0),
         ($1, $3, 2003, 10, 100, 'alpha', 'SELECT unseen', 0, 0, 0,
+         0, 0, 0, 0, 0),
+        ($1, $3, 2004, 10, 100, 'alpha', 'COPY sync', 0, 0, 0,
          0, 0, 0, 0, 0)`,
 		topQueriesConnID, latest, latest.Add(-5*time.Minute))
 
@@ -1353,7 +1380,30 @@ func seedLastClientKeyFixture(
 		topQueriesConnID, latest, alphaSeen, localSeen, betaSeen,
 		alphaSeen.Add(-1*time.Minute))
 
-	return latest, alphaSeen, localSeen
+	// A parallel worker for 2001 sampled after the alpha client backend
+	// (issue #956). Workers report the leader's query_id, database and
+	// role but a NULL client_addr, so attributing from it would report
+	// "local" for a TCP client; last_client must skip it.
+	exec(`INSERT INTO metrics.pg_stat_activity
+        (connection_id, collected_at, datid, datname, usesysid, usename,
+         client_addr, client_hostname, query_id, backend_type)
+        VALUES
+        ($1, $2, 100, 'alpha', 10, 'alice', NULL, NULL, 2001,
+         'parallel worker')`,
+		topQueriesConnID, alphaSeen.Add(1*time.Minute))
+
+	// A logical walsender running 2004, such as a subscription's initial
+	// table-sync COPY. It carries the subscriber's real address, so
+	// last_client must attribute it rather than report "Not observed".
+	exec(`INSERT INTO metrics.pg_stat_activity
+        (connection_id, collected_at, datid, datname, usesysid, usename,
+         client_addr, client_hostname, query_id, backend_type)
+        VALUES
+        ($1, $2, 100, 'alpha', 10, 'alice', '192.0.2.20',
+         'subscriber.example.com', 2004, 'walsender')`,
+		topQueriesConnID, walsenderSeen)
+
+	return latest, alphaSeen, localSeen, walsenderSeen
 }
 
 // TestTopQueries_LastClientKeyedOnDatabaseAndRole covers the three-way key
@@ -1364,11 +1414,12 @@ func seedLastClientKeyFixture(
 // backend to run the queryid anywhere. It also pins the two null cases
 // apart: a Unix-domain-socket backend reports "local" with a non-null
 // observation time, whereas a statement never caught in flight reports
-// nulls throughout.
+// nulls throughout. Finally it pins the backend_type filter (issue #956):
+// a parallel worker is never attributed, but a logical walsender is.
 func TestTopQueries_LastClientKeyedOnDatabaseAndRole(t *testing.T) {
 	h, pool, cleanup := newTopQueriesTestHandler(t)
 	defer cleanup()
-	_, alphaSeen, localSeen := seedLastClientKeyFixture(t, pool)
+	_, alphaSeen, localSeen, walsenderSeen := seedLastClientKeyFixture(t, pool)
 
 	strPtr := func(v string) *string { return &v }
 	tests := []struct {
@@ -1389,6 +1440,12 @@ func TestTopQueries_LastClientKeyedOnDatabaseAndRole(t *testing.T) {
 			wantObservedAt: &localSeen,
 		},
 		{queryID: "2003"},
+		{
+			queryID:        "2004",
+			wantAddr:       strPtr("192.0.2.20"),
+			wantHostname:   strPtr("subscriber.example.com"),
+			wantObservedAt: &walsenderSeen,
+		},
 	}
 
 	assertRows := func(t *testing.T, rows []TopQueryRow, want []string) {
@@ -1440,11 +1497,11 @@ func TestTopQueries_LastClientKeyedOnDatabaseAndRole(t *testing.T) {
 	t.Run("unfiltered", func(t *testing.T) {
 		rows, total := decodeTopQueries(t,
 			callTopQueries(t, h, "connection_id=4242"))
-		if total != "3" || len(rows) != 3 {
-			t.Fatalf("total = %s, rows = %d, want 3 and 3: %#v",
+		if total != "4" || len(rows) != 4 {
+			t.Fatalf("total = %s, rows = %d, want 4 and 4: %#v",
 				total, len(rows), rows)
 		}
-		assertRows(t, rows, []string{"2001", "2002", "2003"})
+		assertRows(t, rows, []string{"2001", "2002", "2003", "2004"})
 	})
 
 	// The drill-down path, which pushes the queryid predicate into

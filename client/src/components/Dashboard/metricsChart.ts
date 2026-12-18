@@ -12,8 +12,9 @@
  * Turning a metrics query response into chart data.
  *
  * The x-axis of a time-series chart is anchored to the window the
- * server reports having queried (`time_start`, `time_end` and
- * `bucket_seconds`, exposed by `useMetrics` as `MetricsWindow`) rather
+ * server reports having queried (`time_start`, `time_end`,
+ * `bucket_seconds` and `buckets`, exposed by `useMetrics` as
+ * `MetricsWindow`) rather
  * than to the points that came back. An instance whose history is
  * shorter than the selected range then shows that history against the
  * whole range, so switching between 1h, 6h, 24h, 7d and 30d visibly
@@ -45,6 +46,11 @@ const MS_PER_SECOND = 1000;
  * bucket, from `start` inclusive to `end` exclusive. Returns an empty
  * array for an absent or unusable window, which leaves callers free to
  * fall back to the bucket times carried by the data.
+ *
+ * The count is the server's `buckets` when it reports one, and
+ * otherwise rounds up: a window that is not a whole number of buckets
+ * ends in a partial bucket, which the server returns and which holds
+ * the newest readings.
  */
 export const buildWindowCategories = (
     window: MetricsWindow | null | undefined,
@@ -59,10 +65,12 @@ export const buildWindowCategories = (
     if (!Number.isFinite(bucketMs) || bucketMs <= 0) { return []; }
     if (end <= start) { return []; }
 
-    const count = Math.min(
-        Math.max(Math.round((end - start) / bucketMs), 1),
-        MAX_CATEGORIES,
-    );
+    const reported = window.buckets;
+    const buckets = reported !== undefined
+        && Number.isInteger(reported) && reported > 0
+        ? reported
+        : Math.ceil((end - start) / bucketMs);
+    const count = Math.min(buckets, MAX_CATEGORIES);
 
     const categories: string[] = [];
     for (let i = 0; i < count; i++) {

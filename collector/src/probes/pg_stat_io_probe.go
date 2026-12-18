@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgedge/ai-workbench/collector/src/utils"
 )
@@ -40,13 +42,13 @@ func (p *PgStatIOProbe) GetQuery() string {
 // checkIOViewExists checks if pg_stat_io view exists (PG16+)
 func (p *PgStatIOProbe) checkIOViewExists(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1 FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_io'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("failed to check if pg_stat_io exists: %w", err)
 	}
@@ -56,13 +58,13 @@ func (p *PgStatIOProbe) checkIOViewExists(ctx context.Context, conn *pgxpool.Con
 // checkSLRUViewExists checks if pg_stat_slru view exists (PG13+)
 func (p *PgStatIOProbe) checkSLRUViewExists(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
 	var exists bool
-	err := conn.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
         SELECT EXISTS (
             SELECT 1 FROM pg_views
             WHERE schemaname = 'pg_catalog'
             AND viewname = 'pg_stat_slru'
         )
-    `).Scan(&exists)
+    `)).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("failed to check if pg_stat_slru exists: %w", err)
 	}

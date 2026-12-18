@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/pgedge/ai-workbench/alerter/internal/database"
+	"github.com/pgedge/ai-workbench/pkg/smtpauth"
+	"github.com/pgedge/ai-workbench/pkg/smtptls"
 )
 
 // smtpBehaviour configures fakeSMTPServer.
@@ -49,6 +51,9 @@ type fakeSMTPServer struct {
 	ln       net.Listener
 	b        smtpBehaviour
 	accepted atomic.Int32
+	// auths counts AUTH commands, so a test can show credentials were
+	// never sent.
+	auths    atomic.Int32
 	mu       sync.Mutex
 	messages []string
 }
@@ -134,6 +139,7 @@ func (s *fakeSMTPServer) serve(c net.Conn) {
 			r = bufio.NewReader(c)
 			upgraded = true
 		case "AUTH":
+			s.auths.Add(1)
 			if !failed(verb) {
 				reply("235 accepted")
 			}
@@ -191,19 +197,46 @@ func testServerTLS(t *testing.T) (*tls.Config, *x509.CertPool) {
 	return &tls.Config{Certificates: ts.TLS.Certificates, MinVersion: tls.VersionTLS12}, pool
 }
 
+// nonLoopbackPeer is the remote address the SMTP tests' connections
+// report by default, a documentation address (RFC 5737). The fake
+// server listens on loopback, and smtpauth.PlainAuth sends credentials
+// without TLS to a loopback address, so without it a refused or
+// succeeding PLAIN could not show whether the session was upgraded.
+const nonLoopbackPeer = "192.0.2.25"
+
+// peerAddrConn is a connection that reports remote as its peer.
+type peerAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *peerAddrConn) RemoteAddr() net.Addr { return c.remote }
+
 // smtpTestNotifier returns an email notifier that sends to server,
 // whatever port the channel names, through the relaxed delivery policy
 // (the server is on loopback) and a resolver mapping example.com to it.
+// Its connections report nonLoopbackPeer as their remote address.
 func smtpTestNotifier(server *fakeSMTPServer, pool *x509.CertPool) *emailNotifier {
-	guarded := deliveryDialer(deliveryPolicy(true),
-		fakeResolver(map[string][]string{"example.com": {"127.0.0.1"}}))
+	return smtpTestNotifierVia(server, pool,
+		map[string][]string{"example.com": {"127.0.0.1"}}, nonLoopbackPeer)
+}
+
+// smtpTestNotifierVia is smtpTestNotifier with the resolver's names
+// and the reported peer chosen by the caller; an empty peer leaves the
+// connection's real, loopback, remote address.
+func smtpTestNotifierVia(server *fakeSMTPServer, pool *x509.CertPool, names map[string][]string, peer string) *emailNotifier {
+	guarded := deliveryDialer(deliveryPolicy(true), fakeResolver(names))
 	port := strconv.Itoa(server.port())
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
-		return guarded(ctx, network, net.JoinHostPort(host, port))
+		conn, err := guarded(ctx, network, net.JoinHostPort(host, port))
+		if err != nil || peer == "" {
+			return conn, err
+		}
+		return &peerAddrConn{Conn: conn, remote: &net.TCPAddr{IP: net.ParseIP(peer), Port: server.port()}}, nil
 	}
 	n, ok := newEmailNotifierWithDialer("secret", &mockTemplateRenderer{}, dial).(*emailNotifier)
 	if !ok {
@@ -258,6 +291,31 @@ func TestEmailNotifier_SMTPDelivery(t *testing.T) {
 		}
 	})
 
+	// Both TLS paths keep a TLS 1.2 floor on purpose, for mail servers
+	// that have not moved to TLS 1.3; a server capped at TLS 1.2 must
+	// still receive the message.
+	tls12Only := serverTLS.Clone()
+	tls12Only.MaxVersion = tls.VersionTLS12
+	for _, tc := range []struct {
+		name     string
+		port     int
+		behavior smtpBehaviour
+	}{
+		{"implicit TLS to a TLS 1.2 server", 465, smtpBehaviour{implicitTLS: tls12Only}},
+		{"STARTTLS to a TLS 1.2 server", 587, smtpBehaviour{startTLS: tls12Only}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeSMTPServer(t, tc.behavior)
+			n := smtpTestNotifier(server, pool)
+			if err := n.Send(context.Background(), smtpTestChannel(tc.port, true, true), createTestPayload()); err != nil {
+				t.Fatalf("Send() = %v", err)
+			}
+			if server.messageCount() != 1 {
+				t.Errorf("server received %d message(s), want 1", server.messageCount())
+			}
+		})
+	}
+
 	t.Run("a QUIT with no reply still counts as sent", func(t *testing.T) {
 		server := newFakeSMTPServer(t, smtpBehaviour{fail: map[string]string{"QUIT": ""}})
 		n := smtpTestNotifier(server, pool)
@@ -285,13 +343,12 @@ func TestEmailNotifier_SMTPFailures(t *testing.T) {
 		{"greeting", smtpBehaviour{greeting: "554 go away"}, 587, false, "failed to create SMTP client"},
 		{"hello", smtpBehaviour{fail: map[string]string{"EHLO": "500 no", "HELO": "500 no"}}, 587, false, "SMTP HELLO failed"},
 		{"starttls", smtpBehaviour{startTLS: serverTLS, fail: map[string]string{"STARTTLS": "454 no"}}, 587, false, "STARTTLS failed"},
-		// Without TLS, net/smtp refuses PLAIN to a host other than
-		// localhost before the server is asked.
-		{"authentication in the clear", smtpBehaviour{}, 587, true, "SMTP authentication failed"},
-		{"mail from", smtpBehaviour{fail: map[string]string{"MAIL": "550 no"}}, 587, false, "SMTP MAIL FROM failed"},
-		{"rcpt to", smtpBehaviour{fail: map[string]string{"RCPT": "550 no"}}, 587, false, "SMTP RCPT TO failed"},
-		{"data", smtpBehaviour{fail: map[string]string{"DATA": "554 no"}}, 587, false, "SMTP DATA failed"},
-		{"end of data", smtpBehaviour{fail: map[string]string{".": "554 no"}}, 587, false, "failed to close email body"},
+		{"STARTTLS not offered", smtpBehaviour{}, 587, false, "does not offer STARTTLS"},
+		{"STARTTLS not offered with authentication", smtpBehaviour{}, 587, true, "does not offer STARTTLS"},
+		{"mail from", smtpBehaviour{startTLS: serverTLS, fail: map[string]string{"MAIL": "550 no"}}, 587, false, "SMTP MAIL FROM failed"},
+		{"rcpt to", smtpBehaviour{startTLS: serverTLS, fail: map[string]string{"RCPT": "550 no"}}, 587, false, "SMTP RCPT TO failed"},
+		{"data", smtpBehaviour{startTLS: serverTLS, fail: map[string]string{"DATA": "554 no"}}, 587, false, "SMTP DATA failed"},
+		{"end of data", smtpBehaviour{startTLS: serverTLS, fail: map[string]string{".": "554 no"}}, 587, false, "failed to close email body"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -300,6 +357,144 @@ func TestEmailNotifier_SMTPFailures(t *testing.T) {
 			err := n.Send(context.Background(), smtpTestChannel(tt.port, true, tt.withAuth), createTestPayload())
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("Send() = %v, want an error containing %q", err, tt.want)
+			}
+			if server.messageCount() != 0 {
+				t.Errorf("server received %d message(s), want none", server.messageCount())
+			}
+		})
+	}
+}
+
+// TestEmailNotifier_TLSRequirements checks when a send may go without
+// TLS. With TLS on, a server that does not offer STARTTLS (as when the
+// offer is stripped in transit) must not receive the message or the
+// credentials, even on a loopback connection; with TLS off, an offered
+// STARTTLS is still used, and without it the credentials follow
+// smtpauth's loopback rule. Every TLS session must verify the server's
+// certificate, so a certificate for another name fails before AUTH or
+// the message is sent.
+func TestEmailNotifier_TLSRequirements(t *testing.T) {
+	serverTLS, pool := testServerTLS(t)
+
+	tests := []struct {
+		name     string
+		host     string
+		loopback bool // report the real loopback peer, not nonLoopbackPeer
+		b        smtpBehaviour
+		port     int
+		useTLS   bool
+		withAuth bool
+		wantErr  error
+		// wantCertErr expects certificate verification to fail on the
+		// host name; the test certificate covers example.com only.
+		wantCertErr bool
+		wantAuths   int32
+	}{
+		{name: "TLS on, STARTTLS not offered", host: "example.com", port: 587, useTLS: true,
+			wantErr: smtptls.ErrSTARTTLSNotOffered},
+		{name: "TLS on, STARTTLS not offered, with credentials", host: "example.com", port: 587, useTLS: true,
+			withAuth: true, wantErr: smtptls.ErrSTARTTLSNotOffered},
+		{name: "TLS on, port 25, STARTTLS not offered", host: "example.com", port: 25, useTLS: true,
+			wantErr: smtptls.ErrSTARTTLSNotOffered},
+		{name: "TLS on, STARTTLS not offered, with credentials to a loopback relay", host: "localhost",
+			loopback: true, port: 25, useTLS: true, withAuth: true, wantErr: smtptls.ErrSTARTTLSNotOffered},
+		{name: "TLS off, STARTTLS not offered", host: "example.com", port: 25},
+		{name: "TLS off, STARTTLS not offered, with credentials", host: "example.com", port: 25,
+			withAuth: true, wantErr: smtpauth.ErrUnencryptedConnection},
+		{name: "TLS off, port 465, with credentials", host: "example.com", port: 465,
+			withAuth: true, wantErr: smtpauth.ErrUnencryptedConnection},
+		{name: "TLS off, STARTTLS offered, with credentials", host: "example.com",
+			b: smtpBehaviour{startTLS: serverTLS}, port: 25, withAuth: true, wantAuths: 1},
+		{name: "TLS on, STARTTLS, certificate for another name", host: "mail.example.net",
+			b: smtpBehaviour{startTLS: serverTLS}, port: 587, useTLS: true, withAuth: true, wantCertErr: true},
+		{name: "TLS on, implicit TLS, certificate for another name", host: "mail.example.net",
+			b: smtpBehaviour{implicitTLS: serverTLS}, port: 465, useTLS: true, withAuth: true, wantCertErr: true},
+		{name: "TLS off, STARTTLS offered, certificate for another name", host: "mail.example.net",
+			b: smtpBehaviour{startTLS: serverTLS}, port: 25, withAuth: true, wantCertErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeSMTPServer(t, tt.b)
+			peer := nonLoopbackPeer
+			if tt.loopback {
+				peer = ""
+			}
+			n := smtpTestNotifierVia(server, pool, map[string][]string{
+				"example.com": {"127.0.0.1"}, "localhost": {"127.0.0.1"}, "mail.example.net": {"127.0.0.1"},
+			}, peer)
+			ch := smtpTestChannel(tt.port, tt.useTLS, tt.withAuth)
+			ch.SMTPHost = strPtr(tt.host)
+			err := n.Send(context.Background(), ch, createTestPayload())
+			if tt.wantCertErr {
+				var hostErr x509.HostnameError
+				if !errors.As(err, &hostErr) {
+					t.Fatalf("Send() = %v, want a certificate host name error", err)
+				}
+			} else if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Send() = %v, want %v", err, tt.wantErr)
+			}
+			wantMessages := 0
+			if err == nil {
+				wantMessages = 1
+			}
+			if server.messageCount() != wantMessages {
+				t.Errorf("server received %d message(s), want %d", server.messageCount(), wantMessages)
+			}
+			if got := server.auths.Load(); got != tt.wantAuths {
+				t.Errorf("server received %d AUTH command(s), want %d", got, tt.wantAuths)
+			}
+		})
+	}
+}
+
+// TestEmailNotifier_PlaintextAuthByConnectedAddress checks that without
+// TLS the credentials are sent only when the address connected to is
+// loopback, whatever the host name (issue #843). A host named localhost
+// whose connection lands elsewhere, as it would with a changed
+// /etc/hosts or a DNS answer for the name, is refused before AUTH is
+// sent; net/smtp's own PlainAuth would have sent the credentials there
+// in the clear. A genuinely loopback connection is allowed, whatever
+// the name.
+func TestEmailNotifier_PlaintextAuthByConnectedAddress(t *testing.T) {
+	_, pool := testServerTLS(t)
+	tests := []struct {
+		name     string
+		host     string
+		peer     string
+		port     int
+		useTLS   bool
+		wantSent bool
+	}{
+		{"localhost connected elsewhere, TLS off", "localhost", nonLoopbackPeer, 25, false, false},
+		{"127.0.0.1 connected elsewhere", "127.0.0.1", nonLoopbackPeer, 25, false, false},
+		{"localhost connected to loopback", "localhost", "", 25, false, true},
+		{"other name connected to loopback", "example.com", "", 587, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeSMTPServer(t, smtpBehaviour{})
+			n := smtpTestNotifierVia(server, pool, map[string][]string{
+				"localhost": {"127.0.0.1"}, "example.com": {"127.0.0.1"},
+			}, tt.peer)
+			ch := smtpTestChannel(tt.port, tt.useTLS, true)
+			ch.SMTPHost = strPtr(tt.host)
+			err := n.Send(context.Background(), ch, createTestPayload())
+			if tt.wantSent {
+				if err != nil {
+					t.Fatalf("Send() = %v", err)
+				}
+				if server.auths.Load() != 1 || server.messageCount() != 1 {
+					t.Errorf("server saw %d AUTH and %d message(s), want 1 and 1",
+						server.auths.Load(), server.messageCount())
+				}
+				return
+			}
+			if !errors.Is(err, smtpauth.ErrUnencryptedConnection) {
+				t.Fatalf("Send() = %v, want %v", err, smtpauth.ErrUnencryptedConnection)
+			}
+			if server.auths.Load() != 0 || server.messageCount() != 0 {
+				t.Errorf("server saw %d AUTH and %d message(s), want none",
+					server.auths.Load(), server.messageCount())
 			}
 		})
 	}

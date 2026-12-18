@@ -761,3 +761,16 @@ func TestBuildClassificationPromptSimilarAnomalyTruncation(t *testing.T) {
 		t.Error("buildClassificationPrompt should indicate truncation for >5 similar anomalies")
 	}
 }
+
+// TestAnomalyAlertDescription pins the description text, so a change to
+// the format or to the order of its arguments fails here rather than
+// passing every test that compares against the helper itself.
+func TestAnomalyAlertDescription(t *testing.T) {
+	t.Parallel()
+	got := anomalyAlertDescription("pg_stat_activity.count", 123.45678, 4.567)
+	want := "Statistical anomaly detected for metric pg_stat_activity.count " +
+		"(value: 123.4568, z-score: 4.57)."
+	if got != want {
+		t.Errorf("anomalyAlertDescription() = %q, want %q", got, want)
+	}
+}

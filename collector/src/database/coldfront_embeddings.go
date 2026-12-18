@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5"
 
 	"github.com/pgedge/ai-workbench/pkg/logger"
@@ -33,7 +35,7 @@ import (
 // after a schema, such as the coldfront role of a ColdFront image),
 // migration #1 created the table there, and an ALTER of
 // public.chat_memories failed with SQLSTATE 42P01 at every startup.
-const coldFrontEmbeddingsStateQuery = `
+var coldFrontEmbeddingsStateQuery = sqlmarker.Tag(`
     SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector'),
            to_regclass('public.anomaly_embeddings') IS NOT NULL,
            COALESCE((SELECT format('%I.%I', n.nspname, c.relname)
@@ -44,7 +46,7 @@ const coldFrontEmbeddingsStateQuery = `
                    WHERE attrelid = to_regclass('chat_memories')
                      AND attname = 'embedding'
                      AND NOT attisdropped)
-`
+`)
 
 // embeddingsConn is what EnsureColdFrontEmbeddings needs from a
 // datastore connection that is not inside a transaction.

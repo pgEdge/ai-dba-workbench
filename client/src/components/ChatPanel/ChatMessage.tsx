@@ -46,6 +46,10 @@ export interface ContentBlock {
 
 export interface ChatMessageData {
     role: 'user' | 'assistant' | 'system';
+    /**
+     * In an error reply, the last text block is the error and any
+     * earlier ones are text the model wrote before it.
+     */
     content: string | ContentBlock[];
     timestamp?: string;
     isError?: boolean;
@@ -100,8 +104,12 @@ const getUserBubbleSx = (theme: Theme) => ({
     color: theme.palette.text.primary,
 });
 
+// Long identifiers and URLs would otherwise run past the bubble edge.
+// Every markdown element inherits this; fenced blocks set their own
+// white-space and tables reset it.
 const getAssistantBubbleSx = (theme: Theme) => ({
     maxWidth: '92%',
+    wordBreak: 'break-word',
     px: 2,
     py: 1.25,
     borderRadius: 2,
@@ -120,6 +128,8 @@ const getSystemBubbleSx = (theme: Theme) => ({
     borderRadius: 2,
     bgcolor: alpha(theme.palette.grey[500], 0.08),
 });
+
+const sxErrorAfterReply = { mt: 0.75 };
 
 const getErrorBubbleSx = (theme: Theme) => ({
     maxWidth: '85%',
@@ -142,13 +152,16 @@ const getSystemTextSx = (theme: Theme) => ({
     fontStyle: 'italic',
     color: theme.palette.text.secondary,
     lineHeight: 1.5,
+    wordBreak: 'break-word',
 });
 
 const getErrorTextSx = (theme: Theme) => ({
     lineHeight: 1.6,
+    whiteSpace: 'pre-wrap',
     color: theme.palette.mode === 'dark'
         ? theme.palette.error.light
         : theme.palette.error.dark,
+    wordBreak: 'break-word',
 });
 
 // Markdown style getters (following AlertAnalysisDialog pattern)
@@ -284,6 +297,9 @@ const getMdTableContainerSx = () => ({
     // Smooth momentum scrolling on iOS / iPadOS Safari.
     WebkitOverflowScrolling: 'touch',
     my: 1,
+    // Tables would inherit the bubble's break-word and squeeze their
+    // cells instead of scrolling.
+    wordBreak: 'normal',
 });
 
 const getMdTableSx = (theme: Theme) => ({
@@ -321,6 +337,22 @@ const getContentText = (content: string | ContentBlock[]): string => {
         .filter((block) => block.type === 'text' && block.text)
         .map((block) => block.text)
         .join('\n');
+};
+
+/** Split an error reply into the model's text and the error. */
+const splitErrorContent = (
+    content: string | ContentBlock[],
+): { modelText: string; errorText: string } => {
+    if (typeof content === 'string') {
+        return { modelText: '', errorText: content };
+    }
+    const texts = content
+        .filter((block) => block.type === 'text' && block.text)
+        .map((block) => block.text as string);
+    return {
+        modelText: texts.slice(0, -1).join('\n\n'),
+        errorText: texts[texts.length - 1] ?? '',
+    };
 };
 
 // ---------------------------------------------------------------------------
@@ -392,13 +424,13 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
                 node?: { position?: unknown };
                 [key: string]: unknown;
             }) => {
-                // In react-markdown v10+, inline code is NOT wrapped in <pre>.
-                // Fenced code blocks are rendered as <pre><code>...</code></pre>.
-                // We detect inline by checking if there's no language class and
-                // the content doesn't contain newlines.
+                // react-markdown v10 passes no `inline` prop. A non-empty
+                // fenced block's text ends in '\n', which inline code
+                // cannot contain, so test before stripping it.
                 const language = extractLanguage(className);
-                const codeString = String(children).replace(/\n$/, '');
-                const isInline = !language && !codeString.includes('\n');
+                const rawCode = String(children);
+                const codeString = rawCode.replace(/\n$/, '');
+                const isInline = !language && !rawCode.includes('\n');
 
                 if (isInline) {
                     return (
@@ -553,13 +585,33 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
         });
     };
 
-    // Error message rendering
+    const renderMarkdown = (text: string) => (
+        <ReplyTargetsContext.Provider value={replyTargets}>
+            <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={markdownComponents as Record<string, React.ComponentType>}
+            >
+                {text}
+            </ReactMarkdown>
+        </ReplyTargetsContext.Provider>
+    );
+
+    // Error message rendering, after any text the model wrote first
     if (message.isError) {
+        const { modelText, errorText } = splitErrorContent(message.content);
         return (
             <Box sx={getMessageContainerSx('assistant')}>
-                <Box sx={getErrorBubbleSx(theme)}>
+                {modelText && (
+                    <Box sx={getAssistantBubbleSx(theme)}>
+                        {renderMarkdown(modelText)}
+                    </Box>
+                )}
+                <Box sx={{
+                    ...getErrorBubbleSx(theme),
+                    ...(modelText ? sxErrorAfterReply : {}),
+                }}>
                     <Typography sx={getErrorTextSx(theme)}>
-                        {textContent}
+                        {errorText}
                     </Typography>
                 </Box>
                 {message.timestamp && (
@@ -603,15 +655,11 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, mode }) => {
     // Assistant message rendering with markdown
     return (
         <Box sx={getMessageContainerSx('assistant')}>
-            <Box sx={getAssistantBubbleSx(theme)}>
-                <ReplyTargetsContext.Provider value={replyTargets}>
-                    <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={markdownComponents as Record<string, React.ComponentType>}
-                    >
-                        {textContent}
-                    </ReactMarkdown>
-                </ReplyTargetsContext.Provider>
+            <Box
+                sx={getAssistantBubbleSx(theme)}
+                data-testid="chat-assistant-bubble"
+            >
+                {renderMarkdown(textContent)}
                 {renderToolActivity()}
             </Box>
             {message.timestamp && (

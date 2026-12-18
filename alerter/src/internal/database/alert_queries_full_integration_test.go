@@ -12,6 +12,7 @@ package database
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -283,6 +284,20 @@ func TestUpdateAlertValuesAndCreateAlert(t *testing.T) {
 	}
 	if sev != "critical" || mv != 80 {
 		t.Errorf("got sev=%q mv=%v", sev, mv)
+	}
+
+	// UpdateAlertObjectName sets and clears object_name (#985).
+	for _, want := range []*string{stringPtr("pid 7 via TLSv1.2"), nil} {
+		if err := ds.UpdateAlertObjectName(ctx, a.ID, want); err != nil {
+			t.Fatalf("UpdateAlertObjectName(%v): %v", want, err)
+		}
+		var got *string
+		if err := pool.QueryRow(ctx, `SELECT object_name FROM alerts WHERE id = $1`, a.ID).Scan(&got); err != nil {
+			t.Fatalf("verify object_name: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("object_name = %v, want %v", got, want)
+		}
 	}
 }
 

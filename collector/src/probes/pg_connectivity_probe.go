@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -42,7 +44,7 @@ func (p *PgConnectivityProbe) Execute(ctx context.Context, _ string, monitoredCo
 
 	start := time.Now()
 	var result int
-	err := monitoredConn.QueryRow(queryCtx, "SELECT 1").Scan(&result)
+	err := monitoredConn.QueryRow(queryCtx, sqlmarker.Tag("SELECT 1")).Scan(&result)
 	elapsed := time.Since(start)
 
 	if err != nil {

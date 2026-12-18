@@ -136,6 +136,16 @@ func windowSince(base time.Time, minutes int) TimeWindow {
 	}
 }
 
+// windowThrough returns the window running from minutes before base to a
+// minute after it: windowSince's window plus the one-minute bucket that
+// opens at base, so that a sample at base, which the half-open
+// windowSince window leaves out, falls in its last bucket.
+func windowThrough(base time.Time, minutes int) TimeWindow {
+	w := windowSince(base, minutes)
+	w.End = base.Add(time.Minute)
+	return w
+}
+
 func TestScanSeriesRows_Integration(t *testing.T) {
 	pool, closePool := newLatestRowsTestPool(t)
 	defer closePool()
@@ -1011,17 +1021,12 @@ func TestQueryTimeSeriesDelta_Integration(t *testing.T) {
 			t.Errorf("only %d leading buckets are null, want the hour before the"+
 				" first sample to be null", first)
 		}
-		last := len(s.Data) - 1
-		for _, p := range s.Data[first:last] {
+		// The window ends at now, after the last sample, so its last
+		// bucket holds that sample and no bucket opens after it.
+		for _, p := range s.Data[first:] {
 			if p.Value == nil {
 				t.Errorf("bucket at %s is null, want a value", p.Time)
 			}
-		}
-		// generate_series is inclusive of the window end, so the final
-		// point opens a bucket that starts after the last sample: nothing
-		// spans it, and it is null rather than a confident zero.
-		if v := s.Data[last].Value; v != nil {
-			t.Errorf("trailing bucket at %s = %v, want null", s.Data[last].Time, *v)
 		}
 	})
 
@@ -1060,8 +1065,8 @@ func TestQueryTimeSeriesDelta_Integration(t *testing.T) {
 		// sample (1010) just outside it, so the first bucket must report the
 		// increase of 20 that happened between them. The remaining buckets
 		// are unchanged: 70 for the sample-less minute, nothing for the
-		// reset, then 20.
-		window := windowSince(base, 4)
+		// reset, then 20 for the sample at base.
+		window := windowThrough(base, 4)
 		series, err := queryTimeSeriesData(ctx, pool, deltaTestProbe,
 			[]int{1}, window, MetricFilters{}, 60, "avg",
 			[]string{"seq_scan_delta"})
@@ -1102,7 +1107,7 @@ func TestQueryTimeSeriesDelta_Integration(t *testing.T) {
 		// The window opens on the earliest sample of all, so there is no
 		// earlier sample to borrow and that first sample still contributes
 		// nothing: the totals are exactly what they were before the fix.
-		window := windowSince(base, 6)
+		window := windowThrough(base, 6)
 		series, err := queryTimeSeriesData(ctx, pool, deltaTestProbe,
 			[]int{1}, window, MetricFilters{}, 60, "avg",
 			[]string{"seq_scan_delta"})
@@ -1273,6 +1278,17 @@ func assertNullAt(t *testing.T, s MetricSeries, ts time.Time) {
 	}
 }
 
+// assertNoPointAt fails the test if s has a point at ts, as it must not
+// at the end of its half-open window.
+func assertNoPointAt(t *testing.T, s MetricSeries, ts time.Time) {
+	t.Helper()
+	for _, p := range s.Data {
+		if p.Time.Equal(ts) {
+			t.Errorf("%s has a point at %s, want none", s.Metric, ts)
+		}
+	}
+}
+
 func TestQueryTimeSeriesEntityKeyed_Integration(t *testing.T) {
 	pool, closePool := newLatestRowsTestPool(t)
 	defer closePool()
@@ -1293,7 +1309,7 @@ func TestQueryTimeSeriesEntityKeyed_Integration(t *testing.T) {
 
 	t.Run("delta is differenced per interface before summing", func(t *testing.T) {
 		series, err := queryTimeSeriesData(ctx, pool, networkTestProbe,
-			[]int{1}, windowSince(base, 60), MetricFilters{}, 60, "avg",
+			[]int{1}, windowThrough(base, 59), MetricFilters{}, 60, "avg",
 			[]string{"tx_bytes_delta"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1331,7 +1347,7 @@ func TestQueryTimeSeriesEntityKeyed_Integration(t *testing.T) {
 
 	t.Run("rate is differenced per interface before summing", func(t *testing.T) {
 		series, err := queryTimeSeriesData(ctx, pool, networkTestProbe,
-			[]int{1}, windowSince(base, 60), MetricFilters{}, 60, "avg",
+			[]int{1}, windowThrough(base, 59), MetricFilters{}, 60, "avg",
 			[]string{"tx_bytes_per_sec"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1414,13 +1430,13 @@ func TestQueryTimeSeriesEntityKeyed_Integration(t *testing.T) {
 	})
 
 	t.Run("a single in-window sample fills only its own bucket", func(t *testing.T) {
-		// The window opens on the probe's very first sample, so that
-		// sample has no predecessor to difference against: its bucket
-		// reads 0, and the bucket after it is spanned by no interval at
-		// all and stays null rather than asserting that nothing happened.
+		// The window holds only the probe's very first sample, which has
+		// no predecessor to difference against: its bucket reads 0, and
+		// the bucket before it is spanned by no interval at all and stays
+		// null rather than asserting that nothing happened.
 		window := TimeWindow{
-			Start: base.Add(-6*time.Minute - 30*time.Second),
-			End:   base.Add(-5*time.Minute - 30*time.Second),
+			Start: base.Add(-7 * time.Minute),
+			End:   base.Add(-5 * time.Minute),
 		}
 		series, err := queryTimeSeriesData(ctx, pool, networkTestProbe,
 			[]int{1}, window, MetricFilters{}, 60, "avg",
@@ -1428,17 +1444,17 @@ func TestQueryTimeSeriesEntityKeyed_Integration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		// The one-minute window clamps to a single 60-second bucket, so
-		// generate_series yields the bucket at the start and one at the end.
+		// The two-minute window clamps to two 60-second buckets, and the
+		// -5 min sample at its end is outside it.
 		s := seriesByMetric(t, series, "tx_bytes_delta")
 		if len(s.Data) != 2 {
-			t.Fatalf("got %d points, want 2 (one bucket plus the end)", len(s.Data))
+			t.Fatalf("got %d points, want 2", len(s.Data))
 		}
-		if got := val(t, s, s.Data[0]); got != 0 {
-			t.Errorf("point at %s = %v, want 0", s.Data[0].Time, got)
+		if s.Data[0].Value != nil {
+			t.Errorf("point at %s = %v, want null", s.Data[0].Time, *s.Data[0].Value)
 		}
-		if s.Data[1].Value != nil {
-			t.Errorf("point at %s = %v, want null", s.Data[1].Time, *s.Data[1].Value)
+		if got := val(t, s, s.Data[1]); got != 0 {
+			t.Errorf("point at %s = %v, want 0", s.Data[1].Time, got)
 		}
 	})
 }
@@ -1589,12 +1605,12 @@ func TestQueryTimeSeriesLookbackBound_Integration(t *testing.T) {
 	})
 
 	t.Run("predecessor beyond the floor is not borrowed", func(t *testing.T) {
-		// A 3-minute window has 60s buckets, so the bound is the 30-minute
+		// A 4-minute window has 60s buckets, so the bound is the 30-minute
 		// floor; the -50 min sample is 47 minutes before the window start
 		// and must not inflate the first bucket with the 100 the counter
 		// rose across the whole gap.
 		series, err := queryTimeSeriesData(ctx, pool, lookbackTestProbe,
-			[]int{2}, windowSince(base, 3), MetricFilters{}, 3, "avg",
+			[]int{2}, windowThrough(base, 3), MetricFilters{}, 4, "avg",
 			[]string{"wal_records_delta", "wal_records_per_sec"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1626,7 +1642,7 @@ func TestQueryTimeSeriesLookbackBound_Integration(t *testing.T) {
 		// (a gap, not a zero) and the rate, rather than 100 spread over the
 		// outage; the "not borrowed" case above reads 0 instead.
 		series, err := queryTimeSeriesData(ctx, pool, lookbackTestProbe,
-			[]int{3}, windowSince(base, 3), MetricFilters{}, 3, "avg",
+			[]int{3}, windowThrough(base, 3), MetricFilters{}, 4, "avg",
 			[]string{"wal_records_delta", "wal_records_per_sec"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1644,13 +1660,14 @@ func TestQueryTimeSeriesLookbackBound_Integration(t *testing.T) {
 	})
 
 	t.Run("predecessor beyond three wide buckets is not borrowed", func(t *testing.T) {
-		// A 2-hour window in two buckets has 1-hour buckets, so the bound
-		// is three hours and the bucket term, not the floor, decides. The
-		// -26 h sample is a day before the window start and would report
-		// 1000 records against 60 in every real bucket.
-		window := TimeWindow{Start: base.Add(-2 * time.Hour), End: base}
+		// A 3-hour window in three buckets has 1-hour buckets, so the
+		// bound is three hours and the bucket term, not the floor, decides.
+		// The -26 h sample is a day before the window start and would
+		// report 1000 records against 60 in every real bucket. The window
+		// runs an hour past base so that the sample at base is inside it.
+		window := TimeWindow{Start: base.Add(-2 * time.Hour), End: base.Add(time.Hour)}
 		series, err := queryTimeSeriesData(ctx, pool, lookbackTestProbe,
-			[]int{4}, window, MetricFilters{}, 2, "avg",
+			[]int{4}, window, MetricFilters{}, 3, "avg",
 			[]string{"wal_records_delta"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1782,11 +1799,11 @@ func TestQueryTimeSeriesTimeShare_Integration(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	window := windowSince(base, 4)
+	window := windowThrough(base, 4)
 
 	t.Run("pct and sessions values and units", func(t *testing.T) {
 		series, err := queryTimeSeriesData(ctx, pool, timeShareTestProbe,
-			[]int{1}, window, MetricFilters{}, 4, "avg",
+			[]int{1}, window, MetricFilters{}, 5, "avg",
 			[]string{
 				"blk_read_time_pct", "active_time_sessions",
 				"blk_read_time_delta", "xact_commit_per_sec", "numbackends",
@@ -1861,7 +1878,7 @@ func TestQueryTimeSeriesTimeShare_Integration(t *testing.T) {
 			{"blk_read_time_sessions", `not a session time counter`},
 		} {
 			_, err := queryTimeSeriesData(ctx, pool, timeShareTestProbe,
-				[]int{1}, window, MetricFilters{}, 4, "avg", []string{tc.metric})
+				[]int{1}, window, MetricFilters{}, 5, "avg", []string{tc.metric})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("%s: got %v, want an error containing %q", tc.metric, err, tc.want)
 			}
@@ -1961,6 +1978,43 @@ func TestQueryTimeSeries_Envelope(t *testing.T) {
 		}
 	})
 
+	t.Run("a width rounded up reports the count it gives", func(t *testing.T) {
+		// An hour in seven buckets is 514.29 s; the width is rounded up
+		// to 515 s, which still takes seven buckets to cover the hour,
+		// and none of them opens at the window end. They are counted
+		// back from the end, so they start 5 s before the window and the
+		// response reports that start.
+		window := windowSince(base, 60)
+		result, err := QueryTimeSeries(ctx, pool, timeSeriesTestProbe,
+			[]int{1}, window, MetricFilters{}, 7, "avg",
+			[]string{"n_live_tup", "seq_scan_delta"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Buckets != 7 || result.BucketSeconds != 515 {
+			t.Errorf("buckets = %d x %ds, want 7 x 515s",
+				result.Buckets, result.BucketSeconds)
+		}
+		start := window.Start.Add(-5 * time.Second)
+		if !result.TimeStart.Equal(start) || !result.TimeEnd.Equal(window.End) {
+			t.Errorf("window = %s..%s, want %s..%s",
+				result.TimeStart, result.TimeEnd, start, window.End)
+		}
+		for _, s := range result.Series {
+			if len(s.Data) != result.Buckets {
+				t.Errorf("%s has %d points, want %d", s.Metric,
+					len(s.Data), result.Buckets)
+				continue
+			}
+			if first := s.Data[0].Time; !first.Equal(start) {
+				t.Errorf("%s starts at %s, want %s", s.Metric, first, start)
+			}
+			if end := s.Data[len(s.Data)-1].Time.Add(515 * time.Second); !end.Equal(window.End) {
+				t.Errorf("%s's last bucket ends at %s, want %s", s.Metric, end, window.End)
+			}
+		}
+	})
+
 	t.Run("a bucket before the first sample is null and unflagged",
 		func(t *testing.T) {
 			// The fixture's earliest sample is five minutes before base,
@@ -1990,9 +2044,9 @@ func TestQueryTimeSeries_Envelope(t *testing.T) {
 		// n_live_tup is a constant 90 across five minute-spaced samples,
 		// so the buckets holding a sample are unflagged and the buckets
 		// after the last one, whilst still inside the carry bound, repeat
-		// it flagged.
+		// it flagged; the window runs to the bucket at base to hold one.
 		result, err := QueryTimeSeries(ctx, pool, timeSeriesTestProbe,
-			[]int{1}, windowSince(base, 60), MetricFilters{}, 60, "avg",
+			[]int{1}, windowThrough(base, 59), MetricFilters{}, 60, "avg",
 			[]string{"n_live_tup"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)

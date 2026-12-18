@@ -49,7 +49,9 @@ const probeMarkerAlias = sqlmarker.ProbeAlias
 // the Workbench's statements against its own datastore (the collector's
 // bulk metrics writes and partition maintenance, and the alerter's
 // metric-evaluation queries) carry sqlmarker.Marker as an in-statement
-// comment. Because the datastore usually shares a PostgreSQL instance
+// comment, as do the transaction control and EXPLAIN statements this
+// server sends to monitored databases around the query tool's and Ask
+// Ellie's work (issue #960). Because the datastore usually shares a PostgreSQL instance
 // with the databases being monitored, pg_stat_statements captures both
 // classes, and before the second marker existed the datastore traffic
 // leaked through this filter (GitHub issue #364).
@@ -95,7 +97,7 @@ type PerfSummaryHandler struct {
 	// for handleTopQueries. When nil the handler uses
 	// setTopQueriesStatementTimeout, as in production; tests substitute
 	// one to observe the setting or to cover its failure path.
-	topQueriesTimeoutFn func(ctx context.Context, tx pgx.Tx) error
+	topQueriesTimeoutFn func(ctx context.Context, tx pgx.Tx, timeout time.Duration) error
 
 	// denialAuditor audits this handler's connection-access refusals.
 	denialAuditor
@@ -209,13 +211,17 @@ type DatabaseSummary struct {
 type TopQueryRow struct {
 	QueryID      string `json:"queryid"`
 	DatabaseName string `json:"database_name"`
-	// SampleDatabaseName is the database the pg_stat_statements probe
-	// recorded the statement through, which is the database_name the
-	// metrics.pg_stat_statements rows for it carry. DatabaseName is the
-	// statement's own database, resolved from its dbid, and can name a
-	// database the probe never runs in, so a caller that reads those rows
-	// through /api/v1/metrics/query, as the drill-down charts do, filters
-	// on this instead.
+	// SampleDatabaseName is the database_name of the
+	// metrics.pg_stat_statements row latest_sample chooses for the
+	// statement: the newest in the window in which it ran, or the newest
+	// when it ran in none (see buildTopQueriesSQL). The
+	// collector stores the statement's own database there (GitHub issue
+	// #903), but rows from earlier collectors, and statements of a dropped
+	// database, carry the database the probe read the view through, so it
+	// can differ from DatabaseName, the statement's own database resolved
+	// from its dbid. A caller that reads those rows through
+	// /api/v1/metrics/query, as the drill-down charts do, filters on
+	// statement_database_name rather than either name.
 	SampleDatabaseName string `json:"sample_database_name"`
 	// Username is the database role that ran the query, resolved from
 	// pg_stat_statements.userid. It is an empty string when the role
@@ -410,7 +416,7 @@ func (h *PerfSummaryHandler) handlePerfSummary(
 	now := window.End.UTC()
 	startTime := window.Start.UTC()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	pool := h.datastore.GetPool()
@@ -1048,7 +1054,7 @@ func (h *PerfSummaryHandler) handleDatabaseSummaries(
 	}
 	bucketInterval := fmt.Sprintf("%d seconds", bucketSeconds)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	pool := h.datastore.GetPool()
@@ -1074,6 +1080,20 @@ func (h *PerfSummaryHandler) handleDatabaseSummaries(
 		log.Printf("[ERROR] Failed to commit read-only transaction: %v", err)
 	}
 
+	RespondJSON(w, http.StatusOK, DatabaseSummaryResponse{
+		Databases: sortedDatabaseSummaries(dbMap),
+	})
+}
+
+// sortedDatabaseSummaries flattens dbMap into a slice ordered by database
+// name, so the response (and the dashboard cards built from it) is the
+// same on every request; Go's map iteration order is randomized. The order
+// matches the ORDER BY datname used by the other per-database queries. A
+// nil cache hit time series is replaced with an empty slice so that it
+// serializes as [] rather than null.
+func sortedDatabaseSummaries(
+	dbMap map[string]*DatabaseSummary,
+) []DatabaseSummary {
 	databases := make([]DatabaseSummary, 0, len(dbMap))
 	for _, db := range dbMap {
 		if db.CacheHitRatio.TimeSeries == nil {
@@ -1081,10 +1101,10 @@ func (h *PerfSummaryHandler) handleDatabaseSummaries(
 		}
 		databases = append(databases, *db)
 	}
-
-	RespondJSON(w, http.StatusOK, DatabaseSummaryResponse{
-		Databases: databases,
+	sort.Slice(databases, func(i, j int) bool {
+		return databases[i].DatabaseName < databases[j].DatabaseName
 	})
+	return databases
 }
 
 // collectDatabaseSummaries runs the five database-summaries sub-queries in
@@ -1281,8 +1301,16 @@ func (h *PerfSummaryHandler) queryDatabaseStats(
 }
 
 // queryDeadTupleRatios populates dead tuple ratios from the newest
-// pg_stat_all_tables snapshot inside the requested window. The window bounds
-// are repeated in the inner and the outer predicate to let the planner prune
+// pg_stat_all_tables snapshot inside the requested window. The ratio covers
+// user relations only, as pg_stat_user_tables does: rows in system schemas
+// are dropped with systemSchemaPredicate, the filter the latest-snapshot
+// endpoint applies for exclude_system_schemas. The probe stores system
+// catalogs too, and the shared catalogs report the same counts in every
+// database, so counting them gave databases with little data of their own
+// the same ratio (issue #868). A database with no user tuples in the
+// snapshot reports 0. The snapshot itself is still chosen over every row,
+// so it is the same collection whatever the schema. The window bounds are
+// repeated in the inner and the outer predicate to let the planner prune
 // partitions, as in queryDatabaseSizes.
 func (h *PerfSummaryHandler) queryDeadTupleRatios(
 	ctx context.Context,
@@ -1308,6 +1336,7 @@ func (h *PerfSummaryHandler) queryDeadTupleRatios(
                 AND collected_at >= $2
                 AND collected_at <= $3
           )
+          AND `+systemSchemaPredicate+`
         GROUP BY database_name
     `, connectionID, startTime, endTime)
 	if err != nil {
@@ -1609,7 +1638,9 @@ func buildTopQueriesSQL(
 
 	// The database filter matches the name a statement is reported under:
 	// its dbid's name from db_names, or, for a dbid db_names cannot resolve,
-	// the probing database_name of the copy readings kept. It is applied
+	// the stored database_name of the copy readings kept (the statement's
+	// own database, or the probing database on rows from collectors before
+	// GitHub issue #903 and for a dropped database). It is applied
 	// in two parts, and neither may move.
 	//
 	// databaseClause, in samples, is the exact test. It runs after the LAG
@@ -1618,8 +1649,9 @@ func buildTopQueriesSQL(
 	// collections when the set of probing databases does, and filtering
 	// first would then drop the predecessor and lose a delta that the
 	// unfiltered request counts. Nor can the fallback half run
-	// inside readings, before the DISTINCT ON: the probing database_name
-	// differs between the copies of one counter, so filtering the copies
+	// inside readings, before the DISTINCT ON: on rows from older
+	// collectors database_name is the probing database, which differs
+	// between the copies of one counter, so filtering the copies
 	// would let each of them match its own probing database and report the
 	// one counter under every one of them (issue #508).
 	//
@@ -1664,7 +1696,7 @@ func buildTopQueriesSQL(
 	// would cost the index-only scan the performance guard depends on. The
 	// text tested is the one the page shows, chosen exactly as the page's
 	// lateral chooses it (the latest sample in the window under the
-	// statement's probing database), so a statement is never kept for text
+	// statement's stored database_name), so a statement is never kept for text
 	// it does not display. Each test is a single-row lookup on
 	// idx_pg_stat_statements_object, run once per statement in the window
 	// rather than once per page row, and only when a term is supplied; an
@@ -1746,12 +1778,19 @@ func buildTopQueriesSQL(
 	//
 	// A NULL client_addr means the backend arrived over a Unix-domain
 	// socket rather than that the client is unknown, so it is reported as
-	// "local", matching connectionGroupsQueryByClient, and is cast to inet
-	// for host() as it is there, since a ColdFront datastore stores it as
-	// text (issue #755). client_addr is
-	// therefore non-null for every row last_client observed, and a query
-	// never caught in flight is distinguished solely by a null
-	// client_observed_at.
+	// "local" by clientAddrLabelExpr, as connectionGroupsQueryByClient
+	// reports it. client_addr is therefore non-null for every row
+	// last_client observed, and a query never caught in flight is
+	// distinguished solely by a null client_observed_at.
+	//
+	// Only client backends and walsenders are read (issue #956). A parallel
+	// worker reports its leader's query_id, datid and usesysid but a NULL
+	// client_addr, so without the filter a worker sampled after its leader
+	// would label a TCP client "local". A logical walsender is kept: it runs
+	// SQL (a table-sync COPY, say) with the subscriber's real client_addr
+	// and a query_id that pg_stat_statements records, and no other backend
+	// type carries a client address. This is deliberately wider than
+	// connectionGroupsQueryHead, which counts client connections only.
 	//
 	// The window bound matters: pg_stat_activity has no index on datid,
 	// usesysid or query_id, so DISTINCT ON has to sort every row it reads,
@@ -1785,14 +1824,18 @@ func buildTopQueriesSQL(
 	// the summed delta stays positive, the guard in totals never fires, and
 	// the pre-reset total is silently subtracted from the post-reset one.
 	//
-	// database_name is deliberately not part of that identity. The probe
-	// runs in every database that has the extension installed, and each run
-	// reads the same cluster-wide view, so one counter lands in the table
-	// once per such database at the same collected_at, differing only in
-	// the database_name the probe connected through. Those copies are the
-	// same counter, not sibling identities: partitioning on database_name
-	// as well would difference each copy separately and the sums would then
-	// count every call once per database with the extension. readings
+	// database_name is deliberately not part of that identity. It names
+	// the database the probe read the cluster-wide view through, not the
+	// statement's database. Collectors before GitHub issue #762 read the
+	// view in every database that has the extension installed, so one
+	// counter can be stored once per such database at the same
+	// collected_at, differing only in that name, and a current collector
+	// reads it in the first such database, which can change between
+	// collections. Those copies are the same counter, not sibling
+	// identities: partitioning on database_name as well would difference
+	// each copy separately, count every call once per database with the
+	// extension, and break the series wherever the probing database
+	// changed. readings
 	// keeps one copy per (queryid, userid, dbid, toplevel, collected_at),
 	// choosing the lowest database_name so that the choice is stable, and
 	// the LAG runs over that, in deltas. readings deliberately does not
@@ -1837,7 +1880,7 @@ func buildTopQueriesSQL(
 	//
 	// min_exec_time and max_exec_time are lifetime extremes that cannot be
 	// differenced, so they are read from the latest sample in the window
-	// alongside the identifying OIDs and the probing database name, once
+	// alongside the identifying OIDs and the stored database_name, once
 	// per statement and database, matching the grouping of totals. That
 	// ORDER BY prefers a sample with calls in its interval, so a row is
 	// described by an identity that contributed calls rather than one
@@ -1897,13 +1940,14 @@ func buildTopQueriesSQL(
         last_client AS (
             SELECT DISTINCT ON (query_id, datid, usesysid)
                 query_id, datid, usesysid,
-                COALESCE(host(client_addr::inet), 'local') AS client_addr,
+                `+clientAddrLabelExpr+` AS client_addr,
                 client_hostname, collected_at
             FROM metrics.pg_stat_activity
             WHERE connection_id = $1
               AND collected_at >= (SELECT collected_at FROM latest)
                   - INTERVAL '%s'
               AND query_id IS NOT NULL
+              AND backend_type IN ('client backend', 'walsender')
               %s
             ORDER BY query_id, datid, usesysid, collected_at DESC
         ),
@@ -2079,12 +2123,14 @@ func buildTopQueriesSQL(
 	return countSQL, pageSQL, filterArgs, pageArgs
 }
 
-// topQueriesTimeout bounds a top-queries request, both as the Go context
-// deadline and as the transaction-local statement_timeout on the
-// datastore, so that the two always agree.
-const topQueriesTimeout = 30 * time.Second
+// topQueriesTimeout is a top-queries request's budget on plain
+// PostgreSQL. Raised by Datastore.QueryTimeout where the datastore calls
+// for it, the result bounds the request both as the Go context deadline
+// and as the transaction-local statement_timeout on the datastore, so
+// that the two always agree.
+const topQueriesTimeout = database.LongQueryTimeout
 
-// setTopQueriesStatementTimeout applies topQueriesTimeout to tx as a
+// setTopQueriesStatementTimeout applies timeout to tx as a
 // transaction-local statement_timeout. A query_text filter makes the
 // aggregation run metrics.RedactedText, a regexp_replace chain over up to
 // 64 KiB of text, for every statement in the window, once for the count
@@ -2092,11 +2138,11 @@ const topQueriesTimeout = 30 * time.Second
 // server-side bound on that work, so this has PostgreSQL itself stop a
 // pathological statement rather than leave it pinning a datastore backend.
 // set_config with is_local true is equivalent to SET LOCAL, and its value
-// is derived from the constant, never from the request.
-func setTopQueriesStatementTimeout(ctx context.Context, tx pgx.Tx) error {
+// is derived from the server's configuration, never from the request.
+func setTopQueriesStatementTimeout(ctx context.Context, tx pgx.Tx, timeout time.Duration) error {
 	_, err := tx.Exec(ctx,
 		`SELECT set_config('statement_timeout', $1, true)`,
-		strconv.FormatInt(topQueriesTimeout.Milliseconds(), 10))
+		strconv.FormatInt(timeout.Milliseconds(), 10))
 	return err
 }
 
@@ -2234,7 +2280,8 @@ func (h *PerfSummaryHandler) handleTopQueries(
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), topQueriesTimeout)
+	timeout := h.datastore.QueryTimeout(topQueriesTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
 	pool := h.datastore.GetPool()
@@ -2253,7 +2300,7 @@ func (h *PerfSummaryHandler) handleTopQueries(
 	if setTimeout == nil {
 		setTimeout = setTopQueriesStatementTimeout
 	}
-	if err := setTimeout(ctx, tx); err != nil {
+	if err := setTimeout(ctx, tx, timeout); err != nil {
 		log.Printf("[ERROR] Failed to set top queries statement timeout: %v", err)
 		RespondError(w, http.StatusInternalServerError,
 			"Failed to query top queries")
@@ -2343,78 +2390,13 @@ func validateTopQueryText(w http.ResponseWriter, queryText string) bool {
 // count for paged collection endpoints.
 const headerTotalCount = "X-Total-Count"
 
-// nameLookupWindowSQL is the interval literal, spliced into
-// buildTopQueriesSQL and statementDatabaseLookupSQL as a constant rather
-// than bound as a parameter, that bounds how far before the latest
-// pg_stat_statements snapshot the db_names, user_names and last_client
-// CTEs look for samples. It is a Go constant with no caller-supplied
-// content, so interpolating it into the statement text is safe.
-const nameLookupWindowSQL = "1 hour"
-
-// statementDatabaseLookupSQL is the pair of CTEs, latest and db_names,
-// that both buildTopQueriesSQL and queryStatsSQLTemplate use to resolve a
-// pg_stat_statements dbid to the name of the database the statement ran
-// in. It is written without the leading WITH so that each statement can
-// place it first in its own CTE list, and it expects the connection ID as
-// $1. It contains no caller-supplied content.
-//
-// The database_name column recorded on a pg_stat_statements row is the
-// database the probe connected through, not the statement's database: the
-// probe runs in every database with the extension and reads the same
-// cluster-wide view each time, so a counter lands once per probing
-// database. The statement's own database is its dbid, which db_names maps
-// to a name from two sources. metrics.pg_stat_database is the primary one:
-// the collector records it in every database it monitors at every
-// collection, so it knows the OID of every monitored database whether or
-// not a backend happened to be caught in it. metrics.pg_stat_activity is
-// read as well because it is sampled server-wide, so it can also name a
-// database the collector never connects to, such as one the monitoring
-// role holds no CONNECT privilege on, provided a backend was seen there.
-// Issue #508 is the case this closes: before it, only pg_stat_activity was
-// consulted, and a statement whose database had no backend sampled in the
-// hour fell back to the probing database_name.
-//
-// Both reads are bounded to the nameLookupWindowSQL leading up to the
-// latest pg_stat_statements snapshot, because neither table has an index on
-// the OID and DISTINCT ON would otherwise sort every row in retention. The
-// upper bound also keeps a name observed after statement collection stopped
-// from renaming the statements already recorded. The
-// most recent observation of an OID wins whichever table it came from, so
-// a database renamed within the window resolves to its current name; the
-// trailing datname only makes a tie at one instant stable.
-//
-// An OID neither source knows still resolves to nothing, and the callers
-// fall back to the probing database_name. They apply that fallback after
-// keeping one copy of each counter per collection, so the counter is
-// reported under a single name rather than under every probing database.
-const statementDatabaseLookupSQL = `latest AS (
-            SELECT MAX(collected_at) AS collected_at
-            FROM metrics.pg_stat_statements
-            WHERE connection_id = $1
-        ),
-        db_names AS (
-            SELECT DISTINCT ON (datid) datid, datname
-            FROM (
-                SELECT datid, datname, collected_at
-                FROM metrics.pg_stat_database
-                WHERE connection_id = $1
-                  AND collected_at >= (SELECT collected_at FROM latest)
-                      - INTERVAL '` + nameLookupWindowSQL + `'
-                  AND collected_at <= (SELECT collected_at FROM latest)
-                  AND datid IS NOT NULL
-                  AND datname IS NOT NULL
-                UNION ALL
-                SELECT datid, datname, collected_at
-                FROM metrics.pg_stat_activity
-                WHERE connection_id = $1
-                  AND collected_at >= (SELECT collected_at FROM latest)
-                      - INTERVAL '` + nameLookupWindowSQL + `'
-                  AND collected_at <= (SELECT collected_at FROM latest)
-                  AND datid IS NOT NULL
-                  AND datname IS NOT NULL
-            ) observed
-            ORDER BY datid, collected_at DESC, datname
-        )`
+// nameLookupWindowSQL and statementDatabaseLookupSQL are defined in the
+// metrics package, which the query_metrics MCP tool shares with the
+// metrics endpoint; see metrics.StatementDatabaseLookupSQL.
+const (
+	nameLookupWindowSQL        = metrics.NameLookupWindowSQL
+	statementDatabaseLookupSQL = metrics.StatementDatabaseLookupSQL
+)
 
 // respondEmptyTopQueries returns the empty top-queries result used when the
 // underlying metrics tables are missing. The endpoint treats an absent
@@ -2471,9 +2453,9 @@ func respondTopQueriesError(w http.ResponseWriter, connID int, err error) {
 // the caller can distinguish "no usable data at all" from "data, but no calls
 // in this period".
 //
-// The probing database_name is not part of the identity, for the reason
-// given at statementDatabaseLookupSQL: one counter is stored once per
-// database the probe ran in, and differencing each copy separately would
+// The stored database_name is not part of the identity, for the reason
+// given at statementDatabaseLookupSQL: collectors before GitHub issue #762
+// could store one counter once per database the probe ran in, and differencing each copy separately would
 // count every call once per such database. readings therefore keeps one
 // copy per identity and collection, as buildTopQueriesSQL does, and without
 // joining db_names, which would cost the index order; valid_deltas resolves
@@ -2644,7 +2626,7 @@ func (h *PerfSummaryHandler) handleQueryStats(
 	// is the name the top-queries list reports for the statement.
 	databaseName := ParseQueryString(r, "database_name")
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := h.datastore.WithQueryTimeout(r.Context(), database.LongQueryTimeout)
 	defer cancel()
 
 	sql, args := buildQueryStatsSQL(connID, *queryID, window, databaseName)

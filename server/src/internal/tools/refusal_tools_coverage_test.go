@@ -77,7 +77,7 @@ func TestGetSchemaInfoToolOutputModes(t *testing.T) {
 			name: "compact with schema and vector filters",
 			args: map[string]any{"schema_name": "vec",
 				"vector_tables_only": true, "compact": true},
-			want:    []string{"schema\ttable\ttype\ttable_desc", "vec\tdocs"},
+			want:    []string{"schema\ttable\ttype\tcolumns\ttable_desc", "vec\tdocs\tTABLE\t2"},
 			notWant: []string{"plain0", "content_embedding"},
 		},
 		{

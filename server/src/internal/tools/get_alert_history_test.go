@@ -10,6 +10,7 @@
 package tools
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestGetAlertHistoryToolDefinition(t *testing.T) {
 	}
 
 	// Verify all expected properties exist
-	for _, prop := range []string{"connection_id", "status", "rule_id", "metric_name", "time_start", "limit", "offset"} {
+	for _, prop := range []string{"connection_id", "status", "rule_id", "metric_name", "time_start", "time_end", "limit", "offset"} {
 		if _, ok := tool.Definition.InputSchema.Properties[prop]; !ok {
 			t.Errorf("expected property %q in input schema", prop)
 		}
@@ -165,6 +166,15 @@ func TestFormatOptionalFloat(t *testing.T) {
 			input: ptrFloat(100),
 			want:  "100",
 		},
+		{name: "byte count stays exact", input: ptrFloat(148897792), want: "148897792"},
+		{name: "byte threshold stays exact", input: ptrFloat(104857600), want: "104857600"},
+		{name: "fraction", input: ptrFloat(0.5), want: "0.5"},
+		{name: "tiny value has no exponent", input: ptrFloat(1e-7), want: "0.0000001"},
+		{name: "no spurious digits", input: ptrFloat(99.999999), want: "99.999999"},
+		{name: "huge value has no exponent", input: ptrFloat(1e21), want: "1000000000000000000000"},
+		{name: "NaN", input: ptrFloat(math.NaN()), want: "NaN"},
+		{name: "positive infinity", input: ptrFloat(math.Inf(1)), want: "+Inf"},
+		{name: "negative infinity", input: ptrFloat(math.Inf(-1)), want: "-Inf"},
 	}
 
 	for _, tt := range tests {
@@ -330,4 +340,111 @@ func ptrBool(b bool) *bool {
 
 func ptrString(s string) *string {
 	return &s
+}
+
+// TestAlertPageSummary covers each wording of the page summary,
+// including a total that a concurrent insert left below the page.
+func TestAlertPageSummary(t *testing.T) {
+	tests := []struct {
+		name                 string
+		shown, offset, total int
+		want                 string
+	}{
+		{"all shown", 3, 0, 3, "Showing all 3 matching alerts (newest first)."},
+		{"first page of more", 100, 0, 250,
+			"Showing alerts 1-100 of 250 matching (newest first); more available - use offset=100 for next page."},
+		{"middle page", 100, 100, 250,
+			"Showing alerts 101-200 of 250 matching (newest first); more available - use offset=200 for next page."},
+		{"last page", 50, 200, 250,
+			"Showing alerts 201-250 of 250 matching (newest first); no more matching alerts."},
+		{"stale total", 5, 10, 12,
+			"Showing alerts 11-15 of 15 matching (newest first); no more matching alerts."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := alertPageSummary(tt.shown, tt.offset, tt.total); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseAlertHistoryWindow proves a relative or default time_start
+// counts back from time_end when one is given and from now otherwise,
+// that an absolute time_start is taken as given, and that an inverted
+// window is refused.
+func TestParseAlertHistoryWindow(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 11, 21, 19, 0, 0, 0, time.UTC)
+	endStr := end.Format(time.RFC3339)
+
+	tests := []struct {
+		name      string
+		args      map[string]any
+		wantStart time.Time
+		wantEnd   *time.Time
+		wantErr   string
+	}{
+		{name: "no arguments", args: map[string]any{},
+			wantStart: now.Add(-7 * 24 * time.Hour)},
+		{name: "relative start without end counts from now",
+			args:      map[string]any{"time_start": "24h"},
+			wantStart: now.Add(-24 * time.Hour)},
+		{name: "relative start with older end counts from end",
+			args:      map[string]any{"time_start": "24h", "time_end": endStr},
+			wantStart: end.Add(-24 * time.Hour), wantEnd: &end},
+		{name: "relative days with end counts from end",
+			args:      map[string]any{"time_start": "7d", "time_end": endStr},
+			wantStart: end.Add(-7 * 24 * time.Hour), wantEnd: &end},
+		{name: "default start with end counts from end",
+			args:      map[string]any{"time_end": endStr},
+			wantStart: end.Add(-7 * 24 * time.Hour), wantEnd: &end},
+		{name: "absolute start with end",
+			args:      map[string]any{"time_start": "2026-11-21T17:00:00Z", "time_end": endStr},
+			wantStart: time.Date(2026, 11, 21, 17, 0, 0, 0, time.UTC), wantEnd: &end},
+		{name: "empty end is no end",
+			args:      map[string]any{"time_start": "1h", "time_end": ""},
+			wantStart: now.Add(-time.Hour)},
+		{name: "absolute end before absolute start",
+			args:    map[string]any{"time_start": "2026-11-21T20:00:00Z", "time_end": endStr},
+			wantErr: "time_end must not be before time_start (2026-11-21T20:00:00Z)"},
+		{name: "negative relative start lands after end",
+			args:    map[string]any{"time_start": "-1h", "time_end": endStr},
+			wantErr: "time_end must not be before time_start"},
+		{name: "malformed start",
+			args:    map[string]any{"time_start": "yesterday"},
+			wantErr: "Invalid 'time_start' parameter"},
+		{name: "malformed end",
+			args:    map[string]any{"time_end": "24h"},
+			wantErr: "Invalid 'time_end' parameter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start, gotEnd, resp, err := parseAlertHistoryWindow(tt.args, now)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantErr != "" {
+				if resp == nil || !resp.IsError {
+					t.Fatalf("want error %q, got start=%v end=%v", tt.wantErr, start, gotEnd)
+				}
+				if text := responseText(*resp); !strings.Contains(text, tt.wantErr) {
+					t.Errorf("error %q lacks %q", text, tt.wantErr)
+				}
+				return
+			}
+			if resp != nil {
+				t.Fatalf("unexpected tool error: %s", responseText(*resp))
+			}
+			if start == nil || !start.Equal(tt.wantStart) {
+				t.Errorf("start = %v, want %v", start, tt.wantStart)
+			}
+			switch {
+			case tt.wantEnd == nil && gotEnd != nil:
+				t.Errorf("end = %v, want none", gotEnd)
+			case tt.wantEnd != nil && (gotEnd == nil || !gotEnd.Equal(*tt.wantEnd)):
+				t.Errorf("end = %v, want %v", gotEnd, tt.wantEnd)
+			}
+		})
+	}
 }

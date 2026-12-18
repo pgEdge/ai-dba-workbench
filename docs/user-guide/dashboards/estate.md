@@ -18,10 +18,11 @@ of the state of your servers:
 
 ![Reviewing the state of your servers](../../images/estate_server_state.png)
 
-- The `OK` tile (green) shows the count of servers that are not offline and
-  have no active alerts.
+- The `OK` tile (green) shows the count of servers that are not offline,
+  have no active alerts and are not reporting stale collected data.
 - The `WARNING` tile (orange) shows the count of servers that are not offline
-  and have one or more active alerts, including threshold and anomaly alerts.
+  and have one or more active alerts, including threshold and anomaly alerts,
+  or whose collected data is stale.
 - The `OFFLINE` tile (red) shows the count of servers that monitoring reports
   as offline because the collector reported a connection error or has not
   stored recent data for the server; a stopped collector can also cause this
@@ -94,19 +95,16 @@ following categories:
 - The `Warning` category appears in orange.
 - The `Offline` category appears in red.
 
-The right tile displays an `Alert Distribution` chart that breaks down alerts
-by severity. The chart counts up to 200 uncleared alerts, including
-acknowledged alerts, so it is not a complete count of active alerts, and it can
-still appear when every uncleared alert is acknowledged. When there are no
-uncleared alerts, the panel displays `No active alerts`; the panel also
-displays that message when the first request for the counts fails, so the
-message does not prove that no alerts exist. The chart fetches its
-counts when the dashboard opens and when the signed-in user changes, so an
-alert raised later does not appear until the counts are fetched again, for
-example when you reopen the dashboard. The
-brain icon in the top-right corner of the tile opens an
-[AI chart analysis](../ai/index.md#in-depth-object-analysis) of the displayed
-data.
+The right tile displays an `Alert Distribution` chart that breaks down the
+active alerts on the estate's servers by severity. The count excludes
+acknowledged, cleared, and system alerts, and has no upper limit. The chart
+refreshes with the rest of the estate dashboard. When there are no active
+alerts, the panel displays `No active alerts`. When the first request for the
+counts fails, the panel displays `Alert counts unavailable` and retries until
+the counts load. When a later refresh fails, the chart keeps the last counts it
+fetched and retries. The brain icon in the
+top-right corner of the tile opens an [AI chart
+analysis](../ai/index.md#in-depth-object-analysis) of the displayed data.
 
 ![Reviewing the health of the estate](../../images/estate_health_overview.png)
 
@@ -120,19 +118,18 @@ The pane includes the following tiles:
 
 - The `TOTAL SERVERS` tile shows the total number of monitored servers across
   the estate.
-- The `TOTAL CONNECTIONS` tile shows the number of monitored connections in
-  the estate, one for each server, rather than the number of PostgreSQL client
-  sessions.
+- The `TOTAL CONNECTIONS` tile shows the number of client connections to each
+  server at its most recent collection in the selected time range, summed
+  across the estate.
 - The `TRANSACTION RATE` tile shows the commit rate in transactions per second
   (tx/s), summed across every server in the estate; each server contributes
   its rate in the most recent interval of the selected time range, not its
   average across the range.
-- The `ACTIVE ALERTS` tile shows the number of alerts that have not cleared,
-  including acknowledged alerts, that your account can see; the tile counts at
-  most 200 alerts, so a larger number of open alerts still displays `200`.
+- The `ACTIVE ALERTS` tile shows the number of active alerts on the estate's
+  servers, which excludes acknowledged alerts and system alerts.
 
-Only the `TRANSACTION RATE` tile follows the dashboard time range selector. The
-`TOTAL SERVERS`, `TOTAL CONNECTIONS`, and `ACTIVE ALERTS` tiles report the
+The `TRANSACTION RATE` and `TOTAL CONNECTIONS` tiles follow the dashboard time
+range selector. The `TOTAL SERVERS` and `ACTIVE ALERTS` tiles report the
 current state of the estate regardless of the selected time range.
 
 ![Reviewing the key performance indicators](../../images/estate_key_performance.png)
@@ -149,13 +146,13 @@ Each cluster tile displays the following details:
   `management`, and `traffic`.
 - The server count shows the number of servers in the cluster, such as
   `1 server` or `2 servers`.
-- Colored dots indicate the server counts; an orange dot marks servers with
-  active alerts, a red dot marks offline servers, and a green dot marks the
-  remaining servers, which are not offline and have no active alerts.
+- Colored dots indicate the server counts; a red dot marks offline servers,
+  an orange dot marks servers that are not offline and have active alerts or
+  stale collected data, and a green dot marks the remaining servers.
 - Role labels show each role and its count, such as `primary: 1`,
   `binary_standby: 1`, and `spock: 1`.
-- An orange badge displays the number of active alerts on the cluster's
-  servers that are not offline. The badge omits alerts on offline servers and
-  acknowledged alerts, so a cluster without a badge may still have alerts.
+- An orange badge displays the number of active alerts on all of the
+  cluster's servers, including offline servers. The badge omits acknowledged
+  alerts, so a cluster without a badge may still have acknowledged alerts.
 
 ![Reviewing the estate's clusters](../../images/estate_clusters.png)

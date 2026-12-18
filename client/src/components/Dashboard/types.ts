@@ -106,6 +106,8 @@ export interface MetricsWindow {
     end: string;
     /** Width of one bucket in seconds, as used by the server's SQL. */
     bucketSeconds: number;
+    /** Number of buckets the server returned, when it reported one. */
+    buckets?: number;
 }
 
 /**
@@ -222,12 +224,20 @@ export interface MetricQueryParams {
     queryId?: string;
     /**
      * Restricts pg_stat_statements rows to the statements of this
-     * database, sent as statement_database_name. databaseName cannot do
-     * this on that probe, since there it names the database the
-     * statistics were collected through. The server accepts it only
+     * database, resolved from their dbid, and sent as
+     * statement_database_name. databaseName cannot do this reliably on
+     * that probe: current collectors store the statement's own database,
+     * but rows from older collectors name the database the statistics
+     * were collected through. The server accepts it only
      * for pg_stat_statements on a single connection.
      */
     statementDatabaseName?: string;
+    /**
+     * Drops pg_catalog, information_schema and pg_toast* relations, as
+     * pg_stat_user_tables does; sent as exclude_system_schemas. The
+     * server accepts it only for probes with a schemaname column.
+     */
+    excludeSystemSchemas?: boolean;
     timeRange: TimeRange;
     buckets?: number;
     aggregation?: 'avg' | 'sum' | 'min' | 'max' | 'last';

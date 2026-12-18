@@ -117,7 +117,10 @@ The play button is unavailable whilst a check is still in flight.
 
 The system displays query results in a table directly below the code block.
 Each result shows the column headers, data rows, and a row count. The system
-truncates large result sets and displays a notice.
+returns at most 500 rows for each statement and displays a notice when a
+result is truncated. When a statement is still producing rows at that point,
+the system stops it by closing the database connection, so any statements that
+follow it in the same code block are not run and are reported as such.
 
 ### Write Statement Confirmation
 
@@ -155,6 +158,11 @@ such as `t.nextval`, also counts as a write. A view or a user-defined function
 that calls one of these functions is not detected, so review queries against
 unfamiliar views and functions before running them.
 
+These checks are guardrails against accidental writes, not a security
+boundary. The privileges of the database role that the connection uses are
+what prevent a user with `read` access from writing, as described in
+[Read-Only Checks Are Guardrails](../../admin-guide/monitored-database-privileges.md#read-only-checks-are-guardrails).
+
 Confirmed statements run in order on a single database connection. The
 [SQL extraction](#sql-extraction) step removes `BEGIN`, `COMMIT`, and
 `ROLLBACK` statements before the block runs, so do not rely on them to group
@@ -164,6 +172,37 @@ error. The rollback undoes the transaction's database changes, but not effects
 that a rollback cannot reach, such as a sequence advanced with `nextval`, a
 backend signalled with `pg_terminate_backend`, or an action outside the
 database.
+
+### Time Limits
+
+A code block has 30 seconds to run. A block that contains a maintenance
+statement (`CREATE INDEX`, `REINDEX`, `VACUUM`, `ANALYZE`, `CLUSTER` or
+`REFRESH MATERIALIZED VIEW`) has four minutes, because these statements can
+take minutes on a large table. When the limit passes, the system cancels the
+running statement and reports that the query timed out; run longer maintenance
+from `psql` instead. A reverse proxy in front of the server must allow
+`/api/` requests at least as long; the nginx configurations that ship with the
+Workbench set `proxy_read_timeout` to 300 seconds.
+
+A `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` statement that fails or
+is cancelled leaves its new index behind, marked `INVALID`; queries do not use
+the index, but every write to the table still maintains it. When this happens,
+the error names each index left `INVALID` while the statement ran and gives the
+`DROP INDEX CONCURRENTLY` statement that removes it. Another session could
+have created one of those indexes concurrently, so confirm that an index
+belongs to this operation, for example with `\d` on the table, before you
+drop it.
+
+The error names only indexes that were not already `INVALID` before the
+statement started and that no other session is still building, so it does not
+list an older leftover index. The error gives a general warning in place of
+index names and `DROP INDEX` statements when the system cannot read the
+catalog before or after the statement, and when another concurrent index build
+that the system cannot tell apart from this one is still running: one on the
+same table, such as another session's `REINDEX CONCURRENTLY`, or one by a role
+whose builds your role cannot see without `pg_read_all_stats`. In either case,
+inspect the table with `\d` to find any `INVALID` index yourself, and wait for
+the other build to finish before you drop one.
 
 ### SQL Extraction
 
@@ -250,6 +289,9 @@ The following tools are available to the LLM:
   mean, standard deviation, minimum, and maximum values.
 - The `query_metrics` tool queries historical metric values with time-based
   aggregation.
+- The `query_datastore` tool returns individual rows of collected statistics,
+  such as the most expensive statements in `pg_stat_statements` or the tables
+  with the most sequential scans.
 
 ## Timeline Event Context
 

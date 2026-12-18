@@ -99,3 +99,14 @@ func TestWithBaselineQueries(t *testing.T) {
 		t.Errorf("%s was added, want a definition without an entry skipped", missing.Name)
 	}
 }
+
+// TestRegistryMetricsHaveSources checks that every metric the registry
+// computes has a pkg/anomaly source, which tool output shows the model
+// in place of the metric name query_metrics would reject.
+func TestRegistryMetricsHaveSources(t *testing.T) {
+	for name := range metricRegistry {
+		if _, ok := anomaly.Source(name); !ok {
+			t.Errorf("%s has no anomaly.Source entry", name)
+		}
+	}
+}

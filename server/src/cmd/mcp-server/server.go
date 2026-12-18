@@ -285,8 +285,9 @@ func (s *Server) initRateLimiter() error {
 	fmt.Fprintf(os.Stderr, "Rate limiting enabled: %d attempts per %d minutes per IP\n",
 		s.cfg.HTTP.Auth.RateLimitMaxAttempts, s.cfg.HTTP.Auth.RateLimitWindowMinutes)
 	// Lockout is the only per-account protection against password guessing:
-	// the rate limiter above is keyed on the client address, is reset by
-	// any single successful login, and is not shared between replicas.
+	// the rate limiter above is keyed on the client address, so it does
+	// not stop guesses spread across many addresses, and is not shared
+	// between replicas.
 	// A deployment that has switched lockout off should say so out loud
 	// at every start, in the same way an empty trusted proxy list does,
 	// rather than leaving the operator to infer it from a line that is
@@ -300,6 +301,20 @@ func (s *Server) initRateLimiter() error {
 				"         disabled and repeated password guesses against a single account are\n"+
 				"         limited only per client address. Set it to a positive number of\n"+
 				"         attempts unless lockout is deliberately switched off.\n")
+	}
+	// Without a trusted proxy list, every password login behind a reverse
+	// proxy arrives with the proxy's address, so all clients share one
+	// failure count; a successful login does not clear it, so a handful of
+	// typos by anyone blocks password login for everyone until the window
+	// passes. The OIDC warnings cover the federated endpoints, so this one
+	// is printed whenever password login is enabled.
+	if s.cfg.HTTP.Auth.LocalEnabled() && len(s.cfg.HTTP.TrustedProxies) == 0 {
+		fmt.Fprintf(os.Stderr,
+			"WARNING: http.trusted_proxies is empty. Behind a reverse proxy every client\n"+
+				"         shares one count of failed password logins, so %d failures by anyone\n"+
+				"         within %d minutes block password login for everyone until they expire.\n"+
+				"         Set http.trusted_proxies to the reverse proxy's address.\n",
+			s.cfg.HTTP.Auth.RateLimitMaxAttempts, s.cfg.HTTP.Auth.RateLimitWindowMinutes)
 	}
 	return nil
 }
@@ -540,11 +555,17 @@ func (s *Server) initMCPServer() error {
 	s.mcpServer = mcp.NewServer(contextAwareToolProvider)
 	s.mcpServer.SetResourceProvider(contextAwareResourceProvider)
 
-	// Register prompts (infrastructure in place for future prompts)
-	promptRegistry := prompts.NewRegistry()
-	s.mcpServer.SetPromptProvider(promptRegistry)
+	s.mcpServer.SetPromptProvider(newPromptRegistry())
 
 	return nil
+}
+
+// newPromptRegistry builds the MCP prompt registry, where production
+// prompts are registered. It registers none: prompts/list and
+// prompts/get carry no privilege check, which
+// TestProductionRegistersNoUngatedPrompts enforces.
+func newPromptRegistry() *prompts.Registry {
+	return prompts.NewRegistry()
 }
 
 // initConversationStore initializes the conversation store

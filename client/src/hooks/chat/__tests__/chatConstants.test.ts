@@ -19,6 +19,7 @@ import {
     INPUT_HISTORY_KEY,
     INPUT_HISTORY_MAX,
 } from '../chatConstants';
+import { DIAGNOSIS_GUIDANCE } from '../../../utils/analysisPrompts';
 
 describe('chatConstants', () => {
     describe('SYSTEM_PROMPT', () => {
@@ -62,6 +63,12 @@ describe('chatConstants', () => {
             expect(schemaTool?.description).toContain(
                 'never lists the databases on a server',
             );
+        });
+
+        // Issue #959: Ellie blamed a missing index on pool exhaustion,
+        // named a pooler not in the estate and miscomputed a speed-up.
+        it('includes the slowness, software and ratio guidance', () => {
+            expect(SYSTEM_PROMPT).toContain(DIAGNOSIS_GUIDANCE);
         });
 
         it('contains security instructions', () => {
@@ -117,6 +124,12 @@ describe('chatConstants', () => {
     });
 
     describe('CHAT_TOOLS', () => {
+        it('query_database describes its result cuts and paging', () => {
+            const tool = CHAT_TOOLS.find(t => t.name === 'query_database');
+            expect(tool?.description).toContain('20,000 characters');
+            expect(tool?.inputSchema.properties.offset).toMatchObject({ type: 'integer' });
+        });
+
         it('is an array with the expected number of tools', () => {
             expect(Array.isArray(CHAT_TOOLS)).toBe(true);
             expect(CHAT_TOOLS.length).toBe(12);
@@ -220,6 +233,9 @@ describe('chatConstants', () => {
             expect(queryDatastore?.inputSchema.properties).not.toHaveProperty(
                 'query'
             );
+            expect(queryDatastore?.description).toContain(
+                'the line before the rows gives the total and the next page'
+            );
         });
 
         it('declares a type on every property of every tool schema', () => {
@@ -268,8 +284,8 @@ describe('chatConstants', () => {
             expect(props.filters.maxItems).toBe(20);
             expect(props.group_by.maxItems).toBe(20);
             expect(props.order_by.maxItems).toBe(20);
-            expect(props.page_size.maximum).toBe(1000);
-            expect(props.page_size.default).toBe(100);
+            expect(props.page_size.maximum).toBe(200);
+            expect(props.page_size.default).toBe(50);
         });
 
         it('describes the time window for every shape', () => {

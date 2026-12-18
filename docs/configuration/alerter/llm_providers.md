@@ -46,6 +46,7 @@ The following table describes the provider selection options:
 | `reasoning_provider` | string | `ollama` | Classification provider |
 | `decision_provider` | string | None | Optional tier 3 decision provider: `typesafe` or `openai`; empty, `none` or `disabled` turns the decision model off |
 | `max_tokens` | integer | `4096` | Max output tokens per reasoning call |
+| `temperature` | float or `off` | `0.1` | Sampling temperature for reasoning calls, `0` to `2`, or `off` to send none |
 
 ## Decision Model (`decision_provider`)
 
@@ -228,6 +229,42 @@ llm:
   openai:
     base_url: http://localhost:8081/v1
     reasoning_model: qwen3-8b
+```
+
+## Sampling Temperature (`temperature`)
+
+The `temperature` option sets the sampling temperature that the alerter
+sends with tier 3 classification and the re-evaluation of acknowledged
+alerts; the decision model does not use it. When the option is not set, the
+alerter sends `0.1`, which keeps classification decisions stable on small
+local models. An explicit number from `0` to `2` is sent as-is, including
+`0`. When `reasoning_provider` is `anthropic` and
+`llm.anthropic.reasoning_effort` is set to any level other than `none`,
+the alerter sends no temperature unless the value is `1`, because
+Anthropic does not accept any other temperature alongside thinking.
+
+The alerter refuses to start when the value is below `0` or above `2`.
+Anthropic accepts at most `1`, so the alerter also refuses to start when
+`reasoning_provider` is `anthropic` and the value is above `1`. The alerter
+reads the option at startup, so a change takes effect when the alerter
+restarts.
+
+Some models accept only their own default temperature; these models include
+`claude-sonnet-5` and OpenAI's GPT-6 models. For Anthropic and OpenAI
+providers, when a model rejects the temperature, the alerter resends the
+request without it and omits it from later requests, at the cost of one
+rejected request after each start. Set `temperature: off` to send no
+temperature at all.
+
+In the following example, the `llm` section sends no temperature to a model
+that rejects one:
+
+```yaml
+llm:
+  reasoning_provider: anthropic
+  temperature: off
+  anthropic:
+    reasoning_model: claude-sonnet-5
 ```
 
 ## Reasoning Effort, Prompt Caching, and Extra Fields

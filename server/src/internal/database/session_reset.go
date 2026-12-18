@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pgedge/ai-workbench/pkg/sqlmarker"
 )
 
 // sessionResetTimeout bounds the work resetSessionOnRelease does on a
@@ -103,7 +104,12 @@ func resetSession(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
+// discardAllSQL is DISCARD ALL carrying sqlmarker.Comment, so that the
+// Top Queries panel can hide it (issue #960). The DEALLOCATE ALL that
+// pgx's DeallocateAll sends cannot be tagged: pgx hard-codes its text.
+var discardAllSQL = sqlmarker.Tag("DISCARD ALL")
+
 func discardAll(ctx context.Context, conn *pgx.Conn) error {
-	_, err := conn.PgConn().Exec(ctx, "DISCARD ALL").ReadAll()
+	_, err := conn.PgConn().Exec(ctx, discardAllSQL).ReadAll()
 	return err
 }

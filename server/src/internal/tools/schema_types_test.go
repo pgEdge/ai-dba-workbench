@@ -70,7 +70,7 @@ func TestToolSchemasDeclareTypes(t *testing.T) {
 		t.Fatalf("RegisterTools failed: %v", err)
 	}
 
-	defs := provider.List()
+	defs := provider.AllToolsUnfiltered()
 	// These tools are registered only with a memory store or a
 	// knowledgebase file, so they are built directly here.
 	for _, tool := range []Tool{

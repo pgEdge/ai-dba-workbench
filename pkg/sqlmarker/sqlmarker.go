@@ -21,10 +21,14 @@
 // reads whose shape must not change. This package supplies the
 // complementary comment marker for those statements.
 //
-// Almost all tagged statements run against the datastore, but not
-// quite all: the collector also tags the database-list query in its
-// scheduler, which runs against each monitored server rather than
-// against the datastore.
+// Not every tagged statement runs against the datastore: the collector
+// also tags the statements it runs against monitored servers outside a
+// probe's main query, such as its database list, version and
+// capability checks, whose result shape WrapQuery would change. The
+// server tags the transaction control, savepoint and EXPLAIN statements
+// it sends to monitored servers around the query tool's and Ask Ellie's
+// work, and its fixed session reset, database list and version queries,
+// but not the statements it runs there on the user's behalf.
 package sqlmarker
 
 import "strings"
@@ -95,8 +99,13 @@ const Comment = "/* " + Marker + " */"
 // which in practice means ones that gained a bind parameter in the
 // same change.
 //
-// Tag is idempotent: sql already containing Marker is returned
-// unchanged. Leading whitespace and newlines are tolerated, so
+// Tag is idempotent: sql already carrying Comment straight after its
+// leading keyword, where Tag puts it, is returned unchanged. Marker
+// anywhere else does not count, because it need not survive into
+// pg_stat_statements (a comment after the statement's semicolon is
+// stripped, and a string literal becomes a placeholder); this matters
+// where a caller wraps SQL it did not write, such as a user's query
+// inside an EXPLAIN. Leading whitespace and newlines are tolerated, so
 // indented raw string literals are handled correctly. Tag deliberately
 // does not parse SQL; it only locates the leading token, and returns
 // sql unchanged when the input is empty, whitespace-only, or does not
@@ -115,10 +124,6 @@ const Comment = "/* " + Marker + " */"
 // every call site passes SQL that begins with a keyword. Do not start
 // passing caller-composed fragments to Tag without revisiting this.
 func Tag(sql string) string {
-	if strings.Contains(sql, Marker) {
-		return sql
-	}
-
 	// Locate the first non-whitespace byte; raw string literals in the
 	// collector and alerter commonly begin with a newline and indent.
 	start := -1
@@ -141,6 +146,9 @@ func Tag(sql string) string {
 		end++
 	}
 	if end == start {
+		return sql
+	}
+	if strings.HasPrefix(sql[end:], " "+Comment) {
 		return sql
 	}
 

@@ -343,17 +343,15 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
         };
     }, [user, fetchQueryData, refreshTrigger]);
 
-    // The charts read the statement's pg_stat_statements metric rows,
-    // which are keyed by the database the statistics were collected
-    // through rather than by the statement's own database, so they
-    // filter on the former whenever the server reports it.
-    // Every probing database carries every database's counters for the
-    // statement, so the charts also name the statement's own database,
-    // the one the summary above them is scoped to; without it they would
-    // add up the statement's runs in every database.
-    const chartDatabaseName =
-        queryData?.sample_database_name || databaseName;
-
+    // The charts read the statement's pg_stat_statements metric rows.
+    // Current collectors store the statement's own database as their
+    // database_name (GitHub issue #903), but rows from older collectors
+    // carry the database the statistics were collected through, which
+    // can change between collections (GitHub issue #762), so the charts
+    // never filter on database_name: they name the statement's own
+    // database, the one the summary above them is scoped to, which the
+    // server resolves from each row's dbid, and the server counts each
+    // reading once whichever database it was collected through.
     // Chart query - execution time over time
     const execTimeChartParams = useMemo(
         (): MetricQueryParams | null => {
@@ -361,7 +359,6 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             return {
                 probeName: 'pg_stat_statements',
                 connectionId,
-                databaseName: chartDatabaseName,
                 statementDatabaseName: databaseName,
                 queryId: queryData.queryid,
                 timeRange: timeRange.range,
@@ -375,8 +372,8 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             };
         },
         [
-            connectionId, chartDatabaseName, databaseName,
-            timeRange.range, queryData?.queryid,
+            connectionId, databaseName, timeRange.range,
+            queryData?.queryid,
         ]
     );
 
@@ -387,7 +384,6 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             return {
                 probeName: 'pg_stat_statements',
                 connectionId,
-                databaseName: chartDatabaseName,
                 statementDatabaseName: databaseName,
                 queryId: queryData.queryid,
                 timeRange: timeRange.range,
@@ -397,8 +393,8 @@ const QueryDetail: React.FC<ObjectDetailProps> = ({
             };
         },
         [
-            connectionId, chartDatabaseName, databaseName,
-            timeRange.range, queryData?.queryid,
+            connectionId, databaseName, timeRange.range,
+            queryData?.queryid,
         ]
     );
 

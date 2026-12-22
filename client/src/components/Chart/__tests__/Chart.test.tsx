@@ -268,6 +268,58 @@ describe('Chart option plumbing', () => {
         expect(Array.isArray(captured.option.yAxis)).toBe(false);
     });
 
+    it('remounts a line chart whose series swap units', () => {
+        const wrap = (units: ['bytes' | 'count', 'bytes' | 'count']) =>
+            React.createElement(
+                ThemeProvider,
+                { theme },
+                React.createElement(Chart, {
+                    type: 'line',
+                    data: {
+                        categories: ['a'],
+                        series: [
+                            { name: 'A', data: [1], valueUnit: units[0] },
+                            { name: 'B', data: [2], valueUnit: units[1] },
+                        ],
+                    },
+                }),
+            );
+        const { rerender } = render(wrap(['bytes', 'count']));
+        const mounted = captured.mounts;
+        rerender(wrap(['count', 'bytes']));
+        expect(captured.mounts).toBe(mounted + 1);
+    });
+
+    it.each(['vertical', 'horizontal'] as const)(
+        'remounts a %s bar chart only when its value unit changes',
+        (orientation) => {
+            const wrap = (valueUnit: 'bytes' | 'count', scale: number) =>
+                React.createElement(
+                    ThemeProvider,
+                    { theme },
+                    React.createElement(Chart, {
+                        type: 'bar',
+                        horizontal: orientation === 'horizontal',
+                        valueUnit,
+                        data: {
+                            categories: ['a', 'b'],
+                            series: [{ name: 'S', data: [scale, 2 * scale] }],
+                        },
+                    }),
+                );
+            const { rerender } = render(wrap('bytes', 1024 ** 2));
+            const mounted = captured.mounts;
+            rerender(wrap('bytes', 2 * 1024 ** 2));
+            expect(captured.mounts).toBe(mounted);
+            rerender(wrap('count', 10));
+            expect(captured.mounts).toBe(mounted + 1);
+            const valueAxis = orientation === 'horizontal'
+                ? captured.option.xAxis
+                : captured.option.yAxis;
+            expect(valueAxis.interval).toBeUndefined();
+        },
+    );
+
     it('merges caller-supplied options over the built ones', () => {
         const formatter = (v: number) => `${v} s`;
         renderChart({

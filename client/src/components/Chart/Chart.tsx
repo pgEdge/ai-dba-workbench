@@ -35,7 +35,7 @@ import { useEChartsTheme } from './ChartThemeBridge';
 import { exportChartAsPng } from './utils/exportPng';
 import { getMarkerSymbol } from './utils/markers';
 import { normalizeChartData } from './utils/dataTransform';
-import { buildLineOptions, lineAxisUnits } from './options/line';
+import { buildLineOptions, lineSeriesUnits } from './options/line';
 import { buildBarOptions } from './options/bar';
 import { buildPieOptions } from './options/pie';
 import { ChartToolbar } from './ChartToolbar';
@@ -114,17 +114,25 @@ export function Chart(props: ChartProps) {
     );
 
     /*
-     * ECharts merges each new option into the last, so a line chart
-     * whose set of value-axis units changes would keep the old axes and
-     * their byte ranges. Keying the chart on that set remounts it only
-     * when the set changes; ordinary data updates still merge.
+     * ECharts merges each new option into the last, keeping axes, axis
+     * ranges and series slots the new option leaves out. A chart whose
+     * value units change (its own, or a line series' unit or position)
+     * would therefore keep stale byte ranges or axes, or format a
+     * tooltip in another series' unit. Keying the chart on those units
+     * remounts it only when they change; ordinary data updates merge.
      */
-    const lineValueUnit = props.type === 'line' ? props.valueUnit : undefined;
-    const valueAxisKey = useMemo(
-        () => (props.type === 'line'
-            ? lineAxisUnits(normalizedData, lineValueUnit).join(',')
-            : props.type),
-        [props.type, normalizedData, lineValueUnit],
+    const chartValueUnit = props.type === 'line' || props.type === 'bar'
+        ? props.valueUnit
+        : undefined;
+    const valueUnitKey = useMemo(
+        () => [
+            props.type,
+            chartValueUnit ?? '',
+            ...(props.type === 'line'
+                ? lineSeriesUnits(normalizedData, chartValueUnit)
+                : []),
+        ].join(':'),
+        [props.type, normalizedData, chartValueUnit],
     );
 
     const baseOptions = useMemo(() => {
@@ -355,7 +363,7 @@ export function Chart(props: ChartProps) {
                     />
                 )}
                 <ReactEChartsCore
-                    key={valueAxisKey}
+                    key={valueUnitKey}
                     echarts={echarts}
                     option={mergedOptions}
                     theme="pgedge"

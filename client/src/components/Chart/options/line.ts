@@ -22,8 +22,8 @@ import {
     buildFilledMarkArea,
 } from './common';
 
-/** The unit each series of a line chart is measured in. */
-function lineSeriesUnits(
+/** The unit each series of a line chart is measured in, in order. */
+export function lineSeriesUnits(
     data: ChartData,
     valueUnit?: ChartValueUnit,
 ): ChartValueUnit[] {
@@ -34,7 +34,7 @@ function lineSeriesUnits(
  * The units a line chart draws a value axis for, in axis order: one per
  * distinct series unit, or the chart's own unit when it has no series.
  */
-export function lineAxisUnits(
+function lineAxisUnits(
     data: ChartData,
     valueUnit?: ChartValueUnit,
 ): ChartValueUnit[] {

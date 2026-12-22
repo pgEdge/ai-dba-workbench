@@ -51,16 +51,44 @@ describe('withMemoryInUse', () => {
         expect(usedValues(data)).toEqual([95, 96, 97]);
     });
 
-    it('marks a derived bucket filled when the available reading was carried forward', () => {
+    it('keeps a real used_memory reading over a carried-forward available reading', () => {
+        // T1's sample had no available_memory, so the API carried T0's
+        // estimate forward; it must not mask T1's own used_memory.
         const result = withMemoryInUse([
             series('used_memory', [95, 95, 95]),
             series('total_memory', [100, 100, 100]),
-            series('available_memory', [80, 80, 80], [false, true, false]),
+            series('available_memory', [80, 80, 70], [false, true, false]),
         ]);
 
         const used = result?.find(s => s.metric === 'used_memory');
+        expect(used?.data.map(p => p.value)).toEqual([20, 95, 30]);
         expect(used?.data.map(p => p.filled ?? false))
-            .toEqual([false, true, false]);
+            .toEqual([false, false, false]);
+    });
+
+    it('repeats the previous result when both readings were carried forward', () => {
+        // T1 had a sample without an estimate; T2 had no sample at all, so
+        // used_memory carries T1's value and available_memory T0's.
+        const result = withMemoryInUse([
+            series('used_memory', [90, 95, 95], [false, false, true]),
+            series('total_memory', [100, 100, 100], [false, false, true]),
+            series('available_memory', [80, 80, 80], [false, true, true]),
+        ]);
+
+        const used = result?.find(s => s.metric === 'used_memory');
+        expect(used?.data.map(p => p.value)).toEqual([20, 95, 95]);
+        expect(used?.data.map(p => p.filled ?? false))
+            .toEqual([false, false, true]);
+    });
+
+    it('keeps used_memory when the first bucket holds only carried readings', () => {
+        const result = withMemoryInUse([
+            series('used_memory', [95, 96, 97], [true, false, false]),
+            series('total_memory', [100, 100, 100]),
+            series('available_memory', [80, 70, 60], [true, false, false]),
+        ]);
+
+        expect(usedValues(result)).toEqual([95, 30, 40]);
     });
 
     it.each([

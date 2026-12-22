@@ -1158,6 +1158,12 @@ describe('byte-valued charts', () => {
         expect(tooltipLine('bytesPerSecond', 1.5 * MB))
             .toContain('Used: 1.5 MB/s');
         expect(tooltipLine('bytes', null)).toContain('Used: no data');
+        // formatBytes rounds these to "0 B"; a nonzero rate must not.
+        expect(tooltipLine('bytesPerSecond', 0.4)).toContain('Used: 0.4 B/s');
+        expect(tooltipLine('bytesPerSecond', -0.0123))
+            .toContain('Used: -0.0123 B/s');
+        expect(tooltipLine('bytesPerSecond', 512.37))
+            .toContain('Used: 512 B/s');
         expect(tooltipLine(undefined, 30_820_000_000))
             .toContain('Used: 30.82B');
     });

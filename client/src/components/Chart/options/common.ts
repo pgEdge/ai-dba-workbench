@@ -233,12 +233,18 @@ function formatAxisValue(value: number, unit?: ChartValueUnit): string {
 /**
  * Formats a sampled value for the tooltip with SI-style abbreviations,
  * at a precision that keeps small values readable. A byte-valued chart
- * uses `formatBytes` itself, so its tooltip reads exactly as the tile.
+ * uses `formatBytes` itself, so its tooltip reads exactly as the tile,
+ * except that a nonzero value below one byte (a quiet byte rate), which
+ * `formatBytes` rounds to '0 B', keeps three significant figures so
+ * that it never reads as zero.
  */
 function formatTooltipValue(value: number, unit?: ChartValueUnit): string {
     if (isByteUnit(unit)) {
         const rate = unit === 'bytesPerSecond' ? PER_SECOND_SUFFIX : '';
-        return formatBytes(value) + rate;
+        const text = value !== 0 && Math.abs(value) < 1
+            ? `${applyFormat(TOOLTIP_SMALL_FORMAT, value)} B`
+            : formatBytes(value);
+        return text + rate;
     }
     const { scaled, suffix } = scaleValue(value);
     const format = Math.abs(scaled) < 1

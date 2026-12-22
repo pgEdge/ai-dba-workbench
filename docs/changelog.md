@@ -10,6 +10,13 @@ project adheres to
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-22
+
+This release is the general-availability release of the 2.0 line of
+the pgEdge AI DBA Workbench, graduating it from beta; it contains no
+changes since 2.0.0-beta2, whose notes, with those for 2.0.0-beta1,
+describe what is new since 1.0.0.
+
 ## [2.0.0-beta2] - 2026-12-17
 
 ### Added

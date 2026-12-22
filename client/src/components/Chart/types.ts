@@ -33,6 +33,15 @@ export interface ChartData {
     series: ChartDataSeries[];
 }
 
+/**
+ * What the values of a line or bar chart measure, which decides how the
+ * value axis ticks and the tooltip are labelled. 'count' (the default)
+ * abbreviates in powers of 1000 (K, M, B). 'bytes' and 'bytesPerSecond'
+ * use the same 1024-based units as `formatBytes` (KB, MB, GB, TB), so a
+ * chart agrees with the KPI tile beside it; the rate also carries '/s'.
+ */
+export type ChartValueUnit = 'count' | 'bytes' | 'bytesPerSecond';
+
 export interface ChartAnalysisContext {
     metricDescription: string;
     connectionId?: number;
@@ -69,12 +78,14 @@ export interface LineChartProps extends BaseChartProps {
     stacked?: boolean;
     smooth?: boolean;
     areaFill?: boolean;
+    valueUnit?: ChartValueUnit;
 }
 
 export interface BarChartProps extends BaseChartProps {
     type: 'bar';
     stacked?: boolean;
     horizontal?: boolean;
+    valueUnit?: ChartValueUnit;
 }
 
 export interface PieChartProps extends BaseChartProps {

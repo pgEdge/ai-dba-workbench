@@ -10,7 +10,7 @@
 
 import type { EChartsOption } from 'echarts';
 
-import type { ChartData } from '../types';
+import type { ChartData, ChartValueUnit } from '../types';
 import {
     buildTooltip,
     buildLegend,
@@ -33,6 +33,7 @@ export function buildLineOptions(
         enableZoom?: boolean;
         showLegend?: boolean;
         showTooltip?: boolean;
+        valueUnit?: ChartValueUnit;
     }
 ): EChartsOption {
     /*
@@ -58,7 +59,10 @@ export function buildLineOptions(
     }));
 
     return {
-        tooltip: buildTooltip(options.showTooltip ?? true),
+        tooltip: buildTooltip(
+            options.showTooltip ?? true,
+            options.valueUnit,
+        ),
         legend: buildLegend(options.showLegend ?? true),
         grid: buildGrid(),
         xAxis: buildXAxis(data.categories),
@@ -69,6 +73,7 @@ export function buildLineOptions(
             data.series.map((s) => s.data),
             options.stacked,
             Boolean(options.stacked || options.areaFill),
+            options.valueUnit,
         ),
         dataZoom: buildDataZoom(options.enableZoom ?? false),
         series,

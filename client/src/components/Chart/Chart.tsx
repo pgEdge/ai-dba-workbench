@@ -124,6 +124,7 @@ export function Chart(props: ChartProps) {
                     stacked: props.stacked,
                     smooth: props.smooth,
                     areaFill: props.areaFill,
+                    valueUnit: props.valueUnit,
                     showMarkers,
                     markerSymbol,
                     enableZoom,
@@ -135,6 +136,7 @@ export function Chart(props: ChartProps) {
                 return buildBarOptions(normalizedData, {
                     stacked: props.stacked,
                     horizontal: props.horizontal,
+                    valueUnit: props.valueUnit,
                     enableZoom,
                     showLegend,
                     showTooltip,

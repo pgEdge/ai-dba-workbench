@@ -226,6 +226,17 @@ describe('Chart option plumbing', () => {
         captured.events = null;
     });
 
+    it('passes the value unit to line and bar charts', () => {
+        renderChart({ type: 'line', valueUnit: 'bytes' });
+        expect(captured.option.yAxis.axisLabel.formatter(1024 ** 3))
+            .toBe('1 GB');
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        renderChart({ type: 'bar', valueUnit: 'bytesPerSecond' } as any);
+        expect(captured.option.yAxis.axisLabel.formatter(1024 ** 2))
+            .toBe('1 MB/s');
+    });
+
     it('merges caller-supplied options over the built ones', () => {
         const formatter = (v: number) => `${v} s`;
         renderChart({

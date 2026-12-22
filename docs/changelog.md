@@ -10,6 +10,15 @@ project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Label the value axis and tooltip of the Memory Usage, Disk Space and
+  Network I/O charts in KB, MB and GB (in powers of 1024, as the KPI
+  tiles do) rather than with the K, M and B count abbreviations, which
+  showed 30.82 billion bytes as '30.82B' and gave the chart and its
+  tile different figures for the same value. Count charts keep the K,
+  M and B abbreviations. (#998)
+
 ## [2.0.0] - 2026-12-22
 
 This release is the general-availability release of the 2.0 line of

@@ -261,6 +261,15 @@ The rules for new or modified charts are as follows:
   with a hand-written 'B' suffix. `KPI_VALUE_SX` wraps a value that
   is still too long rather than letting it overflow the tile.
 
+- Give a line or bar `Chart` whose series are all byte counts
+  `valueUnit="bytes"`, or `valueUnit="bytesPerSecond"` for byte rates,
+  so its axis ticks and tooltip use the same 1024-based units as
+  `formatBytes` and agree with the tile; without it the chart
+  abbreviates in powers of 1000 (K, M, B), and 'B' then reads as
+  bytes. The unit applies to every series on the axis, so a chart that
+  mixes bytes with counts (WAL Activity's bytes and records per
+  second) must leave it unset.
+
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,
   rendered in `color="error"` in place of `emptyMessage` whenever it

@@ -443,3 +443,35 @@ describe('carried-forward stretches', () => {
         expect(result.yAxis.max).toBeCloseTo(5.5);
     });
 });
+
+describe('value units', () => {
+    const GB = 1024 ** 3;
+    const bytesData: ChartData = {
+        categories: ['a', 'b'],
+        series: [{ name: 'Used', data: [GB, 2 * GB] }],
+    };
+    const tooltipText = (result: any): string => result.tooltip.formatter([{
+        axisValue: 'a', marker: '', seriesName: 'Used', value: GB,
+    }]);
+
+    it('formats a byte line chart axis and tooltip in byte units', () => {
+        const result = buildLineOptions(bytesData, { valueUnit: 'bytes' }) as any;
+        expect(result.yAxis.axisLabel.formatter(GB)).toBe('1 GB');
+        expect(result.yAxis.interval).toBeDefined();
+        expect(tooltipText(result)).toContain('Used: 1.0 GB');
+    });
+
+    it('formats a byte bar chart value axis and tooltip in byte units', () => {
+        const result = buildBarOptions(bytesData, {
+            valueUnit: 'bytesPerSecond',
+            horizontal: true,
+        }) as any;
+        expect(result.xAxis.axisLabel.formatter(GB)).toBe('1 GB/s');
+        expect(tooltipText(result)).toContain('Used: 1.0 GB/s');
+    });
+
+    it('keeps count abbreviations when no unit is given', () => {
+        const result = buildLineOptions(bytesData, {}) as any;
+        expect(result.yAxis.axisLabel.formatter(2e9)).toBe('2B');
+    });
+});

@@ -545,6 +545,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                                 data={memoryChartData}
                                 title="Memory Usage Over Time"
                                 height={CHART_HEIGHT}
+                                valueUnit="bytes"
                                 smooth
                                 areaFill
                                 showLegend
@@ -606,6 +607,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                                 data={diskChartData}
                                 title={diskChartTitle}
                                 height={CHART_HEIGHT}
+                                valueUnit="bytes"
                                 smooth
                                 areaFill
                                 showLegend
@@ -667,6 +669,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                                 data={networkChartData}
                                 title="Network I/O"
                                 height={CHART_HEIGHT}
+                                valueUnit="bytesPerSecond"
                                 smooth
                                 showLegend
                                 showTooltip

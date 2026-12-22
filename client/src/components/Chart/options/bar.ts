@@ -33,6 +33,8 @@ export function buildBarOptions(
         showLegend?: boolean;
         showTooltip?: boolean;
         valueUnit?: ChartValueUnit;
+        /** Names of series hidden from the legend. */
+        hiddenSeries?: readonly string[];
     }
 ): EChartsOption {
     const series = data.series.map((s) => ({
@@ -51,9 +53,12 @@ export function buildBarOptions(
         ? buildXAxis(data.categories)
         : buildLabelAxis(data.categories, options.horizontal);
     // Bars always grow from the zero baseline, so the value axis is
-    // zero-anchored regardless of whether the series are stacked.
+    // zero-anchored regardless of whether the series are stacked. It
+    // ranges over the series still shown, so it rescales as series are
+    // hidden from the legend.
+    const hidden = new Set(options.hiddenSeries);
     const valueAxis = buildYAxis(
-        data.series.map((s) => s.data),
+        data.series.filter((s) => !hidden.has(s.name)).map((s) => s.data),
         options.stacked,
         true,
         options.valueUnit,

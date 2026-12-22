@@ -569,3 +569,68 @@ describe('per-series value units', () => {
         expect(result.yAxis[2].offset).toBe(60);
     });
 });
+
+describe('series hidden from the legend', () => {
+    const GB = 1024 ** 3;
+    const memory: ChartData = {
+        categories: ['a', 'b'],
+        series: [
+            { name: 'Total', data: [80 * GB, 80 * GB] },
+            { name: 'Used', data: [8 * GB, 10 * GB] },
+        ],
+    };
+
+    it('ranges a line chart byte axis over the series still shown', () => {
+        const all = buildLineOptions(memory, { valueUnit: 'bytes' }) as any;
+        expect(all.yAxis.max).toBe(80 * GB);
+
+        const shown = buildLineOptions(memory, {
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total'],
+        }) as any;
+        expect(shown.yAxis.max).toBe(10 * GB);
+        expect(shown.yAxis.interval).toBe(2 * GB);
+        // The hidden series is still drawn data, for when it is shown.
+        expect(shown.series).toHaveLength(2);
+    });
+
+    it('returns a line axis to automatic when every series is hidden', () => {
+        const result = buildLineOptions(memory, {
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total', 'Used'],
+        }) as any;
+        expect(result.yAxis).toHaveProperty('min', undefined);
+        expect(result.yAxis).toHaveProperty('max', undefined);
+        expect(result.yAxis).toHaveProperty('interval', undefined);
+    });
+
+    it('ranges each unit axis over its own shown series', () => {
+        const wal: ChartData = {
+            categories: ['a', 'b'],
+            series: [
+                { name: 'Big', data: [0, 40 * GB], valueUnit: 'bytesPerSecond' },
+                { name: 'Small', data: [0, GB], valueUnit: 'bytesPerSecond' },
+                { name: 'Records', data: [500, 600], valueUnit: 'count' },
+            ],
+        };
+        const result = buildLineOptions(wal, { hiddenSeries: ['Big'] }) as any;
+        expect(result.yAxis[0].max).toBe(GB);
+        expect(result.yAxis[1].max).toBeUndefined();
+    });
+
+    it('ranges a stacked bar byte axis over the series still shown', () => {
+        const all = buildBarOptions(memory, {
+            stacked: true,
+            valueUnit: 'bytes',
+        }) as any;
+        expect(all.yAxis.max).toBe(100 * GB);
+
+        const shown = buildBarOptions(memory, {
+            stacked: true,
+            horizontal: true,
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total'],
+        }) as any;
+        expect(shown.xAxis.max).toBe(10 * GB);
+    });
+});

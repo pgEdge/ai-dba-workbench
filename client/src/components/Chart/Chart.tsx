@@ -35,7 +35,7 @@ import { useEChartsTheme } from './ChartThemeBridge';
 import { exportChartAsPng } from './utils/exportPng';
 import { getMarkerSymbol } from './utils/markers';
 import { normalizeChartData } from './utils/dataTransform';
-import { buildLineOptions, lineSeriesUnits } from './options/line';
+import { buildLineOptions, lineAxisUnits } from './options/line';
 import { buildBarOptions } from './options/bar';
 import { buildPieOptions } from './options/pie';
 import { ChartToolbar } from './ChartToolbar';
@@ -75,12 +75,50 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 
 /**
  * The chart instance, or null once it has been disposed. A remount (see
- * the value-unit key in Chart) disposes the old instance before the new
+ * the value-axis key in Chart) disposes the old instance before the new
  * one is ready, so the ref can briefly hold a disposed instance.
  */
 function liveChart(chart: EChartsType | null): EChartsType | null {
     return chart && !chart.isDisposed() ? chart : null;
 }
+
+/**
+ * Each update replaces the chart's series (see `withSeriesIds`) whilst
+ * every other component, the legend and its selection included, merges.
+ */
+const REPLACE_MERGE = ['series'];
+
+/**
+ * Gives every series that lacks one an id derived from its name, with a
+ * counter for any repeated name. Updates replace the series list, and
+ * ECharts matches each new series to the old one with the same id,
+ * updating it in place, whilst dropping any old series not matched; a
+ * series without an id would instead be recreated on every update.
+ */
+function withSeriesIds(options: EChartsOption): EChartsOption {
+    if (!Array.isArray(options.series)) {
+        return options;
+    }
+    const seen = new Map<string, number>();
+    const series = options.series.map((s, idx) => {
+        if (s.id != null) {
+            return s;
+        }
+        const base = typeof s.name === 'string' ? s.name : `series-${idx}`;
+        const count = seen.get(base) ?? 0;
+        seen.set(base, count + 1);
+        return { ...s, id: count === 0 ? base : `${base}\u0000${count}` };
+    });
+    return { ...options, series } as EChartsOption;
+}
+
+/** The legend's selection, as ECharts reports it with each legend event. */
+interface LegendSelectEvent {
+    selected?: Record<string, boolean>;
+}
+
+/** No series hidden from the legend. */
+const NONE_HIDDEN: readonly string[] = [];
 
 export function Chart(props: ChartProps) {
     const {
@@ -123,26 +161,53 @@ export function Chart(props: ChartProps) {
     );
 
     /*
-     * ECharts merges each new option into the last, keeping axes, axis
-     * ranges and series slots the new option leaves out. A chart whose
-     * value units change (its own, or a line series' unit or position)
-     * would therefore keep stale byte ranges or axes, or format a
-     * tooltip in another series' unit. Keying the chart on those units
-     * remounts it only when they change; ordinary data updates merge.
+     * ECharts merges each new option into the last, keeping any axis the
+     * new option leaves out and any axis setting, such as a byte axis's
+     * tick interval, that a different unit's axis does not set. Keying
+     * the chart on its value axes (one per unit, in order, for a line
+     * chart) remounts it only when they change, which also clears the
+     * legend's selection; data updates, series coming and going and
+     * series moving between existing axes all merge, and the series
+     * list itself is replaced on each update (see `withSeriesIds`).
      */
     const chartValueUnit = props.type === 'line' || props.type === 'bar'
         ? props.valueUnit
         : undefined;
-    const valueUnitKey = useMemo(
+    const valueAxisKey = useMemo(
         () => [
             props.type,
             chartValueUnit ?? '',
             ...(props.type === 'line'
-                ? lineSeriesUnits(normalizedData, chartValueUnit)
+                ? lineAxisUnits(normalizedData, chartValueUnit)
                 : []),
         ].join(':'),
         [props.type, normalizedData, chartValueUnit],
     );
+
+    /*
+     * Series hidden from the legend, so that the value axes range over
+     * the series still shown. The list belongs to one mounted chart: a
+     * remount starts with every series shown, so a list recorded under
+     * another key is ignored.
+     */
+    const [legendState, setLegendState] = useState<{
+        key: string;
+        hidden: readonly string[];
+    }>({ key: '', hidden: NONE_HIDDEN });
+    const hiddenSeries = legendState.key === valueAxisKey
+        ? legendState.hidden
+        : NONE_HIDDEN;
+    const handleLegendSelect = useCallback((event: unknown) => {
+        const selected = (event as LegendSelectEvent).selected ?? {};
+        const hidden = Object.keys(selected)
+            .filter((name) => !selected[name])
+            .sort();
+        setLegendState((prev) =>
+            prev.key === valueAxisKey
+                && prev.hidden.join('\u0000') === hidden.join('\u0000')
+                ? prev
+                : { key: valueAxisKey, hidden });
+    }, [valueAxisKey]);
 
     const baseOptions = useMemo(() => {
         switch (props.type) {
@@ -156,6 +221,7 @@ export function Chart(props: ChartProps) {
                     smooth: props.smooth,
                     areaFill: props.areaFill,
                     valueUnit: props.valueUnit,
+                    hiddenSeries,
                     showMarkers,
                     markerSymbol,
                     enableZoom,
@@ -168,6 +234,7 @@ export function Chart(props: ChartProps) {
                     stacked: props.stacked,
                     horizontal: props.horizontal,
                     valueUnit: props.valueUnit,
+                    hiddenSeries,
                     enableZoom,
                     showLegend,
                     showTooltip,
@@ -183,7 +250,7 @@ export function Chart(props: ChartProps) {
             default:
                 return {};
         }
-    }, [normalizedData, props, showMarkers, markerShape, enableZoom, showLegend, showTooltip]);
+    }, [normalizedData, props, hiddenSeries, showMarkers, markerShape, enableZoom, showLegend, showTooltip]);
 
     /* Inject theme-derived axis label, legend, and tooltip styles into
        the built options. ECharts applies the registered theme first, but
@@ -272,7 +339,7 @@ export function Chart(props: ChartProps) {
                 echartsOptions as Record<string, unknown>,
             ) as EChartsOption;
         }
-        return options;
+        return withSeriesIds(options);
     }, [themedOptions, colorPalette, echartsOptions]);
 
     /* Shared callback that fetches fresh chart data and updates
@@ -341,12 +408,12 @@ export function Chart(props: ChartProps) {
     const handleAnalyze = useCallback(() => { setAnalysisOpen(true); }, []);
     const handleAnalysisClose = useCallback(() => { setAnalysisOpen(false); }, []);
 
-    const chartEvents = useMemo((): Record<string, (...args: unknown[]) => void> => {
-        if (!onChartClick) {
-            return {};
-        }
-        return { click: onChartClick };
-    }, [onChartClick]);
+    const chartEvents = useMemo((): Record<string, (...args: unknown[]) => void> => ({
+        legendselectchanged: handleLegendSelect,
+        legendselectall: handleLegendSelect,
+        legendinverseselect: handleLegendSelect,
+        ...(onChartClick ? { click: onChartClick } : {}),
+    }), [handleLegendSelect, onChartClick]);
 
     const isCached = analysisContext ? hasCachedAnalysis(
         analysisContext.metricDescription,
@@ -373,11 +440,12 @@ export function Chart(props: ChartProps) {
                     />
                 )}
                 <ReactEChartsCore
-                    key={valueUnitKey}
+                    key={valueAxisKey}
                     echarts={echarts}
                     option={mergedOptions}
                     theme="pgedge"
                     notMerge={false}
+                    replaceMerge={REPLACE_MERGE}
                     lazyUpdate={true}
                     style={{
                         width: width ?? '100%',

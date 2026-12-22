@@ -271,9 +271,15 @@ The rules for new or modified charts are as follows:
   records/s as 'count'): the line builder then draws one value axis
   per unit and formats each tooltip value in its series' unit, gives
   each unit its own stack key. Bar charts take only the chart-level
-  unit. `Chart` remounts the ECharts instance when the chart's unit or
-  a line series' unit or position changes, because a merged update
-  would keep stale axes, byte ranges and tooltip units.
+  unit. A byte axis fixes `min`, `max` and `interval` from the series
+  the legend still shows (`Chart` tracks legend events and passes
+  `hiddenSeries` to the builders), labels every tick in one unit, and
+  `buildYAxis` emits those keys as undefined when unset so a merged
+  update clears a stale range. `Chart` remounts the ECharts instance
+  only when its value axes (the chart's unit, or a line chart's
+  ordered set of units) change; otherwise it merges, replacing the
+  series list by id (`replaceMerge: ['series']`), so a series that
+  leaves is dropped and the legend selection survives.
 
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,

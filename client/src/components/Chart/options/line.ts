@@ -23,7 +23,7 @@ import {
 } from './common';
 
 /** The unit each series of a line chart is measured in, in order. */
-export function lineSeriesUnits(
+function lineSeriesUnits(
     data: ChartData,
     valueUnit?: ChartValueUnit,
 ): ChartValueUnit[] {
@@ -34,7 +34,7 @@ export function lineSeriesUnits(
  * The units a line chart draws a value axis for, in axis order: one per
  * distinct series unit, or the chart's own unit when it has no series.
  */
-function lineAxisUnits(
+export function lineAxisUnits(
     data: ChartData,
     valueUnit?: ChartValueUnit,
 ): ChartValueUnit[] {
@@ -59,6 +59,8 @@ export function buildLineOptions(
         showLegend?: boolean;
         showTooltip?: boolean;
         valueUnit?: ChartValueUnit;
+        /** Names of series hidden from the legend. */
+        hiddenSeries?: readonly string[];
     }
 ): EChartsOption {
     /*
@@ -84,10 +86,14 @@ export function buildLineOptions(
     // an area fill, so the value axis is zero-anchored in either case; a
     // plain line keeps its tight degenerate window.
     const zeroAnchored = Boolean(options.stacked || options.areaFill);
+    // Each axis ranges over the series still shown, so it rescales as
+    // series are hidden from the legend, as ECharts' own range does.
+    const hidden = new Set(options.hiddenSeries);
     const valueAxes = axisUnits.map((unit, axisIdx) => {
         const axis = buildYAxis(
             data.series
-                .filter((_, idx) => axisIndexOf(idx) === axisIdx)
+                .filter((s, idx) =>
+                    axisIndexOf(idx) === axisIdx && !hidden.has(s.name))
                 .map((s) => s.data),
             options.stacked,
             zeroAnchored,

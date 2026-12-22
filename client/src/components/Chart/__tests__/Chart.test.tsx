@@ -9,7 +9,7 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThemeProvider, createTheme, type PaletteOptions } from '@mui/material/styles';
 import { Chart } from '../Chart';
@@ -26,13 +26,14 @@ import type { ChartData } from '../types';
  * something was.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const captured = vi.hoisted(() => ({ option: null as any, events: null as any, instance: null as any, mounts: 0 }));
+const captured = vi.hoisted(() => ({ option: null as any, events: null as any, replaceMerge: null as any, instance: null as any, mounts: 0 }));
 
 vi.mock('echarts-for-react/lib/core', () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    default: vi.fn(({ style, onChartReady, option, onEvents }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown }) => {
+    default: vi.fn(({ style, onChartReady, option, onEvents, replaceMerge }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown; replaceMerge?: unknown }) => {
         captured.option = option;
         captured.events = onEvents;
+        captured.replaceMerge = replaceMerge;
         React.useEffect(() => { captured.mounts += 1; }, []);
         if (onChartReady) {
             setTimeout(() => {
@@ -229,14 +230,138 @@ describe('Chart option plumbing', () => {
     });
 
     it('passes the value unit to line and bar charts', () => {
-        renderChart({ type: 'line', valueUnit: 'bytes' });
+        const scaled = (scale: number): ChartData => ({
+            categories: ['a', 'b'],
+            series: [{ name: 'S', data: [0, 2 * scale] }],
+        });
+        renderChart({ type: 'line', valueUnit: 'bytes', data: scaled(1024 ** 3) });
         expect(captured.option.yAxis.axisLabel.formatter(1024 ** 3))
             .toBe('1 GB');
 
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        renderChart({ type: 'bar', valueUnit: 'bytesPerSecond' } as any);
+        renderChart({
+            type: 'bar',
+            valueUnit: 'bytesPerSecond',
+            data: scaled(1024 ** 2),
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        } as any);
         expect(captured.option.yAxis.axisLabel.formatter(1024 ** 2))
             .toBe('1 MB/s');
+    });
+
+    it('rescales a byte axis to the series left shown in the legend', () => {
+        const GB = 1024 ** 3;
+        renderChart({
+            valueUnit: 'bytes',
+            data: {
+                categories: ['a', 'b'],
+                series: [
+                    { name: 'Total', data: [80 * GB, 80 * GB] },
+                    { name: 'Used', data: [8 * GB, 10 * GB] },
+                ],
+            },
+        });
+        const mounted = captured.mounts;
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+
+        act(() => {
+            captured.events.legendselectchanged({
+                selected: { Total: false, Used: true },
+            });
+        });
+        expect(captured.option.yAxis.max).toBe(10 * GB);
+        expect(captured.option.yAxis.axisLabel.formatter(2 * GB))
+            .toBe('2 GB');
+
+        // Repeating the selection changes nothing.
+        const option = captured.option;
+        act(() => {
+            captured.events.legendselectall({
+                selected: { Total: false, Used: true },
+            });
+        });
+        expect(captured.option).toBe(option);
+
+        // An event without a selection shows every series again.
+        act(() => { captured.events.legendinverseselect({}); });
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+        expect(captured.mounts).toBe(mounted);
+    });
+
+    it('forgets the legend selection when the chart remounts', () => {
+        const GB = 1024 ** 3;
+        const wrap = (valueUnit: 'bytes' | 'bytesPerSecond') =>
+            React.createElement(
+                ThemeProvider,
+                { theme },
+                React.createElement(Chart, {
+                    type: 'line',
+                    valueUnit,
+                    data: {
+                        categories: ['a', 'b'],
+                        series: [
+                            { name: 'Total', data: [80 * GB, 80 * GB] },
+                            { name: 'Used', data: [8 * GB, 10 * GB] },
+                        ],
+                    },
+                }),
+            );
+        const { rerender } = render(wrap('bytes'));
+        act(() => {
+            captured.events.legendselectchanged({
+                selected: { Total: false },
+            });
+        });
+        expect(captured.option.yAxis.max).toBe(10 * GB);
+
+        // The remounted chart shows every series, so its axis must too.
+        rerender(wrap('bytesPerSecond'));
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+    });
+
+    it('updates series in place by id, dropping any that leave', () => {
+        const wrap = (names: string[]) => React.createElement(
+            ThemeProvider,
+            { theme },
+            React.createElement(Chart, {
+                type: 'line',
+                data: {
+                    categories: ['a'],
+                    series: names.map((name) => ({ name, data: [1] })),
+                },
+            }),
+        );
+        const { rerender } = render(wrap(['Primary', 'Standby', 'Standby']));
+        const mounted = captured.mounts;
+        expect(captured.replaceMerge).toEqual(['series']);
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['Primary', 'Standby', 'Standby\u00001']);
+
+        // A standby leaving neither remounts the chart (which would
+        // reset the legend) nor leaves its series behind.
+        rerender(wrap(['Primary']));
+        expect(captured.mounts).toBe(mounted);
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['Primary']);
+    });
+
+    it('keeps caller series ids and names unnamed series by position', () => {
+        renderChart({
+            echartsOptions: {
+                series: [
+                    { type: 'line', data: [1] },
+                    { type: 'line', id: 'mine', name: 'Other', data: [2] },
+                ],
+            },
+        });
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['series-0', 'mine']);
+
+        renderChart({
+            echartsOptions: { series: { type: 'line', data: [1] } },
+        });
+        // A series option that is not a list is left as the caller set it.
+        expect(Array.isArray(captured.option.series)).toBe(false);
+        expect(captured.option.series).not.toHaveProperty('id');
     });
 
     it('remounts the chart only when its value-axis units change', () => {
@@ -369,9 +494,13 @@ describe('Chart option plumbing', () => {
         expect(captured.events.click).toBe(onChartClick);
     });
 
-    it('passes no events when no click handler is given', () => {
+    it('binds only the legend events when no click handler is given', () => {
         renderChart();
-        expect(captured.events).toEqual({});
+        expect(Object.keys(captured.events).sort()).toEqual([
+            'legendinverseselect',
+            'legendselectall',
+            'legendselectchanged',
+        ]);
     });
 });
 

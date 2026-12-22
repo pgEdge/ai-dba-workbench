@@ -217,11 +217,18 @@ function byteUnitIndex(magnitude: number): number {
  * Formats a y-axis tick value with SI-style abbreviations, or with
  * 1024-based byte units for a byte-valued chart. Every digit of the
  * tick is kept, so ticks at a fine step (0.15, 0.2, 0.25 or 1.2K,
- * 1.25K) stay distinct rather than rounding to repeats.
+ * 1.25K) stay distinct rather than rounding to repeats. A byte axis
+ * passes `byteIndex`, the unit its range was chosen in, so that every
+ * tick reads in that one unit (0.2 GB to 1 GB, not 204.8 MB to 1 GB);
+ * without it each tick picks its own unit.
  */
-function formatAxisValue(value: number, unit?: ChartValueUnit): string {
+function formatAxisValue(
+    value: number,
+    unit?: ChartValueUnit,
+    byteIndex?: number,
+): string {
     if (isByteUnit(unit)) {
-        const index = byteUnitIndex(Math.abs(value));
+        const index = byteIndex ?? byteUnitIndex(Math.abs(value));
         const scaled = value / BYTE_BASE ** index;
         const rate = unit === 'bytesPerSecond' ? PER_SECOND_SUFFIX : '';
         return `${applyFormat(AXIS_FORMAT, scaled)} ${BYTE_UNITS[index]}${rate}`;
@@ -281,9 +288,9 @@ function niceStep(raw: number): number {
 function byteAxisRange(
     low: number,
     high: number,
-): { min: number; max: number; interval: number } {
-    const unit = BYTE_BASE
-        ** byteUnitIndex(Math.max(Math.abs(low), Math.abs(high)));
+): { min: number; max: number; interval: number; unitIndex: number } {
+    const unitIndex = byteUnitIndex(Math.max(Math.abs(low), Math.abs(high)));
+    const unit = BYTE_BASE ** unitIndex;
     const interval = niceStep(
         (high - low) / unit / BYTE_AXIS_TARGET_INTERVALS,
     ) * unit;
@@ -291,6 +298,7 @@ function byteAxisRange(
         min: Math.floor(low / interval) * interval,
         max: Math.ceil(high / interval) * interval,
         interval,
+        unitIndex,
     };
 }
 
@@ -599,7 +607,14 @@ export function buildLabelAxis(
  * A `valueUnit` of 'bytes' or 'bytesPerSecond' labels ticks in
  * 1024-based byte units (KB, MB, GB) rather than K, M and B, and, when
  * there is data, sets the axis `min`, `max` and `interval` so the
- * ticks fall on round values in those units.
+ * ticks fall on round values in one of those units, which every tick
+ * label then uses.
+ *
+ * The returned axis always carries `min` and `max` keys, and a byte
+ * axis an `interval` key, left undefined when not fixed. ECharts merges
+ * each update into the previous option, so an absent key would keep a
+ * range fixed by an earlier update, for example before a series was
+ * hidden from the legend; an explicit undefined returns it to automatic.
  */
 export function buildYAxis(
     seriesData?: (number | null)[][],
@@ -607,17 +622,23 @@ export function buildYAxis(
     zeroAnchored?: boolean,
     valueUnit?: ChartValueUnit,
 ): object {
+    // The byte unit the axis range is chosen in, once there is one.
+    let byteIndex: number | undefined;
     const axis: {
         type: string;
         axisLabel: { formatter: (value: number) => string };
-        min?: number;
-        max?: number;
+        min: number | undefined;
+        max: number | undefined;
         interval?: number;
     } = {
         type: 'value',
         axisLabel: {
-            formatter: (value: number) => formatAxisValue(value, valueUnit),
+            formatter: (value: number) =>
+                formatAxisValue(value, valueUnit, byteIndex),
         },
+        min: undefined,
+        max: undefined,
+        ...(isByteUnit(valueUnit) ? { interval: undefined } : {}),
     };
 
     let min = Infinity;
@@ -708,10 +729,14 @@ export function buildYAxis(
         // is not in `scale` mode and so always includes the baseline.
         // Either way the window is never empty: a flat series is
         // padded above.
-        Object.assign(axis, byteAxisRange(
+        const range = byteAxisRange(
             axis.min ?? Math.min(0, min),
             axis.max ?? Math.max(0, max),
-        ));
+        );
+        axis.min = range.min;
+        axis.max = range.max;
+        axis.interval = range.interval;
+        byteIndex = range.unitIndex;
     }
 
     return axis;

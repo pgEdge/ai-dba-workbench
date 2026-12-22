@@ -702,6 +702,16 @@ func TestCollectorSchema_TopologyEstateAndRelationships(t *testing.T) {
 			*win.System.Memory.AvailableBytes != 4294967296 {
 			t.Errorf("Windows memory context = %+v, %v", win.System, err)
 		}
+		// An estimate above total memory is clamped to the total.
+		e.exec(`UPDATE metrics.pg_sys_memory_info
+                SET available_memory = total_memory + 1
+                WHERE connection_id = $1`, f.binPrimary)
+		over, err := ds.GetConnectionContext(ctx, f.binPrimary)
+		if err != nil || over.System == nil || over.System.Memory == nil ||
+			over.System.Memory.AvailableBytes == nil ||
+			*over.System.Memory.AvailableBytes != over.System.Memory.TotalBytes {
+			t.Errorf("over-total memory context = %+v, %v", over.System, err)
+		}
 		bare, err := ds.GetConnectionContext(ctx, f.defX)
 		if err != nil || bare.PostgreSQL != nil || bare.System != nil {
 			t.Errorf("context without metrics = %+v, %v", bare, err)

@@ -589,6 +589,11 @@ The estimate has the following limits:
   counts as available, and samples collected before this
   adjustment existed, or from PostgreSQL 14 and older,
   count all of PostgreSQL's shared memory as available.
+  The collector subtracts the whole shared memory size,
+  including any part that PostgreSQL has not yet touched
+  and that is therefore not in the page cache, so the
+  value can read high on a recently started or lightly
+  used instance.
 - The estimate counts all other page cache as available,
   so the value can understate pressure on a host with a
   large share of dirty pages.

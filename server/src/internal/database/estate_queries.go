@@ -907,7 +907,7 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 				mem.FreeBytes = freeMem.Int64
 			}
 			if availMem.Valid {
-				avail := availMem.Int64
+				avail := clampAvailableMemory(availMem.Int64, totalMem)
 				mem.AvailableBytes = &avail
 			}
 			sysCtx.Memory = mem
@@ -962,4 +962,19 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 	}
 
 	return result, nil
+}
+
+// clampAvailableMemory limits an available-memory figure to the range
+// [0, total], as the other readers of pg_sys_memory_info do, so that a
+// stale or nonsensical estimate from a monitored server is never shown
+// as more memory than the host has, or as less than none. Without a
+// valid total only the lower bound applies.
+func clampAvailableMemory(avail int64, total sql.NullInt64) int64 {
+	if avail < 0 {
+		return 0
+	}
+	if total.Valid && avail > total.Int64 {
+		return max(total.Int64, 0)
+	}
+	return avail
 }

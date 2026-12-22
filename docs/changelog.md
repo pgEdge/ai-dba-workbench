@@ -21,6 +21,30 @@ project adheres to
   own, which keeps the K, M and B abbreviations, as do other count
   charts. (#998)
 
+- Stop counting page cache as used memory wherever memory usage is
+  shown or evaluated. On Linux, the `system_stats` extension reports used
+  memory as total memory less free memory, so a nearly idle host with
+  a warm page cache showed memory usage above 90%. The Memory Usage
+  tile and its sparkline, the Used series of the Memory Usage Over
+  Time chart on the server dashboard, the memory bar in the server
+  information dialog, the `memory_used_bytes` field of the server
+  information API and the `pg_sys_memory_info.used_percent` alert
+  metric now take used memory as total memory less the collector's
+  estimate of available memory (free memory plus page cache), falling
+  back to the reported used memory where there is no estimate. The
+  default `memory_usage_high` alert rule therefore no longer fires
+  for reclaimable page cache, and anomaly baselines for the metric
+  use the same calculation. The host context sent with AI analysis of
+  servers, alerts, charts and queries now also carries the available
+  memory estimate alongside free memory. On Windows, where the free
+  memory that `system_stats` reports already includes reclaimable
+  memory, the estimate is free memory alone, including for samples
+  collected before this release, and memory in use is clamped to the
+  range from zero to total memory. On Linux with PostgreSQL 15 and
+  later, the collector takes the monitored instance's shared memory
+  out of the page cache in new samples, unless the shared memory lives
+  in huge pages; older samples are not corrected. (#997)
+
 ## [2.0.0] - 2026-12-22
 
 This release is the general-availability release of the 2.0 line of

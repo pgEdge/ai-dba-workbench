@@ -122,6 +122,12 @@ type CPUContext struct {
 type MemoryContext struct {
 	TotalBytes int64 `json:"total_bytes,omitempty"`
 	FreeBytes  int64 `json:"free_bytes,omitempty"`
+	// AvailableBytes is the collector's estimate of free plus page
+	// cache. FreeBytes excludes reclaimable cache on Linux, so on its own
+	// it makes a host with a warm cache look short of memory. On Windows
+	// free memory already includes the standby list, which the cache
+	// figure overlaps, so a Windows row reports FreeBytes here.
+	AvailableBytes *int64 `json:"available_bytes,omitempty"`
 }
 
 // DiskContext holds disk information for a single mount point
@@ -880,23 +886,29 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 	}
 
 	// Memory info
-	var totalMem, freeMem sql.NullInt64
+	var totalMem, freeMem, availMem sql.NullInt64
 	err = d.pool.QueryRow(ctx, `
-        SELECT total_memory, free_memory
+        SELECT total_memory, free_memory,
+               CASE WHEN total_page_file IS NOT NULL
+                    THEN free_memory ELSE available_memory END
         FROM metrics.pg_sys_memory_info
         WHERE connection_id = $1
         ORDER BY collected_at DESC
         LIMIT 1
-    `, connectionID).Scan(&totalMem, &freeMem)
+    `, connectionID).Scan(&totalMem, &freeMem, &availMem)
 	if err == nil {
 		hasSysData = true
-		if totalMem.Valid || freeMem.Valid {
+		if totalMem.Valid || freeMem.Valid || availMem.Valid {
 			mem := &MemoryContext{}
 			if totalMem.Valid {
 				mem.TotalBytes = totalMem.Int64
 			}
 			if freeMem.Valid {
 				mem.FreeBytes = freeMem.Int64
+			}
+			if availMem.Valid {
+				avail := clampAvailableMemory(availMem.Int64, totalMem)
+				mem.AvailableBytes = &avail
 			}
 			sysCtx.Memory = mem
 		}
@@ -950,4 +962,19 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 	}
 
 	return result, nil
+}
+
+// clampAvailableMemory limits an available-memory figure to the range
+// [0, total], as the other readers of pg_sys_memory_info do, so that a
+// stale or nonsensical estimate from a monitored server is never shown
+// as more memory than the host has, or as less than none. Without a
+// valid total only the lower bound applies.
+func clampAvailableMemory(avail int64, total sql.NullInt64) int64 {
+	if avail < 0 {
+		return 0
+	}
+	if total.Valid && avail > total.Int64 {
+		return max(total.Int64, 0)
+	}
+	return avail
 }

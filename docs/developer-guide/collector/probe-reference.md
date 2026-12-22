@@ -829,11 +829,41 @@ This probe monitors system memory usage.
 
 The probe also stores `available_memory`, a `BIGINT`
 column added by schema migration 13. The collector
-derives the value as `free_memory + cache_total` rather
-than reading a column of that name from the monitored
-server, and stores NULL whenever either input is
-missing, NULL, or not an integer, because zero is itself
-a meaningful reading.
+derives the value rather than reading a column of that
+name from the monitored server, and stores NULL whenever
+an input is missing, NULL, or not an integer, because
+zero is itself a meaningful reading. The derivation
+depends on the platform:
+
+- On Windows, which is the only platform that reports
+  `total_page_file`, the value is `free_memory` alone,
+  because `system_stats` reports the physical memory
+  available to Windows, standby list included, as free
+  memory, and the system cache overlaps that figure.
+- Elsewhere the value is `free_memory + cache_total`. On
+  Linux `cache_total` is the `Cached` line of
+  `/proc/meminfo`, which includes shared memory that the
+  kernel cannot reclaim; on PostgreSQL 15 and later the
+  collector therefore takes the monitored instance's
+  `shared_memory_size` out of the cache figure first,
+  never below zero. The collector skips that adjustment
+  when the shared memory lives in huge pages, which are
+  not counted in `Cached`: on PostgreSQL 17 and later
+  when `huge_pages_status` is `on`, and on PostgreSQL 15
+  and 16 when `huge_pages` is `on`. The collector
+  assumes that `huge_pages = try` fell back to ordinary
+  pages, which is what happens unless the host reserves
+  huge pages. Only the monitored instance's shared
+  memory is subtracted, not that of other PostgreSQL
+  instances on the same host.
+
+Rows stored before these adjustments are not corrected.
+Readers of the column treat a Windows row as having
+`free_memory` available whatever the stored value, and
+clamp memory in use to the range from zero to total
+memory, so an older Windows row reads correctly; an
+older Linux row still counts PostgreSQL's shared memory
+as available.
 
 The derived column exists because `free_memory` reports
 `MemFree` from `/proc/meminfo`, which counts only memory
@@ -853,11 +883,12 @@ in versions 1.0 through 4.0. None of those columns
 carries `MemAvailable`, and the only availability-like
 column, `avail_page_file`, reports a Windows page file
 figure. The `free_memory + cache_total` approximation is
-what tooling used before `MemAvailable` existed, and the
+what tooling used before `MemAvailable` existed. The
 approximation overestimates availability on a host with
-a large non-reclaimable slab or a largely dirty page
-cache, so `available_memory` is an estimate and every
-presentation of the value must say so.
+a largely dirty page cache, or with other shared memory
+in the cache, and underestimates it by leaving out
+reclaimable slab, so `available_memory` is an estimate
+and every presentation of the value must say so.
 
 ### pg_sys_io_analysis_info
 

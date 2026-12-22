@@ -136,8 +136,8 @@ func (e *csEnv) systemInfo(id int) {
 	e.t.Helper()
 	e.exec(`INSERT INTO metrics.pg_sys_cpu_info (connection_id, model_name, no_of_cores, logical_processor, collected_at)
             VALUES ($1, 'Test CPU', 4, 8, now() - interval '1 minute')`, id)
-	e.exec(`INSERT INTO metrics.pg_sys_memory_info (connection_id, total_memory, free_memory, collected_at)
-            VALUES ($1, 8589934592, 4294967296, now() - interval '1 minute')`, id)
+	e.exec(`INSERT INTO metrics.pg_sys_memory_info (connection_id, total_memory, free_memory, available_memory, collected_at)
+            VALUES ($1, 8589934592, 4294967296, 6442450944, now() - interval '1 minute')`, id)
 	for _, mount := range []string{"/", "/var/lib/postgresql"} {
 		e.exec(`INSERT INTO metrics.pg_sys_disk_info (connection_id, mount_point, file_system_type,
                     total_space, used_space, free_space, collected_at)
@@ -685,8 +685,32 @@ func TestCollectorSchema_TopologyEstateAndRelationships(t *testing.T) {
 		}
 		if cc.System == nil || cc.System.OSName != "Linux" || cc.System.Hostname != "db.example.com" ||
 			cc.System.CPU == nil || cc.System.CPU.Cores != 4 || cc.System.Memory == nil ||
+			cc.System.Memory.AvailableBytes == nil || *cc.System.Memory.AvailableBytes != 6442450944 ||
 			len(cc.System.Disks) != 2 {
 			t.Errorf("system context = %+v", cc.System)
+		}
+		// A Windows row (total_page_file set) reports free_memory as
+		// available, since the stored estimate double-counts the standby
+		// list there. The row is restored for the subtests that follow.
+		e.exec(`UPDATE metrics.pg_sys_memory_info SET total_page_file = 1
+                WHERE connection_id = $1`, f.binPrimary)
+		win, err := ds.GetConnectionContext(ctx, f.binPrimary)
+		e.exec(`UPDATE metrics.pg_sys_memory_info SET total_page_file = NULL
+                WHERE connection_id = $1`, f.binPrimary)
+		if err != nil || win.System == nil || win.System.Memory == nil ||
+			win.System.Memory.AvailableBytes == nil ||
+			*win.System.Memory.AvailableBytes != 4294967296 {
+			t.Errorf("Windows memory context = %+v, %v", win.System, err)
+		}
+		// An estimate above total memory is clamped to the total.
+		e.exec(`UPDATE metrics.pg_sys_memory_info
+                SET available_memory = total_memory + 1
+                WHERE connection_id = $1`, f.binPrimary)
+		over, err := ds.GetConnectionContext(ctx, f.binPrimary)
+		if err != nil || over.System == nil || over.System.Memory == nil ||
+			over.System.Memory.AvailableBytes == nil ||
+			*over.System.Memory.AvailableBytes != over.System.Memory.TotalBytes {
+			t.Errorf("over-total memory context = %+v, %v", over.System, err)
 		}
 		bare, err := ds.GetConnectionContext(ctx, f.defX)
 		if err != nil || bare.PostgreSQL != nil || bare.System != nil {

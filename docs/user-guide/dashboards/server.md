@@ -122,7 +122,11 @@ The pane includes the following tiles:
 
 - The `CPU USAGE` tile shows the processor utilization as a percentage.
 - The `MEMORY USAGE` tile shows the memory utilization as a percentage, with an
-  estimated available memory figure beneath the percentage.
+  estimated available memory figure beneath the percentage. The percentage
+  counts only memory that is not available, so reclaimable page cache does not
+  count as used; where the estimate is missing, the tile falls back to the used
+  memory that `system_stats` reports, which includes page cache on Linux. The
+  tile's sparkline follows the same rule.
 - The `DISK USAGE` tile shows the utilization of one filesystem as a
   percentage, and names the filesystem's mount point in its label.
 - The `LOAD AVERAGE` tile shows the system load average.
@@ -142,7 +146,10 @@ The pane also displays the following time-series charts and graphs:
 - The `CPU Usage Over Time` chart tracks processor utilization over the
   selected range.
 - The `Memory Usage Over Time` chart plots four series over the selected range:
-  used, free, cached, and `Available (est.)`.
+  used, free, cached, and `Available (est.)`. The used series is total memory
+  less `Available (est.)`, so reclaimable page cache does not count as used;
+  where the estimate is missing, the series shows the used memory that
+  `system_stats` reports.
 - The `Disk Space Over Time` chart tracks the consumption of the selected
   filesystem over the selected range; the chart title names the mount point.
 - The `Load Average Over Time` chart tracks the system load average over the
@@ -152,9 +159,14 @@ The pane also displays the following time-series charts and graphs:
 
 The `Available (est.)` series estimates how much memory a new workload could
 claim, calculated as free memory plus cached memory, because the kernel's own
-`MemAvailable` figure is not available to the collector. The estimate runs high
-on a host with a large non-reclaimable slab or a largely dirty page cache, so
-treat the series as a guide rather than an exact figure when you size
+`MemAvailable` figure is not available to the collector. On Linux, with
+PostgreSQL 15 or later, the collector takes the monitored instance's shared
+memory out of the cached figure, because the kernel cannot reclaim it; shared
+memory belonging to other PostgreSQL instances on the host still counts as
+available. On Windows the series shows free memory alone, which already
+includes the memory that Windows can reclaim. The estimate runs high on a host
+with a largely dirty page cache and low on a host with a large reclaimable
+slab, so treat the series as a guide rather than an exact figure when you size
 `shared_buffers` or `work_mem`.
 
 When no data is available, each chart displays a message such as

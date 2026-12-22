@@ -405,6 +405,15 @@ func (h *ServerInfoHandler) queryCPUInfo(
 }
 
 // queryMemoryInfo queries the latest memory information for the connection.
+//
+// The used figure is total memory minus the collector's available_memory
+// estimate (free plus cache), falling back to used_memory where that is
+// NULL: system_stats reports used_memory on Linux as MemTotal - MemFree,
+// which counts reclaimable page cache as used (issue #997). A Windows row
+// (the only kind with total_page_file) takes free_memory as available,
+// because cache_total overlaps it there, and the figure is clamped to
+// [0, total_memory], with the available figure clamped before it is
+// subtracted so that no value can overflow BIGINT. The alerter's used_percent metric uses the same rule.
 func (h *ServerInfoHandler) queryMemoryInfo(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -412,12 +421,31 @@ func (h *ServerInfoHandler) queryMemoryInfo(
 	sys *SystemInfo,
 ) {
 	err := pool.QueryRow(ctx, `
-        SELECT total_memory, used_memory, free_memory,
+        SELECT total_memory,
+               CASE
+                   WHEN avail IS NOT NULL AND total_memory IS NOT NULL THEN CASE
+                       WHEN avail >= total_memory THEN 0
+                       WHEN avail <= 0 THEN total_memory
+                       ELSE total_memory - avail
+                   END
+                   WHEN used_memory < 0 THEN 0
+                   WHEN used_memory > total_memory THEN total_memory
+                   ELSE used_memory
+               END,
+               free_memory,
                swap_total, swap_used
-        FROM metrics.pg_sys_memory_info
-        WHERE connection_id = $1
-        ORDER BY collected_at DESC
-        LIMIT 1
+        FROM (
+            SELECT total_memory, free_memory, swap_total, swap_used,
+                   used_memory,
+                   CASE
+                       WHEN total_page_file IS NOT NULL THEN free_memory
+                       ELSE available_memory
+                   END AS avail
+            FROM metrics.pg_sys_memory_info
+            WHERE connection_id = $1
+            ORDER BY collected_at DESC
+            LIMIT 1
+        ) latest
     `, connectionID).Scan(
 		&sys.MemoryTotalBytes, &sys.MemoryUsedBytes, &sys.MemoryFreeBytes,
 		&sys.SwapTotalBytes, &sys.SwapUsedBytes,

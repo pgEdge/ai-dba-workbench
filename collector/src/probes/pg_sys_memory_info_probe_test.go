@@ -11,6 +11,7 @@ package probes
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/big"
 	"testing"
@@ -189,6 +190,120 @@ func TestEstimateAvailableMemory(t *testing.T) {
 			want: nil,
 		},
 		{
+			// Reviewer's 32 GiB Windows host: AvailPhys 22 GiB already
+			// includes the standby list that SystemCache overlaps.
+			name: "windows takes free_memory alone",
+			metric: map[string]any{
+				"free_memory":     int64(22 << 30),
+				"cache_total":     int64(19 << 30),
+				"total_page_file": int64(48 << 30),
+			},
+			want: int64(22 << 30),
+		},
+		{
+			name: "windows without cache_total",
+			metric: map[string]any{
+				"free_memory":     int64(1024),
+				"total_page_file": int64(4096),
+			},
+			want: int64(1024),
+		},
+		{
+			name: "windows free_memory NULL",
+			metric: map[string]any{
+				"free_memory":     nil,
+				"total_page_file": int64(4096),
+			},
+			want: nil,
+		},
+		{
+			name: "shared memory taken out of cache",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(5000),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "off",
+			},
+			want: int64(4000),
+		},
+		{
+			name: "huge_pages try assumed to use ordinary pages",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(5000),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "try",
+			},
+			want: int64(4000),
+		},
+		{
+			name: "shared memory in huge pages left alone",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(5000),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "on",
+			},
+			want: int64(6000),
+		},
+		{
+			name: "shared memory larger than cache clamps at zero",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(500),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "off",
+			},
+			want: int64(1000),
+		},
+		{
+			name: "shared memory not an integer ignored",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(5000),
+				sharedMemoryBytesKey: "2000",
+				hugePagesKey:         "off",
+			},
+			want: int64(6000),
+		},
+		{
+			name: "windows ignores shared memory",
+			metric: map[string]any{
+				"free_memory":        int64(1000),
+				"cache_total":        int64(5000),
+				"total_page_file":    int64(9000),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "off",
+			},
+			want: int64(1000),
+		},
+		{
+			name: "negative free_memory rejected",
+			metric: map[string]any{
+				"free_memory": int64(-1),
+				"cache_total": int64(2048),
+			},
+			want: nil,
+		},
+		{
+			name: "negative cache_total rejected",
+			metric: map[string]any{
+				"free_memory":        int64(1024),
+				"cache_total":        int64(math.MinInt64),
+				sharedMemoryBytesKey: int64(2000),
+				hugePagesKey:         "off",
+			},
+			want: nil,
+		},
+		{
+			name: "windows negative free_memory rejected",
+			metric: map[string]any{
+				"free_memory":     int64(-1),
+				"total_page_file": int64(4096),
+			},
+			want: nil,
+		},
+		{
 			name: "positive overflow",
 			metric: map[string]any{
 				"free_memory": int64(math.MaxInt64),
@@ -236,9 +351,14 @@ func TestPgSysMemoryInfoProbe_ExecuteAndStore(t *testing.T) {
 
 	// The test double reports free_memory 0 and cache_total 0, so
 	// override them to a pair that proves the sum is stored rather than
-	// a constant.
+	// a constant. It also reports total_page_file as 0 rather than NULL,
+	// which marks a Windows row, so clear it to make the row Linux-shaped,
+	// and drop the real server's shared memory size, which would swamp
+	// the cache figure; both are covered by TestEstimateAvailableMemory.
 	metrics[0]["free_memory"] = int64(1024)
 	metrics[0]["cache_total"] = int64(2048)
+	metrics[0]["total_page_file"] = nil
+	delete(metrics[0], sharedMemoryBytesKey)
 
 	now := time.Now().UTC()
 	if err := p.Store(ctx, conn, 1, now, metrics); err != nil {
@@ -289,5 +409,70 @@ func TestPgSysMemoryInfoProbe_StoreNullAvailableMemory(t *testing.T) {
 	}
 	if available != nil {
 		t.Errorf("available_memory = %d, want NULL", *available)
+	}
+}
+
+// TestPgSysMemoryInfoProbe_SharedMemoryByVersion runs the query for each
+// version band against the local server, which is PostgreSQL 15 or later,
+// and confirms which shared memory columns each one returns.
+func TestPgSysMemoryInfoProbe_SharedMemoryByVersion(t *testing.T) {
+	pool := requireIntegrationPool(t)
+	conn := acquireConn(t, pool)
+	p := newPgSysMemoryInfoProbeForTest()
+	ctx := context.Background()
+
+	var serverVersion int
+	if err := conn.QueryRow(ctx,
+		"SELECT current_setting('server_version_num')::int").Scan(&serverVersion); err != nil {
+		t.Fatalf("server_version_num: %v", err)
+	}
+	if serverVersion < 170000 {
+		t.Skipf("needs PostgreSQL 17 or later, have %d", serverVersion)
+	}
+
+	tests := []struct {
+		pgVersion int
+		hugePages string
+		withShm   bool
+	}{
+		{pgVersion: 14},
+		{pgVersion: 16, hugePages: "huge_pages", withShm: true},
+		{pgVersion: 17, hugePages: "huge_pages_status", withShm: true},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("pg%d", tc.pgVersion), func(t *testing.T) {
+			metrics, err := p.Execute(ctx, "mem-conn", conn, tc.pgVersion)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(metrics) != 1 {
+				t.Fatalf("Execute returned %d rows, want 1", len(metrics))
+			}
+			row := metrics[0]
+			shared, hasShared := row[sharedMemoryBytesKey]
+			hugePages, hasHugePages := row[hugePagesKey]
+			if !tc.withShm {
+				if hasShared || hasHugePages {
+					t.Fatalf("unexpected shared memory columns: %v", row)
+				}
+				return
+			}
+
+			var wantShared int64
+			var wantHugePages string
+			if err := conn.QueryRow(ctx, `
+				SELECT pg_size_bytes(current_setting('shared_memory_size')),
+				       current_setting($1)
+			`, tc.hugePages).Scan(&wantShared, &wantHugePages); err != nil {
+				t.Fatalf("read settings: %v", err)
+			}
+			if got, ok := metricInt64(shared); !ok || got != wantShared || got <= 0 {
+				t.Errorf("%s = %v (%T), want %d", sharedMemoryBytesKey,
+					shared, shared, wantShared)
+			}
+			if hugePages != wantHugePages {
+				t.Errorf("%s = %v, want %q", hugePagesKey, hugePages, wantHugePages)
+			}
+		})
 	}
 }

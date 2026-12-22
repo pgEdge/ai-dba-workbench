@@ -151,7 +151,9 @@ rolling 15-minute window on the monitored server:
 
 - `pg_sys_cpu_usage_info.processor_time_percent` - CPU usage
   percentage.
-- `pg_sys_memory_info.used_percent` - Memory usage percentage.
+- `pg_sys_memory_info.used_percent` - Memory usage
+  percentage, excluding reclaimable page cache where the
+  collector has an `available_memory` estimate.
 - `pg_sys_disk_info.used_percent` - Disk usage percentage.
 - `pg_sys_load_avg_info.load_avg_fifteen_minutes` - 15-minute
   load average.

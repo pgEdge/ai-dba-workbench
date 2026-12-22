@@ -745,22 +745,48 @@ var metricDefs = map[string]MetricDef{
 			ORDER BY m.connection_id, m.collected_at
 		`,
 	},
+	// Memory not available for new work: total minus the collector's
+	// available_memory estimate (free plus cache), falling back to
+	// used_memory where that is NULL, because system_stats counts page
+	// cache in used_memory on Linux (issue #997). A Windows row (the only
+	// kind with total_page_file) takes free_memory as available, since
+	// cache_total overlaps it there, and the result is clamped to
+	// [0, total_memory], with the available figure clamped before it is
+	// subtracted so that no value can overflow BIGINT. The alerter's latestSQL uses the same rule.
 	"pg_sys_memory_info.used_percent": {
 		ProbeName:      "pg_sys_memory_info",
 		HistoricalScan: HistoricalScanBasic,
 		HistoricalSQL: `
-			SELECT m.connection_id, NULL::text as database_name,
+			SELECT connection_id, NULL::text as database_name,
 			       CASE
-			           WHEN m.total_memory > 0
-			           THEN (m.used_memory::float / m.total_memory) * 100
+			           WHEN total_memory > 0
+			           THEN (CASE
+			                     WHEN avail IS NOT NULL AND total_memory IS NOT NULL THEN CASE
+			                         WHEN avail >= total_memory THEN 0
+			                         WHEN avail <= 0 THEN total_memory
+			                         ELSE total_memory - avail
+			                     END
+			                     WHEN used_memory < 0 THEN 0
+			                     WHEN used_memory > total_memory THEN total_memory
+			                     ELSE used_memory
+			                 END::float / total_memory) * 100
 			           ELSE 0
 			       END as value,
-			       m.collected_at
-			FROM metrics.pg_sys_memory_info m
-			JOIN connections c ON c.id = m.connection_id AND c.deleted_at IS NULL
-			WHERE m.collected_at > NOW() - INTERVAL '1 day' * $1::int
-			  AND m.collected_at <= $2::timestamptz
-			ORDER BY m.connection_id, m.collected_at
+			       collected_at
+			FROM (
+			    SELECT m.connection_id, m.total_memory,
+			           m.used_memory,
+			           CASE
+			               WHEN m.total_page_file IS NOT NULL THEN m.free_memory
+			               ELSE m.available_memory
+			           END AS avail,
+			           m.collected_at
+			    FROM metrics.pg_sys_memory_info m
+			    JOIN connections c ON c.id = m.connection_id AND c.deleted_at IS NULL
+			    WHERE m.collected_at > NOW() - INTERVAL '1 day' * $1::int
+			      AND m.collected_at <= $2::timestamptz
+			) samples
+			ORDER BY connection_id, collected_at
 		`,
 	},
 }

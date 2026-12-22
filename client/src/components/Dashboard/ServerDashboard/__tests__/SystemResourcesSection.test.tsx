@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import SystemResourcesSection from '../SystemResourcesSection';
 import type { UseMetricsReturn } from '../../../../hooks/useMetrics';
 import type { MetricQueryParams, MetricSeries } from '../../types';
+import { formatBytes } from '../../../../utils/formatters';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -43,18 +44,20 @@ vi.mock('../../../../contexts/useAICapabilities', () => ({
 }));
 
 // Mock the Chart component to avoid ApexCharts dependencies. The
-// series names and the analysis description are exposed as attributes
-// so the tests can assert on what the section actually charts.
+// series names, the first series' values and the analysis description
+// are exposed as attributes so the tests can assert on what the section
+// actually charts.
 vi.mock('../../../Chart', () => ({
     Chart: ({ title, data, analysisContext, valueUnit }: {
         title: string;
-        data: { series: { name: string }[] };
+        data: { series: { name: string; data?: unknown[] }[] };
         analysisContext?: { metricDescription: string };
         valueUnit?: string;
     }) => (
         <div
             data-testid="chart"
             data-series={data.series.map(s => s.name).join('|')}
+            data-first-series={JSON.stringify(data.series[0]?.data ?? [])}
             data-description={analysisContext?.metricDescription ?? ''}
             data-value-unit={valueUnit ?? ''}
         >
@@ -578,6 +581,38 @@ describe('SystemResourcesSection', () => {
                 .toMatch(/estimated available/i);
         });
 
+        // used_memory counts page cache on Linux (issue #997), so the
+        // Used line is total less available where there is an estimate.
+        it.each([
+            {
+                name: 'charts Used as total less available',
+                available: [13.3e9, 12e9] as number[],
+                expected: [16e9 - 13.3e9, 16e9 - 12e9],
+            },
+            {
+                name: 'charts the reported used_memory without an estimate',
+                available: 'null' as const,
+                expected: [4e9, 5e9],
+            },
+        ])('$name', async ({ available, expected }) => {
+            mockMemory(available);
+
+            render(
+                <SystemResourcesSection
+                    connectionId={1}
+                    connectionName="Test Server"
+                />,
+            );
+
+            await waitFor(() => {
+                expect(memoryChart()).toBeInTheDocument();
+            });
+            const used = JSON.parse(
+                memoryChart().getAttribute('data-first-series') ?? '[]',
+            ) as (number | null)[];
+            expect(used.filter(v => v !== null)).toEqual(expected);
+        });
+
         it('explains the estimate in a caption beneath the memory chart', async () => {
             mockMemory([13.3e9, 13.3e9]);
 
@@ -660,6 +695,87 @@ describe('SystemResourcesSection', () => {
             // an Available (est.) line that was never drawn.
             expect(memoryChart()).toBeInTheDocument();
             expect(screen.queryByText(CAPTION_TEXT)).not.toBeInTheDocument();
+        });
+
+        // The fixture's latest bucket has 5 GB used_memory of 16 GB, and
+        // used_memory counts page cache on Linux (issue #997).
+        it.each([
+            {
+                name: 'takes the memory percentage from available_memory',
+                available: [13.3e9, 12e9] as number[],
+                // (16 - 12) / 16
+                expected: '25.0',
+            },
+            {
+                name: 'falls back to used_memory when available_memory is null',
+                available: 'null' as const,
+                // 5 / 16
+                expected: '31.3',
+            },
+            {
+                name: 'falls back to used_memory when available_memory is absent',
+                available: 'absent' as const,
+                expected: '31.3',
+            },
+        ])('$name', async ({ available, expected }) => {
+            mockMemory(available);
+
+            render(
+                <SystemResourcesSection
+                    connectionId={1}
+                    connectionName="Test Server"
+                />,
+            );
+
+            await waitFor(() => {
+                expect(screen.getByText('Memory Usage')).toBeInTheDocument();
+            });
+            expect(screen.getByText(expected)).toBeInTheDocument();
+        });
+
+        it('takes free_memory as available on a Windows host', async () => {
+            // A 32 GiB Windows host: AvailPhys (free_memory) is 22 GiB
+            // including the standby list, which SystemCache overlaps, so
+            // the stored estimate of 41 GiB would give -28.1%.
+            const GiB = 2 ** 30;
+            const at = (value: number) => [
+                { time: T0, value }, { time: T1, value },
+            ];
+            const windows = [
+                ['used_memory', 10 * GiB],
+                ['total_memory', 32 * GiB],
+                ['free_memory', 22 * GiB],
+                ['cache_total', 19 * GiB],
+                ['available_memory', 41 * GiB],
+                ['total_page_file', 48 * GiB],
+            ].map(([metric, value]) => ({
+                name: metric, metric, data: at(value as number),
+            })) as MetricSeries[];
+            mockUseMetrics.mockImplementation((params) => ({
+                data: params?.probeName === 'pg_sys_memory_info'
+                    ? windows
+                    : cpuSeries(),
+                window: null,
+                loading: false,
+                error: null,
+                refetch: vi.fn(),
+            }));
+
+            render(
+                <SystemResourcesSection
+                    connectionId={1}
+                    connectionName="Test Server"
+                />,
+            );
+
+            await waitFor(() => {
+                expect(screen.getByText('Memory Usage')).toBeInTheDocument();
+            });
+            // 10 of 32 GiB
+            expect(screen.getByText('31.3')).toBeInTheDocument();
+            expect(screen.getByText(
+                `${formatBytes(22 * GiB)} available (est.)`,
+            )).toBeInTheDocument();
         });
 
         it('shows neither the secondary line nor the caption without system_stats', async () => {

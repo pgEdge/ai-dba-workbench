@@ -123,8 +123,10 @@ type MemoryContext struct {
 	TotalBytes int64 `json:"total_bytes,omitempty"`
 	FreeBytes  int64 `json:"free_bytes,omitempty"`
 	// AvailableBytes is the collector's estimate of free plus page
-	// cache. FreeBytes excludes reclaimable cache, so on its own it
-	// makes a host with a warm cache look short of memory.
+	// cache. FreeBytes excludes reclaimable cache on Linux, so on its own
+	// it makes a host with a warm cache look short of memory. On Windows
+	// free memory already includes the standby list, which the cache
+	// figure overlaps, so a Windows row reports FreeBytes here.
 	AvailableBytes *int64 `json:"available_bytes,omitempty"`
 }
 
@@ -886,7 +888,9 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 	// Memory info
 	var totalMem, freeMem, availMem sql.NullInt64
 	err = d.pool.QueryRow(ctx, `
-        SELECT total_memory, free_memory, available_memory
+        SELECT total_memory, free_memory,
+               CASE WHEN total_page_file IS NOT NULL
+                    THEN free_memory ELSE available_memory END
         FROM metrics.pg_sys_memory_info
         WHERE connection_id = $1
         ORDER BY collected_at DESC

@@ -36,7 +36,14 @@ project adheres to
   for reclaimable page cache, and anomaly baselines for the metric
   use the same calculation. The host context sent with AI analysis of
   servers, alerts, charts and queries now also carries the available
-  memory estimate alongside free memory. (#997)
+  memory estimate alongside free memory. On Windows, where the free
+  memory that `system_stats` reports already includes reclaimable
+  memory, the estimate is free memory alone, including for samples
+  collected before this release, and memory in use is clamped to the
+  range from zero to total memory. On Linux with PostgreSQL 15 and
+  later, the collector takes the monitored instance's shared memory
+  out of the page cache in new samples, unless the shared memory lives
+  in huge pages; older samples are not corrected. (#997)
 
 ## [2.0.0] - 2026-12-22
 

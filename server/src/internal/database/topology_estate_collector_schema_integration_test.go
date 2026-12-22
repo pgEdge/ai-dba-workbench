@@ -689,6 +689,19 @@ func TestCollectorSchema_TopologyEstateAndRelationships(t *testing.T) {
 			len(cc.System.Disks) != 2 {
 			t.Errorf("system context = %+v", cc.System)
 		}
+		// A Windows row (total_page_file set) reports free_memory as
+		// available, since the stored estimate double-counts the standby
+		// list there. The row is restored for the subtests that follow.
+		e.exec(`UPDATE metrics.pg_sys_memory_info SET total_page_file = 1
+                WHERE connection_id = $1`, f.binPrimary)
+		win, err := ds.GetConnectionContext(ctx, f.binPrimary)
+		e.exec(`UPDATE metrics.pg_sys_memory_info SET total_page_file = NULL
+                WHERE connection_id = $1`, f.binPrimary)
+		if err != nil || win.System == nil || win.System.Memory == nil ||
+			win.System.Memory.AvailableBytes == nil ||
+			*win.System.Memory.AvailableBytes != 4294967296 {
+			t.Errorf("Windows memory context = %+v, %v", win.System, err)
+		}
 		bare, err := ds.GetConnectionContext(ctx, f.defX)
 		if err != nil || bare.PostgreSQL != nil || bare.System != nil {
 			t.Errorf("context without metrics = %+v, %v", bare, err)

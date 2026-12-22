@@ -13,6 +13,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -212,6 +213,40 @@ func TestServerInfoQueries(t *testing.T) {
 	h.queryMemoryInfo(ctx, pool, id, withAvail)
 	if withAvail.MemoryUsedBytes == nil || *withAvail.MemoryUsedBytes != 100 {
 		t.Errorf("memory used = %v, want total less available (100)", withAvail.MemoryUsedBytes)
+	}
+	// A Windows row (total_page_file set) takes free_memory as available,
+	// since the stored estimate double-counts the standby list there.
+	if _, err := pool.Exec(ctx, `UPDATE metrics.pg_sys_memory_info
+        SET total_page_file = 2000, available_memory = 1500 WHERE connection_id = $1`, id); err != nil {
+		t.Fatalf("set Windows row: %v", err)
+	}
+	windows := &SystemInfo{}
+	h.queryMemoryInfo(ctx, pool, id, windows)
+	if windows.MemoryUsedBytes == nil || *windows.MemoryUsedBytes != 600 {
+		t.Errorf("memory used = %v, want total less free_memory (600)", windows.MemoryUsedBytes)
+	}
+	// Nonsensical readings are clamped to [0, total_memory].
+	for _, c := range []struct {
+		set  string
+		want int64
+	}{
+		{"total_page_file = NULL, available_memory = 1500", 0},
+		{"total_page_file = NULL, available_memory = NULL, used_memory = 1200", 1000},
+		{"available_memory = NULL, used_memory = -5", 0},
+		// Values no real host reports, which would overflow BIGINT if
+		// available memory were subtracted before being clamped.
+		{"total_memory = 9223372036854775807, available_memory = -9223372036854775808", math.MaxInt64},
+	} {
+		// nosemgrep: go_sql_rule-concat-sqli
+		if _, err := pool.Exec(ctx, "UPDATE metrics.pg_sys_memory_info SET "+c.set+
+			" WHERE connection_id = $1", id); err != nil {
+			t.Fatalf("set %s: %v", c.set, err)
+		}
+		clamped := &SystemInfo{}
+		h.queryMemoryInfo(ctx, pool, id, clamped)
+		if clamped.MemoryUsedBytes == nil || *clamped.MemoryUsedBytes != c.want {
+			t.Errorf("with %s, memory used = %v, want %d", c.set, clamped.MemoryUsedBytes, c.want)
+		}
 	}
 
 	pg := &PostgreSQLInfo{}

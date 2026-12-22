@@ -37,8 +37,35 @@ func (p *PgSysMemoryInfoProbe) GetExtensionName() string {
 	return "system_stats"
 }
 
-// GetQuery returns the SQL query to execute
+// GetQuery returns the SQL query to execute (the PostgreSQL 17+ form)
 func (p *PgSysMemoryInfoProbe) GetQuery() string {
+	return p.GetQueryForVersion(17)
+}
+
+// GetQueryForVersion returns the SQL query for the given PostgreSQL major
+// version.
+//
+// From PostgreSQL 15 the query also reads this instance's shared memory
+// size, and whether it lives in huge pages, so that Store can take it out
+// of the page cache when estimating available memory (see
+// estimateAvailableMemory). shared_memory_size is a read-only GUC added in
+// 15, reported in MB; pg_size_bytes converts its text form, unit included,
+// to bytes. huge_pages_status (17+) says whether huge pages are actually in
+// use; on 15 and 16 only the huge_pages setting is available, and its
+// value is reported under the same key. Neither GUC needs any privilege
+// to read. Older versions read neither, and the estimate is unadjusted.
+func (p *PgSysMemoryInfoProbe) GetQueryForVersion(pgVersion int) string {
+	extra := ""
+	switch {
+	case pgVersion >= 17:
+		extra = `,
+            pg_size_bytes(current_setting('shared_memory_size')) AS ` + sharedMemoryBytesKey + `,
+            current_setting('huge_pages_status') AS ` + hugePagesKey
+	case pgVersion >= 15:
+		extra = `,
+            pg_size_bytes(current_setting('shared_memory_size')) AS ` + sharedMemoryBytesKey + `,
+            current_setting('huge_pages') AS ` + hugePagesKey
+	}
 	return `
         SELECT
             total_memory,
@@ -52,10 +79,19 @@ func (p *PgSysMemoryInfoProbe) GetQuery() string {
             kernel_paged,
             kernel_non_paged,
             total_page_file,
-            avail_page_file
+            avail_page_file` + extra + `
         FROM pg_sys_memory_info()
     `
 }
+
+// Keys under which GetQueryForVersion returns the monitored instance's
+// shared memory size in bytes and its huge pages status (or, before
+// PostgreSQL 17, its huge_pages setting). They feed the available-memory
+// estimate only and are not stored.
+const (
+	sharedMemoryBytesKey = "pg_shared_memory_bytes"
+	hugePagesKey         = "pg_huge_pages"
+)
 
 // Execute runs the probe against a monitored connection
 func (p *PgSysMemoryInfoProbe) Execute(ctx context.Context, connectionName string, monitoredConn *pgxpool.Conn, pgVersion int) ([]map[string]any, error) {
@@ -70,7 +106,7 @@ func (p *PgSysMemoryInfoProbe) Execute(ctx context.Context, connectionName strin
 		return nil, ErrExtensionNotInstalled
 	}
 
-	query := WrapQuery(ProbeNamePgSysMemoryInfo, p.GetQuery())
+	query := WrapQuery(ProbeNamePgSysMemoryInfo, p.GetQueryForVersion(pgVersion))
 	rows, err := monitoredConn.Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
@@ -133,35 +169,59 @@ func (p *PgSysMemoryInfoProbe) Store(ctx context.Context, datastoreConn *pgxpool
 }
 
 // estimateAvailableMemory estimates the memory available for new
-// workloads without swapping, as the sum of the free memory and the page
-// cache reported by pg_sys_memory_info().
+// workloads without swapping, from the figures pg_sys_memory_info()
+// reports.
 //
 // The estimate exists because the system_stats extension does not expose
 // the kernel's MemAvailable, and the collector reaches the monitored host
-// only over SQL, so /proc/meminfo is unreachable. It overestimates
-// availability where non-reclaimable slab is large or where much of the
-// page cache is dirty. Should system_stats gain a real MemAvailable
-// column, only this function and the probe's query need to change; the
-// stored column keeps its meaning.
+// only over SQL, so /proc/meminfo is unreachable. Should system_stats gain
+// a real MemAvailable column, only this function and the probe's query
+// need to change; the stored column keeps its meaning.
 //
-// It returns nil, and so stores SQL NULL, whenever either input is
+// On Windows, the only platform that reports total_page_file, free_memory
+// is ullAvailPhys, which already includes the standby list, and
+// cache_total (SystemCache) overlaps it, so free_memory alone is the
+// estimate.
+//
+// Elsewhere it is free_memory plus cache_total. On Linux cache_total is
+// the Cached line of /proc/meminfo, which includes shared memory, and
+// that cannot be reclaimed; so where the row carries this instance's
+// shared memory size, and huge pages are not in use, that size is taken
+// out of the cache first, never below zero. Before PostgreSQL 17 only the
+// huge_pages setting is known: 'try' is assumed to have fallen back to
+// ordinary pages, which is what happens unless the host reserves huge
+// pages. Other PostgreSQL instances' shared memory on the same host stays
+// in the estimate. The estimate still overestimates availability where
+// much of the page cache is dirty, and underestimates it by leaving out
+// reclaimable slab.
+//
+// It returns nil, and so stores SQL NULL, whenever a required input is
 // absent, is NULL on the monitored server, or is not an integer value.
 // A missing input must never be read as zero, because zero is itself a
 // meaningful reading.
 func estimateAvailableMemory(metric map[string]any) any {
+	// Every input comes from the monitored server, so a negative figure,
+	// which no real host reports, marks the row as unusable rather than
+	// being allowed into the arithmetic below.
 	free, ok := metricInt64(metric["free_memory"])
-	if !ok {
+	if !ok || free < 0 {
 		return nil
+	}
+	if metric["total_page_file"] != nil {
+		return free
 	}
 	cache, ok := metricInt64(metric["cache_total"])
-	if !ok {
+	if !ok || cache < 0 {
 		return nil
 	}
+	if shared, ok := metricInt64(metric[sharedMemoryBytesKey]); ok &&
+		shared > 0 && metric[hugePagesKey] != "on" {
+		cache = max(cache-shared, 0)
+	}
 
-	// Guard the addition: both operands come from the monitored server,
-	// so a nonsensical pair must not wrap around into a negative figure.
-	if (cache > 0 && free > math.MaxInt64-cache) ||
-		(cache < 0 && free < math.MinInt64-cache) {
+	// Guard the addition, so a nonsensical pair cannot wrap around into
+	// a negative figure.
+	if free > math.MaxInt64-cache {
 		return nil
 	}
 

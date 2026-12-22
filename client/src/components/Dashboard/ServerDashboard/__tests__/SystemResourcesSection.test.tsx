@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import SystemResourcesSection from '../SystemResourcesSection';
 import type { UseMetricsReturn } from '../../../../hooks/useMetrics';
 import type { MetricQueryParams, MetricSeries } from '../../types';
+import { formatBytes } from '../../../../utils/formatters';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -730,6 +731,51 @@ describe('SystemResourcesSection', () => {
                 expect(screen.getByText('Memory Usage')).toBeInTheDocument();
             });
             expect(screen.getByText(expected)).toBeInTheDocument();
+        });
+
+        it('takes free_memory as available on a Windows host', async () => {
+            // A 32 GiB Windows host: AvailPhys (free_memory) is 22 GiB
+            // including the standby list, which SystemCache overlaps, so
+            // the stored estimate of 41 GiB would give -28.1%.
+            const GiB = 2 ** 30;
+            const at = (value: number) => [
+                { time: T0, value }, { time: T1, value },
+            ];
+            const windows = [
+                ['used_memory', 10 * GiB],
+                ['total_memory', 32 * GiB],
+                ['free_memory', 22 * GiB],
+                ['cache_total', 19 * GiB],
+                ['available_memory', 41 * GiB],
+                ['total_page_file', 48 * GiB],
+            ].map(([metric, value]) => ({
+                name: metric, metric, data: at(value as number),
+            })) as MetricSeries[];
+            mockUseMetrics.mockImplementation((params) => ({
+                data: params?.probeName === 'pg_sys_memory_info'
+                    ? windows
+                    : cpuSeries(),
+                window: null,
+                loading: false,
+                error: null,
+                refetch: vi.fn(),
+            }));
+
+            render(
+                <SystemResourcesSection
+                    connectionId={1}
+                    connectionName="Test Server"
+                />,
+            );
+
+            await waitFor(() => {
+                expect(screen.getByText('Memory Usage')).toBeInTheDocument();
+            });
+            // 10 of 32 GiB
+            expect(screen.getByText('31.3')).toBeInTheDocument();
+            expect(screen.getByText(
+                `${formatBytes(22 * GiB)} available (est.)`,
+            )).toBeInTheDocument();
         });
 
         it('shows neither the secondary line nor the caption without system_stats', async () => {

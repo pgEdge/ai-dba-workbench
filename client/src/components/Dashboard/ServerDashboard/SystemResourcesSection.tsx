@@ -158,7 +158,10 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
         timeRange: timeRange.range,
         buckets: KPI_BUCKETS,
         aggregation: 'avg',
-        metrics: ['used_memory', 'total_memory', 'available_memory'],
+        // free_memory and total_page_file let withMemoryInUse recognise
+        // a Windows host, where free_memory is the available figure.
+        metrics: ['used_memory', 'total_memory', 'available_memory',
+            'free_memory', 'total_page_file'],
     }), [connectionId, timeRange.range]);
 
     const diskKpiParams = useMemo((): MetricQueryParams | null => (
@@ -203,10 +206,11 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
         timeRange: timeRange.range,
         buckets: CHART_BUCKETS,
         aggregation: 'avg',
-        // total_memory is not charted: withMemoryInUse needs it to
-        // take the Used series as total less available.
+        // total_memory and total_page_file are not charted:
+        // withMemoryInUse needs them to take the Used series as total
+        // less available, and to recognise a Windows host.
         metrics: ['used_memory', 'free_memory', 'cache_total',
-            'available_memory', 'total_memory'],
+            'available_memory', 'total_memory', 'total_page_file'],
     }), [connectionId, timeRange.range]);
 
     const diskChartParams = useMemo((): MetricQueryParams | null => (

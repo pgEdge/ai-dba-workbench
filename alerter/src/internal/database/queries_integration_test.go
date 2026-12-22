@@ -88,6 +88,8 @@ CREATE TABLE metrics.pg_sys_memory_info (
     connection_id INTEGER NOT NULL,
     used_memory BIGINT,
     total_memory BIGINT,
+    free_memory BIGINT,
+    total_page_file BIGINT,
     available_memory BIGINT,
     collected_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

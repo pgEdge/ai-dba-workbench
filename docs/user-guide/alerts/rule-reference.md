@@ -569,10 +569,32 @@ a host with a warm cache does not trigger the rule. Where
 the collector has no available-memory estimate, such as for
 samples taken before the estimate existed, the rule falls
 back to the used memory that the `system_stats` extension
-reports, which on Linux includes page cache. The estimate
-counts all page cache as available, so the value can
-understate pressure on a host with a large share of dirty
-pages.
+reports, which on Linux includes page cache. The value
+is clamped to the range from 0 to 100.
+
+The estimate has the following limits:
+
+- On Windows, the free memory that `system_stats` reports
+  already includes the memory Windows can reclaim, so the
+  rule takes free memory alone as available, including
+  for samples collected before this behaviour existed.
+- On Linux the page cache includes shared memory, which
+  the kernel cannot reclaim. For PostgreSQL 15 and later,
+  the collector takes the monitored instance's shared
+  memory size out of the estimate, unless that memory
+  lives in huge pages; with `huge_pages = try` on
+  PostgreSQL 15 or 16, the collector assumes that the
+  server fell back to ordinary pages. Shared memory used
+  by other PostgreSQL instances on the same host still
+  counts as available, and samples collected before this
+  adjustment existed, or from PostgreSQL 14 and older,
+  count all of PostgreSQL's shared memory as available.
+- The estimate counts all other page cache as available,
+  so the value can understate pressure on a host with a
+  large share of dirty pages.
+- The estimate leaves out reclaimable kernel slab memory,
+  so the value can overstate pressure on a host with a
+  large slab.
 
 ### High System Load
 

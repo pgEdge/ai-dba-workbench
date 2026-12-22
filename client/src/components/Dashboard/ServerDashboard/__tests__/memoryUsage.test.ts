@@ -91,6 +91,41 @@ describe('withMemoryInUse', () => {
         expect(usedValues(result)).toEqual([95, 30, 40]);
     });
 
+    it('takes free_memory as available where total_page_file marks a Windows host', () => {
+        // Reviewer's 32 GiB Windows example, in GiB: AvailPhys 22 including
+        // the standby list, SystemCache 19, so the stored estimate is 41.
+        // T2 has no page-file reading, so it is treated as Linux.
+        const data = [
+            series('used_memory', [10, 10, 10]),
+            series('total_memory', [32, 32, 32]),
+            series('free_memory', [22, 22, 22], [false, true, false]),
+            series('available_memory', [41, 41, 30]),
+            series('total_page_file', [48, 48, null]),
+        ];
+
+        const result = withMemoryInUse(data);
+
+        // T1's free_memory was carried forward, so its real used_memory
+        // is kept rather than a carried estimate being subtracted.
+        expect(usedValues(result)).toEqual([10, 10, 2]);
+        const available = result?.find(s => s.metric === 'available_memory');
+        expect(available?.data.map(p => p.value)).toEqual([22, 22, 30]);
+        expect(available?.data.map(p => p.filled ?? false))
+            .toEqual([false, true, false]);
+        // The input is not mutated.
+        expect(data[3].data.map(p => p.value)).toEqual([41, 41, 30]);
+    });
+
+    it('clamps memory in use to the range [0, total_memory]', () => {
+        const result = withMemoryInUse([
+            series('used_memory', [50, 150, null]),
+            series('total_memory', [100, 100, 100]),
+            series('available_memory', [120, null, null]),
+        ]);
+
+        expect(usedValues(result)).toEqual([0, 100, null]);
+    });
+
     it.each([
         ['no data', null],
         ['no available_memory series', [

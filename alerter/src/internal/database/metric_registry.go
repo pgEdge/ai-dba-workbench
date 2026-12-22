@@ -1782,24 +1782,44 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 
 	// system_stats reports used_memory on Linux as MemTotal - MemFree,
 	// which counts reclaimable page cache as used (issue #997), so the
-	// percentage is taken from the collector's available_memory estimate
+	// percentage is total less the collector's available_memory estimate
 	// (free plus cache), falling back to used_memory where that is NULL.
-	// pkg/anomaly's historicalSQL for this metric uses the same rule.
+	// On Windows, where only total_page_file is non-NULL, free_memory is
+	// already the available figure and cache_total overlaps it, so rows
+	// stored before the collector learnt that take free_memory instead.
+	// The result is clamped to [0, total_memory] as a backstop, and the
+	// available figure is clamped before it is subtracted, so that values
+	// from a misbehaving monitored server cannot overflow BIGINT and fail
+	// the query for every connection. pkg/anomaly's historicalSQL for
+	// this metric uses the same rule.
 	"pg_sys_memory_info.used_percent": {
 		probeName: "pg_sys_memory_info",
 		latestSQL: `
 			SELECT connection_id,
 			       CASE
 			           WHEN total_memory > 0
-			           THEN (COALESCE(total_memory - available_memory,
-			                          used_memory)::float / total_memory) * 100
+			           THEN (CASE
+			                     WHEN avail IS NOT NULL AND total_memory IS NOT NULL THEN CASE
+			                         WHEN avail >= total_memory THEN 0
+			                         WHEN avail <= 0 THEN total_memory
+			                         ELSE total_memory - avail
+			                     END
+			                     WHEN used_memory < 0 THEN 0
+			                     WHEN used_memory > total_memory THEN total_memory
+			                     ELSE used_memory
+			                 END::float / total_memory) * 100
 			           ELSE 0
 			       END as value,
 			       collected_at
 			FROM (
 			    SELECT DISTINCT ON (connection_id)
-			           connection_id, total_memory, used_memory,
-			           available_memory, collected_at
+			           connection_id, total_memory,
+			           used_memory,
+			           CASE
+			               WHEN total_page_file IS NOT NULL THEN free_memory
+			               ELSE available_memory
+			           END AS avail,
+			           collected_at
 			    FROM metrics.pg_sys_memory_info
 			    WHERE collected_at > NOW() - INTERVAL '15 minutes'
 			    ORDER BY connection_id, collected_at DESC

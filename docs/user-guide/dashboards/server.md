@@ -159,9 +159,14 @@ The pane also displays the following time-series charts and graphs:
 
 The `Available (est.)` series estimates how much memory a new workload could
 claim, calculated as free memory plus cached memory, because the kernel's own
-`MemAvailable` figure is not available to the collector. The estimate runs high
-on a host with a large non-reclaimable slab or a largely dirty page cache, so
-treat the series as a guide rather than an exact figure when you size
+`MemAvailable` figure is not available to the collector. On Linux, with
+PostgreSQL 15 or later, the collector takes the monitored instance's shared
+memory out of the cached figure, because the kernel cannot reclaim it; shared
+memory belonging to other PostgreSQL instances on the host still counts as
+available. On Windows the series shows free memory alone, which already
+includes the memory that Windows can reclaim. The estimate runs high on a host
+with a largely dirty page cache and low on a host with a large reclaimable
+slab, so treat the series as a guide rather than an exact figure when you size
 `shared_buffers` or `work_mem`.
 
 When no data is available, each chart displays a message such as

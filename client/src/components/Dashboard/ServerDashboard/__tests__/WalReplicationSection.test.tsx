@@ -69,6 +69,7 @@ vi.mock('../../../Chart', () => ({
                     data-chart={title}
                     data-series={s.name}
                     data-values={s.data.join(',')}
+                    data-value-unit={s.valueUnit ?? ''}
                 >
                     {s.name}
                 </span>
@@ -250,6 +251,20 @@ describe('WalReplicationSection', () => {
             });
             expect(seriesValuesFor(WAL_TITLE, 'WAL Records/s'))
                 .toBe('10,20');
+        });
+
+        it('gives WAL bytes and records per second their own units', async () => {
+            renderSection();
+
+            const unitOf = (name: string) => screen
+                .getAllByTestId('chart-series')
+                .find(el => el.getAttribute('data-chart') === WAL_TITLE
+                    && el.getAttribute('data-series') === name)
+                ?.getAttribute('data-value-unit');
+            await waitFor(() => {
+                expect(unitOf('WAL Bytes/s')).toBe('bytesPerSecond');
+            });
+            expect(unitOf('WAL Records/s')).toBe('count');
         });
 
         it('draws checkpoint counts as a stacked bar chart', async () => {

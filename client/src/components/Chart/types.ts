@@ -26,6 +26,14 @@ export interface ChartDataSeries {
      * Omit it for data that has no such notion.
      */
     filled?: boolean[];
+    /**
+     * What this series measures, overriding the chart's `valueUnit`. A
+     * line chart whose series carry different units draws one value
+     * axis per unit (the first on the left, the second on the right)
+     * and formats each series' tooltip value in its own unit. Bar
+     * charts ignore it.
+     */
+    valueUnit?: ChartValueUnit;
 }
 
 export interface ChartData {

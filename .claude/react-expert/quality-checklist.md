@@ -266,9 +266,11 @@ The rules for new or modified charts are as follows:
   so its axis ticks and tooltip use the same 1024-based units as
   `formatBytes` and agree with the tile; without it the chart
   abbreviates in powers of 1000 (K, M, B), and 'B' then reads as
-  bytes. The unit applies to every series on the axis, so a chart that
-  mixes bytes with counts (WAL Activity's bytes and records per
-  second) must leave it unset.
+  bytes. A line chart that mixes units sets `valueUnit` on each
+  series instead (WAL Activity tags bytes/s as 'bytesPerSecond' and
+  records/s as 'count'): the line builder then draws one value axis
+  per unit and formats each tooltip value in its series' unit. Bar
+  charts take only the chart-level unit.
 
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,

@@ -1166,6 +1166,11 @@ describe('byte-valued charts', () => {
             .toContain('Used: 512 B/s');
         expect(tooltipLine(undefined, 30_820_000_000))
             .toContain('Used: 30.82B');
+        // Without a series index the chart-level unit applies.
+        const tooltip = buildTooltip(true, 'bytes', ['count']) as TooltipOpts;
+        expect(tooltip.formatter([{
+            axisValue: 'pg-1', marker: '', seriesName: 'Used', value: 1024,
+        }])).toContain('Used: 1.0 KB');
     });
 
     it('sets no fixed range on a byte axis without data', () => {

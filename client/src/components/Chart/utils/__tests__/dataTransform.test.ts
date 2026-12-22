@@ -48,4 +48,15 @@ describe('normalizeChartData', () => {
         });
         expect(result.series[0]).not.toHaveProperty('filled');
     });
+
+    it('keeps a series value unit and adds none where it is absent', () => {
+        const result = normalizeChartData({
+            series: [
+                { name: 'a', data: [1], valueUnit: 'bytesPerSecond' },
+                { name: 'b', data: [1] },
+            ],
+        });
+        expect(result.series[0].valueUnit).toBe('bytesPerSecond');
+        expect(result.series[1]).not.toHaveProperty('valueUnit');
+    });
 });

@@ -299,6 +299,8 @@ interface TooltipParam {
     marker: string;
     seriesName: string;
     value: number | null | undefined;
+    /** Index of the series in the chart's options. */
+    seriesIndex?: number;
     /**
      * The raw data item. A carried-forward point is an object rather
      * than a bare number, so the tooltip can say the value was not
@@ -340,9 +342,15 @@ function isFiniteNumber(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value);
 }
 
+/**
+ * Builds the axis tooltip. Each value is formatted in `valueUnit`, or,
+ * for a chart whose series measure different things, in the unit
+ * `seriesUnits` gives for that series' index.
+ */
 export function buildTooltip(
     show: boolean,
     valueUnit?: ChartValueUnit,
+    seriesUnits?: (ChartValueUnit | undefined)[],
 ): object {
     return {
         show,
@@ -363,7 +371,10 @@ export function buildTooltip(
                 } else if (typeof p.value === 'number') {
                     // NaN and +/-Infinity carry no reading either.
                     val = isFiniteNumber(p.value)
-                        ? formatTooltipValue(p.value, valueUnit)
+                        ? formatTooltipValue(
+                            p.value,
+                            seriesUnits?.[p.seriesIndex ?? -1] ?? valueUnit,
+                        )
                         : NO_VALUE_LABEL;
                 } else {
                     val = String(p.value);

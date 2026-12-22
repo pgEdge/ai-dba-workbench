@@ -443,3 +443,194 @@ describe('carried-forward stretches', () => {
         expect(result.yAxis.max).toBeCloseTo(5.5);
     });
 });
+
+describe('value units', () => {
+    const GB = 1024 ** 3;
+    const bytesData: ChartData = {
+        categories: ['a', 'b'],
+        series: [{ name: 'Used', data: [GB, 2 * GB] }],
+    };
+    const tooltipText = (result: any): string => result.tooltip.formatter([{
+        axisValue: 'a', marker: '', seriesName: 'Used', value: GB,
+    }]);
+
+    it('formats a byte line chart axis and tooltip in byte units', () => {
+        const result = buildLineOptions(bytesData, { valueUnit: 'bytes' }) as any;
+        expect(result.yAxis.axisLabel.formatter(GB)).toBe('1 GB');
+        expect(result.yAxis.interval).toBeDefined();
+        expect(tooltipText(result)).toContain('Used: 1.0 GB');
+    });
+
+    it('formats a byte bar chart value axis and tooltip in byte units', () => {
+        const result = buildBarOptions(bytesData, {
+            valueUnit: 'bytesPerSecond',
+            horizontal: true,
+        }) as any;
+        expect(result.xAxis.axisLabel.formatter(GB)).toBe('1 GB/s');
+        expect(tooltipText(result)).toContain('Used: 1.0 GB/s');
+    });
+
+    it('keeps count abbreviations when no unit is given', () => {
+        const result = buildLineOptions(bytesData, {}) as any;
+        expect(result.yAxis.axisLabel.formatter(2e9)).toBe('2B');
+    });
+});
+
+describe('per-series value units', () => {
+    const MB = 1024 ** 2;
+    const walData: ChartData = {
+        categories: ['a', 'b'],
+        series: [
+            { name: 'WAL Bytes/s', data: [MB, 2 * MB], valueUnit: 'bytesPerSecond' },
+            { name: 'WAL Records/s', data: [1500, 3000], valueUnit: 'count' },
+        ],
+    };
+    const tooltipFor = (result: any, seriesIndex: number, value: number) =>
+        result.tooltip.formatter([{
+            axisValue: 'a', marker: '', seriesName: 'S', value, seriesIndex,
+        }]);
+
+    it('draws one value axis per unit, each formatted in its own unit', () => {
+        const result = buildLineOptions(walData, { areaFill: true }) as any;
+        expect(Array.isArray(result.yAxis)).toBe(true);
+        expect(result.yAxis).toHaveLength(2);
+        const [bytesAxis, countAxis] = result.yAxis;
+        expect(bytesAxis.position).toBe('left');
+        expect(countAxis.position).toBe('right');
+        expect(bytesAxis.offset).toBe(0);
+        expect(bytesAxis.splitLine.show).toBe(true);
+        expect(countAxis.splitLine.show).toBe(false);
+        expect(bytesAxis.axisLabel.formatter(MB)).toBe('1 MB/s');
+        expect(countAxis.axisLabel.formatter(1500)).toBe('1.5K');
+        // Each axis is ranged over its own series only.
+        expect(bytesAxis.max).toBe(2 * MB);
+        expect(countAxis.interval).toBeUndefined();
+        expect(result.series.map((s: any) => s.yAxisIndex)).toEqual([0, 1]);
+    });
+
+    it('formats each tooltip value in its series unit', () => {
+        const result = buildLineOptions(walData, {}) as any;
+        expect(tooltipFor(result, 0, 1.5 * MB)).toContain('S: 1.5 MB/s');
+        expect(tooltipFor(result, 1, 1500)).toContain('S: 1.5K');
+    });
+
+    it('falls back to the chart unit when a series names none', () => {
+        const result = buildLineOptions({
+            categories: ['a'],
+            series: [
+                { name: 'Used', data: [MB] },
+                { name: 'Rate', data: [MB], valueUnit: 'bytesPerSecond' },
+            ],
+        }, { valueUnit: 'bytes' }) as any;
+        expect(result.yAxis[0].axisLabel.formatter(MB)).toBe('1 MB');
+        expect(result.yAxis[1].axisLabel.formatter(MB)).toBe('1 MB/s');
+        expect(tooltipFor(result, 0, MB)).toContain('S: 1.0 MB');
+    });
+
+    it('keeps a single axis when every series shares a unit', () => {
+        const result = buildLineOptions(sampleData, {}) as any;
+        expect(Array.isArray(result.yAxis)).toBe(false);
+        expect(result.yAxis.position).toBeUndefined();
+        expect(result.series.every((s: any) => s.yAxisIndex === undefined))
+            .toBe(true);
+    });
+
+    it('builds a value axis for a chart with no series', () => {
+        const result = buildLineOptions({ series: [] }, { valueUnit: 'bytes' }) as any;
+        expect(result.yAxis.type).toBe('value');
+        expect(result.yAxis.axisLabel.formatter(MB)).toBe('1 MB');
+    });
+
+    it('stacks series separately on each unit axis', () => {
+        const result = buildLineOptions({
+            categories: ['a'],
+            series: [
+                { name: 'A', data: [MB], valueUnit: 'bytes' },
+                { name: 'B', data: [MB], valueUnit: 'bytes' },
+                { name: 'C', data: [100], valueUnit: 'count' },
+            ],
+        }, { stacked: true }) as any;
+        expect(result.series.map((s: any) => s.stack))
+            .toEqual(['total-bytes', 'total-bytes', 'total-count']);
+        const single = buildLineOptions(sampleData, { stacked: true }) as any;
+        expect(single.series.every((s: any) => s.stack === 'total')).toBe(true);
+    });
+
+    it('pushes a third axis outwards on the left', () => {
+        const result = buildLineOptions({
+            categories: ['a'],
+            series: [
+                { name: 'A', data: [1], valueUnit: 'bytes' },
+                { name: 'B', data: [1], valueUnit: 'count' },
+                { name: 'C', data: [1], valueUnit: 'bytesPerSecond' },
+            ],
+        }, {}) as any;
+        expect(result.yAxis[2].position).toBe('left');
+        expect(result.yAxis[2].offset).toBe(60);
+    });
+});
+
+describe('series hidden from the legend', () => {
+    const GB = 1024 ** 3;
+    const memory: ChartData = {
+        categories: ['a', 'b'],
+        series: [
+            { name: 'Total', data: [80 * GB, 80 * GB] },
+            { name: 'Used', data: [8 * GB, 10 * GB] },
+        ],
+    };
+
+    it('ranges a line chart byte axis over the series still shown', () => {
+        const all = buildLineOptions(memory, { valueUnit: 'bytes' }) as any;
+        expect(all.yAxis.max).toBe(80 * GB);
+
+        const shown = buildLineOptions(memory, {
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total'],
+        }) as any;
+        expect(shown.yAxis.max).toBe(10 * GB);
+        expect(shown.yAxis.interval).toBe(2 * GB);
+        // The hidden series is still drawn data, for when it is shown.
+        expect(shown.series).toHaveLength(2);
+    });
+
+    it('returns a line axis to automatic when every series is hidden', () => {
+        const result = buildLineOptions(memory, {
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total', 'Used'],
+        }) as any;
+        expect(result.yAxis).toHaveProperty('min', undefined);
+        expect(result.yAxis).toHaveProperty('max', undefined);
+        expect(result.yAxis).toHaveProperty('interval', undefined);
+    });
+
+    it('ranges each unit axis over its own shown series', () => {
+        const wal: ChartData = {
+            categories: ['a', 'b'],
+            series: [
+                { name: 'Big', data: [0, 40 * GB], valueUnit: 'bytesPerSecond' },
+                { name: 'Small', data: [0, GB], valueUnit: 'bytesPerSecond' },
+                { name: 'Records', data: [500, 600], valueUnit: 'count' },
+            ],
+        };
+        const result = buildLineOptions(wal, { hiddenSeries: ['Big'] }) as any;
+        expect(result.yAxis[0].max).toBe(GB);
+        expect(result.yAxis[1].max).toBeUndefined();
+    });
+
+    it('ranges a stacked bar byte axis over the series still shown', () => {
+        const all = buildBarOptions(memory, {
+            stacked: true,
+            valueUnit: 'bytes',
+        }) as any;
+        expect(all.yAxis.max).toBe(100 * GB);
+
+        const shown = buildBarOptions(memory, {
+            stacked: true,
+            horizontal: true,
+            valueUnit: 'bytes',
+            hiddenSeries: ['Total'],
+        }) as any;
+        expect(shown.xAxis.max).toBe(10 * GB);
+    });
+});

@@ -8,6 +8,9 @@
  *-------------------------------------------------------------------------
  */
 
+import { formatBytes } from '../../../utils/formatters';
+import type { ChartValueUnit } from '../types';
+
 const MONTHS_SHORT = [
     'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
@@ -181,20 +184,75 @@ function applyFormat(format: Intl.NumberFormat, value: number): string {
 }
 
 /**
- * Formats a y-axis tick value with SI-style abbreviations. Every
- * digit of the tick is kept, so ticks at a fine step (0.15, 0.2, 0.25
- * or 1.2K, 1.25K) stay distinct rather than rounding to repeats.
+ * Byte units, in the same 1024-based steps as `formatBytes`, so that a
+ * byte-valued chart and the KPI tile beside it name the same quantity
+ * the same way.
  */
-function formatAxisValue(value: number): string {
+const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
+const BYTE_BASE = 1024;
+
+/** Suffix appended to a byte rate, matching the tiles' '/s'. */
+const PER_SECOND_SUFFIX = '/s';
+
+/** True when the unit is a byte count or a byte rate. */
+function isByteUnit(unit?: ChartValueUnit): boolean {
+    return unit === 'bytes' || unit === 'bytesPerSecond';
+}
+
+/**
+ * Index into `BYTE_UNITS` of the largest unit no bigger than the
+ * magnitude, found by multiplication rather than a logarithm so that
+ * an exact power of 1024 is never misplaced by rounding.
+ */
+function byteUnitIndex(magnitude: number): number {
+    let index = 0;
+    while (index < BYTE_UNITS.length - 1
+        && magnitude >= BYTE_BASE ** (index + 1)) {
+        index++;
+    }
+    return index;
+}
+
+/**
+ * Formats a y-axis tick value with SI-style abbreviations, or with
+ * 1024-based byte units for a byte-valued chart. Every digit of the
+ * tick is kept, so ticks at a fine step (0.15, 0.2, 0.25 or 1.2K,
+ * 1.25K) stay distinct rather than rounding to repeats. A byte axis
+ * passes `byteIndex`, the unit its range was chosen in, so that every
+ * tick reads in that one unit (0.2 GB to 1 GB, not 204.8 MB to 1 GB);
+ * without it each tick picks its own unit.
+ */
+function formatAxisValue(
+    value: number,
+    unit?: ChartValueUnit,
+    byteIndex?: number,
+): string {
+    if (isByteUnit(unit)) {
+        const index = byteIndex ?? byteUnitIndex(Math.abs(value));
+        const scaled = value / BYTE_BASE ** index;
+        const rate = unit === 'bytesPerSecond' ? PER_SECOND_SUFFIX : '';
+        return `${applyFormat(AXIS_FORMAT, scaled)} ${BYTE_UNITS[index]}${rate}`;
+    }
     const { scaled, suffix } = scaleValue(value);
     return applyFormat(AXIS_FORMAT, scaled) + suffix;
 }
 
 /**
  * Formats a sampled value for the tooltip with SI-style abbreviations,
- * at a precision that keeps small values readable.
+ * at a precision that keeps small values readable. A byte-valued chart
+ * uses `formatBytes` itself, so its tooltip reads exactly as the tile,
+ * except that a nonzero value below one byte (a quiet byte rate), which
+ * `formatBytes` rounds to '0 B', keeps three significant figures so
+ * that it never reads as zero.
  */
-function formatTooltipValue(value: number): string {
+function formatTooltipValue(value: number, unit?: ChartValueUnit): string {
+    if (isByteUnit(unit)) {
+        const rate = unit === 'bytesPerSecond' ? PER_SECOND_SUFFIX : '';
+        const text = value !== 0 && Math.abs(value) < 1
+            ? `${applyFormat(TOOLTIP_SMALL_FORMAT, value)} B`
+            : formatBytes(value);
+        return text + rate;
+    }
     const { scaled, suffix } = scaleValue(value);
     const format = Math.abs(scaled) < 1
         ? TOOLTIP_SMALL_FORMAT
@@ -202,11 +260,55 @@ function formatTooltipValue(value: number): string {
     return applyFormat(format, scaled) + suffix;
 }
 
+/** Number of intervals a byte axis aims to divide its range into. */
+const BYTE_AXIS_TARGET_INTERVALS = 5;
+
+/**
+ * Rounds a raw tick step up to 1, 2, 2.5 or 5 times a power of ten,
+ * the steps ECharts itself picks for a value axis.
+ */
+function niceStep(raw: number): number {
+    const base = 10 ** Math.floor(Math.log10(raw));
+    const fraction = raw / base;
+    let nice = 10;
+    if (fraction <= 1) {nice = 1;}
+    else if (fraction <= 2) {nice = 2;}
+    else if (fraction <= 2.5) {nice = 2.5;}
+    else if (fraction <= 5) {nice = 5;}
+    return nice * base;
+}
+
+/**
+ * Chooses a byte axis range and tick interval that are round in
+ * 1024-based units. ECharts picks round decimal ticks (5,000,000,000),
+ * which in gigabytes are 4.6566... GB; stepping in whole fractions of
+ * the axis's largest byte unit gives ticks such as 0.5 GB and 1 GB
+ * instead. `low` must be below `high`.
+ */
+function byteAxisRange(
+    low: number,
+    high: number,
+): { min: number; max: number; interval: number; unitIndex: number } {
+    const unitIndex = byteUnitIndex(Math.max(Math.abs(low), Math.abs(high)));
+    const unit = BYTE_BASE ** unitIndex;
+    const interval = niceStep(
+        (high - low) / unit / BYTE_AXIS_TARGET_INTERVALS,
+    ) * unit;
+    return {
+        min: Math.floor(low / interval) * interval,
+        max: Math.ceil(high / interval) * interval,
+        interval,
+        unitIndex,
+    };
+}
+
 interface TooltipParam {
     axisValue: string;
     marker: string;
     seriesName: string;
     value: number | null | undefined;
+    /** Index of the series in the chart's options. */
+    seriesIndex?: number;
     /**
      * The raw data item. A carried-forward point is an object rather
      * than a bare number, so the tooltip can say the value was not
@@ -248,7 +350,16 @@ function isFiniteNumber(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value);
 }
 
-export function buildTooltip(show: boolean): object {
+/**
+ * Builds the axis tooltip. Each value is formatted in `valueUnit`, or,
+ * for a chart whose series measure different things, in the unit
+ * `seriesUnits` gives for that series' index.
+ */
+export function buildTooltip(
+    show: boolean,
+    valueUnit?: ChartValueUnit,
+    seriesUnits?: (ChartValueUnit | undefined)[],
+): object {
     return {
         show,
         trigger: 'axis',
@@ -268,7 +379,10 @@ export function buildTooltip(show: boolean): object {
                 } else if (typeof p.value === 'number') {
                     // NaN and +/-Infinity carry no reading either.
                     val = isFiniteNumber(p.value)
-                        ? formatTooltipValue(p.value)
+                        ? formatTooltipValue(
+                            p.value,
+                            seriesUnits?.[p.seriesIndex ?? -1] ?? valueUnit,
+                        )
                         : NO_VALUE_LABEL;
                 } else {
                     val = String(p.value);
@@ -489,22 +603,42 @@ export function buildLabelAxis(
  * series flat at +100 and another at -100) is bounded by both the
  * positive and negative totals, preserving its true ~200-unit span
  * instead of collapsing to a tiny window around a netted zero.
+ *
+ * A `valueUnit` of 'bytes' or 'bytesPerSecond' labels ticks in
+ * 1024-based byte units (KB, MB, GB) rather than K, M and B, and, when
+ * there is data, sets the axis `min`, `max` and `interval` so the
+ * ticks fall on round values in one of those units, which every tick
+ * label then uses.
+ *
+ * The returned axis always carries `min` and `max` keys, and a byte
+ * axis an `interval` key, left undefined when not fixed. ECharts merges
+ * each update into the previous option, so an absent key would keep a
+ * range fixed by an earlier update, for example before a series was
+ * hidden from the legend; an explicit undefined returns it to automatic.
  */
 export function buildYAxis(
     seriesData?: (number | null)[][],
     stacked?: boolean,
     zeroAnchored?: boolean,
+    valueUnit?: ChartValueUnit,
 ): object {
+    // The byte unit the axis range is chosen in, once there is one.
+    let byteIndex: number | undefined;
     const axis: {
         type: string;
         axisLabel: { formatter: (value: number) => string };
-        min?: number;
-        max?: number;
+        min: number | undefined;
+        max: number | undefined;
+        interval?: number;
     } = {
         type: 'value',
         axisLabel: {
-            formatter: formatAxisValue,
+            formatter: (value: number) =>
+                formatAxisValue(value, valueUnit, byteIndex),
         },
+        min: undefined,
+        max: undefined,
+        ...(isByteUnit(valueUnit) ? { interval: undefined } : {}),
     };
 
     let min = Infinity;
@@ -587,6 +721,22 @@ export function buildYAxis(
             axis.min = flat - padding;
             axis.max = flat + padding;
         }
+    }
+
+    if (hasValue && isByteUnit(valueUnit)) {
+        // The range ECharts would choose: the padded window for a flat
+        // series, otherwise the data extended to zero, since the axis
+        // is not in `scale` mode and so always includes the baseline.
+        // Either way the window is never empty: a flat series is
+        // padded above.
+        const range = byteAxisRange(
+            axis.min ?? Math.min(0, min),
+            axis.max ?? Math.max(0, max),
+        );
+        axis.min = range.min;
+        axis.max = range.max;
+        axis.interval = range.interval;
+        byteIndex = range.unitIndex;
     }
 
     return axis;

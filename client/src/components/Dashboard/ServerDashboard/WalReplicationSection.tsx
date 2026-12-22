@@ -42,6 +42,10 @@ const CHART_BUCKETS = 150;
 /** Chart height in pixels */
 const CHART_HEIGHT = 250;
 
+/** Series names on the WAL Activity chart. */
+const WAL_BYTES_SERIES = 'WAL Bytes/s';
+const WAL_RECORDS_SERIES = 'WAL Records/s';
+
 /**
  * Determine replication lag status.
  */
@@ -221,15 +225,27 @@ const WalReplicationSection: React.FC<ServerSectionProps> = ({
     }, [timedPoints, requestedPoints]);
 
     // Build chart datasets
-    const walChartData = useMemo(
-        () => buildChartData(
+    // Bytes and records per second differ in unit and in scale by
+    // orders of magnitude, so each series is tagged with its unit and
+    // the chart gives each its own value axis.
+    const walChartData = useMemo(() => {
+        const chartData = buildChartData(
             walChart.data,
             ['wal_bytes_per_sec', 'wal_records_per_sec'],
-            ['WAL Bytes/s', 'WAL Records/s'],
+            [WAL_BYTES_SERIES, WAL_RECORDS_SERIES],
             walChart.window,
-        ),
-        [walChart.data, walChart.window]
-    );
+        );
+        if (!chartData) { return chartData; }
+        return {
+            ...chartData,
+            series: chartData.series.map(s => ({
+                ...s,
+                valueUnit: s.name === WAL_BYTES_SERIES
+                    ? 'bytesPerSecond' as const
+                    : 'count' as const,
+            })),
+        };
+    }, [walChart.data, walChart.window]);
 
     const replLagChartData = useMemo(
         () => buildReplicationLagChartData(

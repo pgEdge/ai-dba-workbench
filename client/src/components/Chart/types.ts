@@ -26,12 +26,29 @@ export interface ChartDataSeries {
      * Omit it for data that has no such notion.
      */
     filled?: boolean[];
+    /**
+     * What this series measures, overriding the chart's `valueUnit`. A
+     * line chart whose series carry different units draws one value
+     * axis per unit (the first on the left, the second on the right)
+     * and formats each series' tooltip value in its own unit. Bar
+     * charts ignore it.
+     */
+    valueUnit?: ChartValueUnit;
 }
 
 export interface ChartData {
     categories?: string[];
     series: ChartDataSeries[];
 }
+
+/**
+ * What the values of a line or bar chart measure, which decides how the
+ * value axis ticks and the tooltip are labelled. 'count' (the default)
+ * abbreviates in powers of 1000 (K, M, B). 'bytes' and 'bytesPerSecond'
+ * use the same 1024-based units as `formatBytes` (KB, MB, GB, TB), so a
+ * chart agrees with the KPI tile beside it; the rate also carries '/s'.
+ */
+export type ChartValueUnit = 'count' | 'bytes' | 'bytesPerSecond';
 
 export interface ChartAnalysisContext {
     metricDescription: string;
@@ -69,12 +86,14 @@ export interface LineChartProps extends BaseChartProps {
     stacked?: boolean;
     smooth?: boolean;
     areaFill?: boolean;
+    valueUnit?: ChartValueUnit;
 }
 
 export interface BarChartProps extends BaseChartProps {
     type: 'bar';
     stacked?: boolean;
     horizontal?: boolean;
+    valueUnit?: ChartValueUnit;
 }
 
 export interface PieChartProps extends BaseChartProps {

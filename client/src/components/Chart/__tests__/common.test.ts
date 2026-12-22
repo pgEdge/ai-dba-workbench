@@ -484,16 +484,16 @@ describe('buildYAxis range padding', () => {
 
     it('omits min/max when no series data is supplied', () => {
         const yAxis = buildYAxis() as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('omits min/max when every point is non-finite', () => {
         const yAxis = buildYAxis([
             [NaN, Infinity, -Infinity],
         ]) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('leaves auto-scaling intact for a varied series', () => {
@@ -501,8 +501,8 @@ describe('buildYAxis range padding', () => {
             [10, 20, 30],
             [15, 25],
         ]) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('pads a proportional range around a flat non-zero series', () => {
@@ -616,8 +616,8 @@ describe('buildYAxis stacked range padding', () => {
             ],
             true,
         ) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('sums only available indices for ragged stacked series', () => {
@@ -656,8 +656,8 @@ describe('buildYAxis stacked range padding', () => {
             ],
             true,
         ) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('preserves the real span for a flat mixed-sign stacked chart', () => {
@@ -677,8 +677,8 @@ describe('buildYAxis stacked range padding', () => {
             ],
             true,
         ) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('leaves auto-scaling intact for varying mixed-sign stacks', () => {
@@ -692,8 +692,8 @@ describe('buildYAxis stacked range padding', () => {
             ],
             true,
         ) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('pads a baseline-inclusive range down to the negative total for an all-negative stack', () => {
@@ -798,8 +798,8 @@ describe('buildYAxis zero-anchored range padding', () => {
             false,
             true,
         ) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 });
 
@@ -975,8 +975,8 @@ describe('buildYAxis null handling', () => {
 
     it('omits min/max when every point is null', () => {
         const yAxis = buildYAxis([[null, null]]) as unknown as YAxisOpts;
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('skips null points when totalling a stacked series', () => {
@@ -986,8 +986,8 @@ describe('buildYAxis null handling', () => {
         ], true, true) as unknown as YAxisOpts;
         // Index 1 has no finite value and is skipped; index 0 totals 10
         // and index 2 totals 20, so the range is left to auto-scale.
-        expect(yAxis).not.toHaveProperty('min');
-        expect(yAxis).not.toHaveProperty('max');
+        expect(yAxis).toHaveProperty('min', undefined);
+        expect(yAxis).toHaveProperty('max', undefined);
     });
 
     it('pads a flat stacked total when nulls interleave', () => {
@@ -1098,5 +1098,177 @@ describe('buildTooltip with carried-forward points', () => {
         }]);
         expect(html).toContain('CPU: no data');
         expect(html).not.toContain('carried forward');
+    });
+});
+
+describe('byte-valued charts', () => {
+    interface YAxisOpts {
+        axisLabel: { formatter: (value: number) => string };
+        min?: number;
+        max?: number;
+        interval?: number;
+    }
+    interface TooltipOpts {
+        formatter: (params: unknown) => string;
+    }
+
+    const KB = 1024;
+    const MB = KB * 1024;
+    const GB = MB * 1024;
+
+    const tooltipLine = (
+        unit: 'bytes' | 'bytesPerSecond' | undefined,
+        value: number | null,
+    ): string => (buildTooltip(true, unit) as TooltipOpts).formatter([{
+        axisValue: 'pg-1',
+        marker: '',
+        seriesName: 'Used',
+        value,
+    }]);
+
+    it('labels byte ticks in 1024-based units, not K/M/B', () => {
+        const axis = buildYAxis(undefined, false, false, 'bytes') as unknown as YAxisOpts;
+        const format = axis.axisLabel.formatter;
+        expect(format(0)).toBe('0 B');
+        expect(format(1023)).toBe('1023 B');
+        expect(format(KB)).toBe('1 KB');
+        expect(format(512 * MB)).toBe('512 MB');
+        expect(format(1.5 * GB)).toBe('1.5 GB');
+        expect(format(-2 * MB)).toBe('-2 MB');
+        expect(format(3 * GB * KB)).toBe('3 TB');
+        // Beyond the largest unit the value grows rather than the unit.
+        expect(format(2048 * GB * KB * KB)).toBe('2048 PB');
+    });
+
+    it('labels byte-rate ticks with a per-second suffix', () => {
+        const axis = buildYAxis(undefined, false, false, 'bytesPerSecond') as unknown as YAxisOpts;
+        expect(axis.axisLabel.formatter(2.5 * MB)).toBe('2.5 MB/s');
+        expect(axis.axisLabel.formatter(0)).toBe('0 B/s');
+    });
+
+    it('keeps K/M/B abbreviations for count charts', () => {
+        const axis = buildYAxis(undefined, false, false, 'count') as unknown as YAxisOpts;
+        expect(axis.axisLabel.formatter(30_820_000_000)).toBe('30.82B');
+    });
+
+    it('formats byte tooltips exactly as the KPI tiles do', () => {
+        // 23 GiB is what the tile shows as "23.0 GB".
+        expect(tooltipLine('bytes', 23 * GB)).toContain('Used: 23.0 GB');
+        expect(tooltipLine('bytes', 0)).toContain('Used: 0 B');
+        expect(tooltipLine('bytesPerSecond', 1.5 * MB))
+            .toContain('Used: 1.5 MB/s');
+        expect(tooltipLine('bytes', null)).toContain('Used: no data');
+        // formatBytes rounds these to "0 B"; a nonzero rate must not.
+        expect(tooltipLine('bytesPerSecond', 0.4)).toContain('Used: 0.4 B/s');
+        expect(tooltipLine('bytesPerSecond', -0.0123))
+            .toContain('Used: -0.0123 B/s');
+        expect(tooltipLine('bytesPerSecond', 512.37))
+            .toContain('Used: 512 B/s');
+        expect(tooltipLine(undefined, 30_820_000_000))
+            .toContain('Used: 30.82B');
+        // Without a series index the chart-level unit applies.
+        const tooltip = buildTooltip(true, 'bytes', ['count']) as TooltipOpts;
+        expect(tooltip.formatter([{
+            axisValue: 'pg-1', marker: '', seriesName: 'Used', value: 1024,
+        }])).toContain('Used: 1.0 KB');
+    });
+
+    it('sets no fixed range on a byte axis without data', () => {
+        const axis = buildYAxis([[null]], false, false, 'bytes') as unknown as YAxisOpts;
+        expect(axis.min).toBeUndefined();
+        expect(axis.max).toBeUndefined();
+        expect(axis.interval).toBeUndefined();
+    });
+
+    it('sets no fixed range on a count axis', () => {
+        const axis = buildYAxis([[0, 30_820_000_000]]) as unknown as YAxisOpts;
+        expect(axis.interval).toBeUndefined();
+        expect(axis.max).toBeUndefined();
+    });
+
+    it.each([
+        // [series, expected interval, expected max]
+        [[0, 5 * MB], 1 * MB, 5 * MB],
+        [[0, 1 * GB], 0.2 * GB, 1 * GB],
+        [[0, 1.1 * GB], 0.25 * GB, 1.25 * GB],
+        [[0, 2 * GB], 0.5 * GB, 2 * GB],
+        [[0, 3 * GB], 1 * GB, 3 * GB],
+        [[0, 28.7 * GB], 10 * GB, 30 * GB],
+    ])('steps a byte axis over %j by round byte units', (data, interval, max) => {
+        const axis = buildYAxis([data], false, true, 'bytes') as unknown as YAxisOpts;
+        expect(axis.min).toBe(0);
+        expect(axis.interval).toBeCloseTo(interval, 0);
+        expect(axis.max).toBeCloseTo(max, 0);
+    });
+
+    it('produces round tick labels across the byte axis range', () => {
+        const axis = buildYAxis(
+            [[4 * GB, 30.82e9]], false, true, 'bytes',
+        ) as unknown as YAxisOpts;
+        const { min = NaN, max = NaN, interval = NaN } = axis;
+        const labels: string[] = [];
+        for (let tick = min; tick <= max + interval / 2; tick += interval) {
+            labels.push(axis.axisLabel.formatter(tick));
+        }
+        expect(labels).toEqual(['0 GB', '10 GB', '20 GB', '30 GB']);
+    });
+
+    it.each([
+        // [series, zero-anchored, expected tick labels]
+        [[0, GB], true,
+            ['0 GB', '0.2 GB', '0.4 GB', '0.6 GB', '0.8 GB', '1 GB']],
+        [[0, 1023 * MB], true,
+            ['0 MB', '250 MB', '500 MB', '750 MB', '1000 MB', '1250 MB']],
+        [[GB, GB], false,
+            ['0.9 GB', '0.95 GB', '1 GB', '1.05 GB', '1.1 GB']],
+    ])('labels every tick of a byte axis over %j in one unit', (
+        data, zeroAnchored, expected,
+    ) => {
+        const axis = buildYAxis(
+            [data], false, zeroAnchored, 'bytes',
+        ) as unknown as YAxisOpts;
+        const { min = NaN, max = NaN, interval = NaN } = axis;
+        const count = Math.round((max - min) / interval);
+        const labels = Array.from(
+            { length: count + 1 },
+            (_, i) => axis.axisLabel.formatter(min + i * interval),
+        );
+        expect(labels).toEqual(expected);
+    });
+
+    it('extends a byte axis down to cover negative values', () => {
+        const axis = buildYAxis(
+            [[-3 * MB, 2 * MB]], false, false, 'bytes',
+        ) as unknown as YAxisOpts;
+        expect(axis.min).toBe(-3 * MB);
+        expect(axis.max).toBe(2 * MB);
+        expect(axis.interval).toBe(MB);
+    });
+
+    it('rounds the padded window of a flat byte series', () => {
+        // A flat plain line pads to [90, 110] bytes.
+        const flat = buildYAxis(
+            [[100, 100]], false, false, 'bytes',
+        ) as unknown as YAxisOpts;
+        expect(flat.min).toBe(90);
+        expect(flat.max).toBe(110);
+        expect(flat.interval).toBe(5);
+
+        // A flat zero-anchored GiB pads to [0, 1.1 GiB].
+        const anchored = buildYAxis(
+            [[GB, GB]], false, true, 'bytes',
+        ) as unknown as YAxisOpts;
+        expect(anchored.min).toBe(0);
+        expect(anchored.max).toBe(1.25 * GB);
+        expect(anchored.interval).toBe(0.25 * GB);
+    });
+
+    it('ranges a stacked byte axis over the stack total', () => {
+        const axis = buildYAxis(
+            [[1 * GB, 1 * GB], [1 * GB, 2 * GB]], true, true, 'bytes',
+        ) as unknown as YAxisOpts;
+        expect(axis.min).toBe(0);
+        expect(axis.max).toBe(3 * GB);
+        expect(axis.interval).toBe(GB);
     });
 });

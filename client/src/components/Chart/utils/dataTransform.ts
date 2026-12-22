@@ -23,6 +23,7 @@ export const normalizeChartData = (data: ChartData): ChartData => {
         name: s.name || 'Unnamed',
         data: Array.isArray(s.data) ? s.data : [],
         ...(Array.isArray(s.filled) ? { filled: s.filled } : {}),
+        ...(s.valueUnit ? { valueUnit: s.valueUnit } : {}),
     }));
 
     return {

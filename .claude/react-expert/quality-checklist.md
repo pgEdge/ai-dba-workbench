@@ -261,6 +261,26 @@ The rules for new or modified charts are as follows:
   with a hand-written 'B' suffix. `KPI_VALUE_SX` wraps a value that
   is still too long rather than letting it overflow the tile.
 
+- Give a line or bar `Chart` whose series are all byte counts
+  `valueUnit="bytes"`, or `valueUnit="bytesPerSecond"` for byte rates,
+  so its axis ticks and tooltip use the same 1024-based units as
+  `formatBytes` and agree with the tile; without it the chart
+  abbreviates in powers of 1000 (K, M, B), and 'B' then reads as
+  bytes. A line chart that mixes units sets `valueUnit` on each
+  series instead (WAL Activity tags bytes/s as 'bytesPerSecond' and
+  records/s as 'count'): the line builder then draws one value axis
+  per unit and formats each tooltip value in its series' unit, gives
+  each unit its own stack key. Bar charts take only the chart-level
+  unit. A byte axis fixes `min`, `max` and `interval` from the series
+  the legend still shows (`Chart` tracks legend events and passes
+  `hiddenSeries` to the builders), labels every tick in one unit, and
+  `buildYAxis` emits those keys as undefined when unset so a merged
+  update clears a stale range. `Chart` remounts the ECharts instance
+  only when its value axes (the chart's unit, or a line chart's
+  ordered set of units) change; otherwise it merges, replacing the
+  series list by id (`replaceMerge: ['series']`), so a series that
+  leaves is dropped and the legend selection survives.
+
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,
   rendered in `color="error"` in place of `emptyMessage` whenever it

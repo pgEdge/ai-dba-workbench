@@ -10,7 +10,7 @@
 
 import type { EChartsOption } from 'echarts';
 
-import type { ChartData } from '../types';
+import type { ChartData, ChartValueUnit } from '../types';
 import {
     buildTooltip,
     buildLegend,
@@ -32,6 +32,9 @@ export function buildBarOptions(
         enableZoom?: boolean;
         showLegend?: boolean;
         showTooltip?: boolean;
+        valueUnit?: ChartValueUnit;
+        /** Names of series hidden from the legend. */
+        hiddenSeries?: readonly string[];
     }
 ): EChartsOption {
     const series = data.series.map((s) => ({
@@ -50,15 +53,22 @@ export function buildBarOptions(
         ? buildXAxis(data.categories)
         : buildLabelAxis(data.categories, options.horizontal);
     // Bars always grow from the zero baseline, so the value axis is
-    // zero-anchored regardless of whether the series are stacked.
+    // zero-anchored regardless of whether the series are stacked. It
+    // ranges over the series still shown, so it rescales as series are
+    // hidden from the legend.
+    const hidden = new Set(options.hiddenSeries);
     const valueAxis = buildYAxis(
-        data.series.map((s) => s.data),
+        data.series.filter((s) => !hidden.has(s.name)).map((s) => s.data),
         options.stacked,
         true,
+        options.valueUnit,
     );
 
     return {
-        tooltip: buildTooltip(options.showTooltip ?? true),
+        tooltip: buildTooltip(
+            options.showTooltip ?? true,
+            options.valueUnit,
+        ),
         legend: buildLegend(options.showLegend ?? true),
         grid: timeCategories ? buildGrid() : buildLabelGrid(),
         xAxis: options.horizontal ? valueAxis : categoryAxis,

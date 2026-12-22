@@ -9,7 +9,7 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThemeProvider, createTheme, type PaletteOptions } from '@mui/material/styles';
 import { Chart } from '../Chart';
@@ -26,19 +26,22 @@ import type { ChartData } from '../types';
  * something was.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const captured = vi.hoisted(() => ({ option: null as any, events: null as any, instance: null as any }));
+const captured = vi.hoisted(() => ({ option: null as any, events: null as any, replaceMerge: null as any, instance: null as any, mounts: 0 }));
 
 vi.mock('echarts-for-react/lib/core', () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    default: vi.fn(({ style, onChartReady, option, onEvents }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown }) => {
+    default: vi.fn(({ style, onChartReady, option, onEvents, replaceMerge }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown; replaceMerge?: unknown }) => {
         captured.option = option;
         captured.events = onEvents;
+        captured.replaceMerge = replaceMerge;
+        React.useEffect(() => { captured.mounts += 1; }, []);
         if (onChartReady) {
             setTimeout(() => {
                 captured.instance = {
                     getDataURL: vi.fn(() => 'data:image/png;base64,test'),
                     dispatchAction: vi.fn(),
                     dispose: vi.fn(),
+                    isDisposed: vi.fn(() => false),
                 };
                 onChartReady(captured.instance);
             }, 0);
@@ -226,6 +229,223 @@ describe('Chart option plumbing', () => {
         captured.events = null;
     });
 
+    it('passes the value unit to line and bar charts', () => {
+        const scaled = (scale: number): ChartData => ({
+            categories: ['a', 'b'],
+            series: [{ name: 'S', data: [0, 2 * scale] }],
+        });
+        renderChart({ type: 'line', valueUnit: 'bytes', data: scaled(1024 ** 3) });
+        expect(captured.option.yAxis.axisLabel.formatter(1024 ** 3))
+            .toBe('1 GB');
+
+        renderChart({
+            type: 'bar',
+            valueUnit: 'bytesPerSecond',
+            data: scaled(1024 ** 2),
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        } as any);
+        expect(captured.option.yAxis.axisLabel.formatter(1024 ** 2))
+            .toBe('1 MB/s');
+    });
+
+    it('rescales a byte axis to the series left shown in the legend', () => {
+        const GB = 1024 ** 3;
+        renderChart({
+            valueUnit: 'bytes',
+            data: {
+                categories: ['a', 'b'],
+                series: [
+                    { name: 'Total', data: [80 * GB, 80 * GB] },
+                    { name: 'Used', data: [8 * GB, 10 * GB] },
+                ],
+            },
+        });
+        const mounted = captured.mounts;
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+
+        act(() => {
+            captured.events.legendselectchanged({
+                selected: { Total: false, Used: true },
+            });
+        });
+        expect(captured.option.yAxis.max).toBe(10 * GB);
+        expect(captured.option.yAxis.axisLabel.formatter(2 * GB))
+            .toBe('2 GB');
+
+        // Repeating the selection changes nothing.
+        const option = captured.option;
+        act(() => {
+            captured.events.legendselectall({
+                selected: { Total: false, Used: true },
+            });
+        });
+        expect(captured.option).toBe(option);
+
+        // An event without a selection shows every series again.
+        act(() => { captured.events.legendinverseselect({}); });
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+        expect(captured.mounts).toBe(mounted);
+    });
+
+    it('forgets the legend selection when the chart remounts', () => {
+        const GB = 1024 ** 3;
+        const wrap = (valueUnit: 'bytes' | 'bytesPerSecond') =>
+            React.createElement(
+                ThemeProvider,
+                { theme },
+                React.createElement(Chart, {
+                    type: 'line',
+                    valueUnit,
+                    data: {
+                        categories: ['a', 'b'],
+                        series: [
+                            { name: 'Total', data: [80 * GB, 80 * GB] },
+                            { name: 'Used', data: [8 * GB, 10 * GB] },
+                        ],
+                    },
+                }),
+            );
+        const { rerender } = render(wrap('bytes'));
+        act(() => {
+            captured.events.legendselectchanged({
+                selected: { Total: false },
+            });
+        });
+        expect(captured.option.yAxis.max).toBe(10 * GB);
+
+        // The remounted chart shows every series, so its axis must too.
+        rerender(wrap('bytesPerSecond'));
+        expect(captured.option.yAxis.max).toBe(80 * GB);
+    });
+
+    it('updates series in place by id, dropping any that leave', () => {
+        const wrap = (names: string[]) => React.createElement(
+            ThemeProvider,
+            { theme },
+            React.createElement(Chart, {
+                type: 'line',
+                data: {
+                    categories: ['a'],
+                    series: names.map((name) => ({ name, data: [1] })),
+                },
+            }),
+        );
+        const { rerender } = render(wrap(['Primary', 'Standby', 'Standby']));
+        const mounted = captured.mounts;
+        expect(captured.replaceMerge).toEqual(['series']);
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['Primary', 'Standby', 'Standby\u00001']);
+
+        // A standby leaving neither remounts the chart (which would
+        // reset the legend) nor leaves its series behind.
+        rerender(wrap(['Primary']));
+        expect(captured.mounts).toBe(mounted);
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['Primary']);
+    });
+
+    it('keeps caller series ids and names unnamed series by position', () => {
+        renderChart({
+            echartsOptions: {
+                series: [
+                    { type: 'line', data: [1] },
+                    { type: 'line', id: 'mine', name: 'Other', data: [2] },
+                ],
+            },
+        });
+        expect(captured.option.series.map((s: { id: string }) => s.id))
+            .toEqual(['series-0', 'mine']);
+
+        renderChart({
+            echartsOptions: { series: { type: 'line', data: [1] } },
+        });
+        // A series option that is not a list is left as the caller set it.
+        expect(Array.isArray(captured.option.series)).toBe(false);
+        expect(captured.option.series).not.toHaveProperty('id');
+    });
+
+    it('remounts the chart only when its value-axis units change', () => {
+        const mixed = (bytes: number): ChartData => ({
+            categories: ['a'],
+            series: [
+                { name: 'Bytes', data: [bytes], valueUnit: 'bytesPerSecond' },
+                { name: 'Records', data: [10], valueUnit: 'count' },
+            ],
+        });
+        const wrap = (data: ChartData) => React.createElement(
+            ThemeProvider,
+            { theme },
+            React.createElement(Chart, { type: 'line', data }),
+        );
+        const { rerender } = render(wrap(mixed(1024)));
+        const mounted = captured.mounts;
+        expect(captured.option.yAxis).toHaveLength(2);
+
+        // New values on the same axes merge into the mounted chart.
+        rerender(wrap(mixed(2048)));
+        expect(captured.mounts).toBe(mounted);
+
+        // Dropping to one unit starts afresh, so no second axis lingers.
+        rerender(wrap({
+            categories: ['a'],
+            series: [{ name: 'Records', data: [10], valueUnit: 'count' }],
+        }));
+        expect(captured.mounts).toBe(mounted + 1);
+        expect(Array.isArray(captured.option.yAxis)).toBe(false);
+    });
+
+    it('remounts a line chart whose series swap units', () => {
+        const wrap = (units: ['bytes' | 'count', 'bytes' | 'count']) =>
+            React.createElement(
+                ThemeProvider,
+                { theme },
+                React.createElement(Chart, {
+                    type: 'line',
+                    data: {
+                        categories: ['a'],
+                        series: [
+                            { name: 'A', data: [1], valueUnit: units[0] },
+                            { name: 'B', data: [2], valueUnit: units[1] },
+                        ],
+                    },
+                }),
+            );
+        const { rerender } = render(wrap(['bytes', 'count']));
+        const mounted = captured.mounts;
+        rerender(wrap(['count', 'bytes']));
+        expect(captured.mounts).toBe(mounted + 1);
+    });
+
+    it.each(['vertical', 'horizontal'] as const)(
+        'remounts a %s bar chart only when its value unit changes',
+        (orientation) => {
+            const wrap = (valueUnit: 'bytes' | 'count', scale: number) =>
+                React.createElement(
+                    ThemeProvider,
+                    { theme },
+                    React.createElement(Chart, {
+                        type: 'bar',
+                        horizontal: orientation === 'horizontal',
+                        valueUnit,
+                        data: {
+                            categories: ['a', 'b'],
+                            series: [{ name: 'S', data: [scale, 2 * scale] }],
+                        },
+                    }),
+                );
+            const { rerender } = render(wrap('bytes', 1024 ** 2));
+            const mounted = captured.mounts;
+            rerender(wrap('bytes', 2 * 1024 ** 2));
+            expect(captured.mounts).toBe(mounted);
+            rerender(wrap('count', 10));
+            expect(captured.mounts).toBe(mounted + 1);
+            const valueAxis = orientation === 'horizontal'
+                ? captured.option.xAxis
+                : captured.option.yAxis;
+            expect(valueAxis.interval).toBeUndefined();
+        },
+    );
+
     it('merges caller-supplied options over the built ones', () => {
         const formatter = (v: number) => `${v} s`;
         renderChart({
@@ -274,9 +494,13 @@ describe('Chart option plumbing', () => {
         expect(captured.events.click).toBe(onChartClick);
     });
 
-    it('passes no events when no click handler is given', () => {
+    it('binds only the legend events when no click handler is given', () => {
         renderChart();
-        expect(captured.events).toEqual({});
+        expect(Object.keys(captured.events).sort()).toEqual([
+            'legendinverseselect',
+            'legendselectall',
+            'legendselectchanged',
+        ]);
     });
 });
 
@@ -317,6 +541,28 @@ describe('Chart toolbar actions', () => {
             .mockImplementation(() => {});
         renderChart({ showToolbar: true, enableExport: true });
         fireEvent.click(screen.getByLabelText('Export as PNG'));
+        expect(click).not.toHaveBeenCalled();
+        click.mockRestore();
+    });
+
+    it('ignores a disposed instance on export and scroll', async () => {
+        const click = vi.spyOn(HTMLAnchorElement.prototype, 'click')
+            .mockImplementation(() => {});
+        renderChart({ showToolbar: true, enableExport: true });
+        await waitFor(() => {
+            expect(captured.instance).not.toBeNull();
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const instance = captured.instance;
+        // A remount disposes the old instance before the new one is
+        // ready, leaving the ref briefly pointing at it.
+        instance.isDisposed.mockReturnValue(true);
+
+        fireEvent.click(screen.getByLabelText('Export as PNG'));
+        fireEvent.scroll(document);
+
+        expect(instance.getDataURL).not.toHaveBeenCalled();
+        expect(instance.dispatchAction).not.toHaveBeenCalled();
         expect(click).not.toHaveBeenCalled();
         click.mockRestore();
     });

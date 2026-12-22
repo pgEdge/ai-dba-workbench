@@ -46,15 +46,17 @@ vi.mock('../../../../contexts/useAICapabilities', () => ({
 // series names and the analysis description are exposed as attributes
 // so the tests can assert on what the section actually charts.
 vi.mock('../../../Chart', () => ({
-    Chart: ({ title, data, analysisContext }: {
+    Chart: ({ title, data, analysisContext, valueUnit }: {
         title: string;
         data: { series: { name: string }[] };
         analysisContext?: { metricDescription: string };
+        valueUnit?: string;
     }) => (
         <div
             data-testid="chart"
             data-series={data.series.map(s => s.name).join('|')}
             data-description={analysisContext?.metricDescription ?? ''}
+            data-value-unit={valueUnit ?? ''}
         >
             {title}
         </div>
@@ -686,6 +688,45 @@ describe('SystemResourcesSection', () => {
             expect(screen.queryByText(TILE_SECONDARY_TEXT))
                 .not.toBeInTheDocument();
             expect(screen.queryByText(CAPTION_TEXT)).not.toBeInTheDocument();
+        });
+    });
+
+    describe('chart value units', () => {
+        it('labels the memory and network charts in byte units', async () => {
+            // Every requested metric gets a series, so every chart draws.
+            mockUseMetrics.mockImplementation((params) => ({
+                data: (params?.metrics ?? []).map((metric: string) => ({
+                    name: metric,
+                    metric,
+                    data: [
+                        { time: T0, value: 2e9 },
+                        { time: T1, value: 3e9 },
+                    ],
+                })) as MetricSeries[],
+                window: null,
+                loading: false,
+                error: null,
+                refetch: vi.fn(),
+            }));
+
+            render(
+                <SystemResourcesSection
+                    connectionId={1}
+                    connectionName="Test Server"
+                />,
+            );
+
+            const unitOf = (title: string): string | null | undefined =>
+                screen.getAllByTestId('chart')
+                    .find(el => el.textContent === title)
+                    ?.getAttribute('data-value-unit');
+
+            await waitFor(() => {
+                expect(unitOf('Memory Usage Over Time')).toBe('bytes');
+            });
+            expect(unitOf('Network I/O')).toBe('bytesPerSecond');
+            expect(unitOf('CPU Usage Over Time')).toBe('');
+            expect(unitOf('Load Average Over Time')).toBe('');
         });
     });
 

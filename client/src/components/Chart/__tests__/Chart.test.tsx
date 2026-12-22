@@ -40,6 +40,7 @@ vi.mock('echarts-for-react/lib/core', () => ({
                     getDataURL: vi.fn(() => 'data:image/png;base64,test'),
                     dispatchAction: vi.fn(),
                     dispose: vi.fn(),
+                    isDisposed: vi.fn(() => false),
                 };
                 onChartReady(captured.instance);
             }, 0);
@@ -411,6 +412,28 @@ describe('Chart toolbar actions', () => {
             .mockImplementation(() => {});
         renderChart({ showToolbar: true, enableExport: true });
         fireEvent.click(screen.getByLabelText('Export as PNG'));
+        expect(click).not.toHaveBeenCalled();
+        click.mockRestore();
+    });
+
+    it('ignores a disposed instance on export and scroll', async () => {
+        const click = vi.spyOn(HTMLAnchorElement.prototype, 'click')
+            .mockImplementation(() => {});
+        renderChart({ showToolbar: true, enableExport: true });
+        await waitFor(() => {
+            expect(captured.instance).not.toBeNull();
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const instance = captured.instance;
+        // A remount disposes the old instance before the new one is
+        // ready, leaving the ref briefly pointing at it.
+        instance.isDisposed.mockReturnValue(true);
+
+        fireEvent.click(screen.getByLabelText('Export as PNG'));
+        fireEvent.scroll(document);
+
+        expect(instance.getDataURL).not.toHaveBeenCalled();
+        expect(instance.dispatchAction).not.toHaveBeenCalled();
         expect(click).not.toHaveBeenCalled();
         click.mockRestore();
     });

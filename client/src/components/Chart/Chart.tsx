@@ -73,6 +73,15 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
     return result;
 }
 
+/**
+ * The chart instance, or null once it has been disposed. A remount (see
+ * the value-unit key in Chart) disposes the old instance before the new
+ * one is ready, so the ref can briefly hold a disposed instance.
+ */
+function liveChart(chart: EChartsType | null): EChartsType | null {
+    return chart && !chart.isDisposed() ? chart : null;
+}
+
 export function Chart(props: ChartProps) {
     const {
         data,
@@ -301,7 +310,7 @@ export function Chart(props: ChartProps) {
      */
     useEffect(() => {
         const hideTooltip = () => {
-            chartRef.current?.dispatchAction({ type: 'hideTip' });
+            liveChart(chartRef.current)?.dispatchAction({ type: 'hideTip' });
         };
         document.addEventListener('scroll', hideTooltip, {
             capture: true,
@@ -323,8 +332,9 @@ export function Chart(props: ChartProps) {
     );
 
     const handleExport = useCallback(() => {
-        if (chartRef.current) {
-            exportChartAsPng(chartRef.current, exportFilename);
+        const chart = liveChart(chartRef.current);
+        if (chart) {
+            exportChartAsPng(chart, exportFilename);
         }
     }, [exportFilename]);
 

@@ -10,6 +10,13 @@ project adheres to
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-22
+
+This release is the general-availability release of the 2.0 line of
+the pgEdge AI DBA Workbench, graduating it from beta. The notes for
+2.0.0-beta2 and 2.0.0-beta1 describe what is new since 1.0.0; this
+release adds only the fixes below.
+
 ### Fixed
 
 - Label the value axis and tooltip of the Memory Usage, Disk Space,
@@ -44,13 +51,6 @@ project adheres to
   later, the collector takes the monitored instance's shared memory
   out of the page cache in new samples, unless the shared memory lives
   in huge pages; older samples are not corrected. (#997)
-
-## [2.0.0] - 2026-12-22
-
-This release is the general-availability release of the 2.0 line of
-the pgEdge AI DBA Workbench, graduating it from beta; it contains no
-changes since 2.0.0-beta2, whose notes, with those for 2.0.0-beta1,
-describe what is new since 1.0.0.
 
 ## [2.0.0-beta2] - 2026-12-17
 

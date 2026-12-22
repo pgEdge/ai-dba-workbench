@@ -1780,19 +1780,26 @@ var metricRegistry = withBaselineQueries(map[string]metricQueryConfig{
 		scan: scanBasic,
 	},
 
+	// system_stats reports used_memory on Linux as MemTotal - MemFree,
+	// which counts reclaimable page cache as used (issue #997), so the
+	// percentage is taken from the collector's available_memory estimate
+	// (free plus cache), falling back to used_memory where that is NULL.
+	// pkg/anomaly's historicalSQL for this metric uses the same rule.
 	"pg_sys_memory_info.used_percent": {
 		probeName: "pg_sys_memory_info",
 		latestSQL: `
 			SELECT connection_id,
 			       CASE
 			           WHEN total_memory > 0
-			           THEN (used_memory::float / total_memory) * 100
+			           THEN (COALESCE(total_memory - available_memory,
+			                          used_memory)::float / total_memory) * 100
 			           ELSE 0
 			       END as value,
 			       collected_at
 			FROM (
 			    SELECT DISTINCT ON (connection_id)
-			           connection_id, total_memory, used_memory, collected_at
+			           connection_id, total_memory, used_memory,
+			           available_memory, collected_at
 			    FROM metrics.pg_sys_memory_info
 			    WHERE collected_at > NOW() - INTERVAL '15 minutes'
 			    ORDER BY connection_id, collected_at DESC

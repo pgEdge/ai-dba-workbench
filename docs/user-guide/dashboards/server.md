@@ -122,7 +122,11 @@ The pane includes the following tiles:
 
 - The `CPU USAGE` tile shows the processor utilization as a percentage.
 - The `MEMORY USAGE` tile shows the memory utilization as a percentage, with an
-  estimated available memory figure beneath the percentage.
+  estimated available memory figure beneath the percentage. The percentage
+  counts only memory that is not available, so reclaimable page cache does not
+  count as used; where the estimate is missing, the tile falls back to the used
+  memory that `system_stats` reports, which includes page cache on Linux. The
+  tile's sparkline follows the same rule.
 - The `DISK USAGE` tile shows the utilization of one filesystem as a
   percentage, and names the filesystem's mount point in its label.
 - The `LOAD AVERAGE` tile shows the system load average.
@@ -142,7 +146,10 @@ The pane also displays the following time-series charts and graphs:
 - The `CPU Usage Over Time` chart tracks processor utilization over the
   selected range.
 - The `Memory Usage Over Time` chart plots four series over the selected range:
-  used, free, cached, and `Available (est.)`.
+  used, free, cached, and `Available (est.)`. The used series is total memory
+  less `Available (est.)`, so reclaimable page cache does not count as used;
+  where the estimate is missing, the series shows the used memory that
+  `system_stats` reports.
 - The `Disk Space Over Time` chart tracks the consumption of the selected
   filesystem over the selected range; the chart title names the mount point.
 - The `Load Average Over Time` chart tracks the system load average over the

@@ -122,6 +122,10 @@ type CPUContext struct {
 type MemoryContext struct {
 	TotalBytes int64 `json:"total_bytes,omitempty"`
 	FreeBytes  int64 `json:"free_bytes,omitempty"`
+	// AvailableBytes is the collector's estimate of free plus page
+	// cache. FreeBytes excludes reclaimable cache, so on its own it
+	// makes a host with a warm cache look short of memory.
+	AvailableBytes *int64 `json:"available_bytes,omitempty"`
 }
 
 // DiskContext holds disk information for a single mount point
@@ -880,23 +884,27 @@ func (d *Datastore) GetConnectionContext(ctx context.Context, connectionID int) 
 	}
 
 	// Memory info
-	var totalMem, freeMem sql.NullInt64
+	var totalMem, freeMem, availMem sql.NullInt64
 	err = d.pool.QueryRow(ctx, `
-        SELECT total_memory, free_memory
+        SELECT total_memory, free_memory, available_memory
         FROM metrics.pg_sys_memory_info
         WHERE connection_id = $1
         ORDER BY collected_at DESC
         LIMIT 1
-    `, connectionID).Scan(&totalMem, &freeMem)
+    `, connectionID).Scan(&totalMem, &freeMem, &availMem)
 	if err == nil {
 		hasSysData = true
-		if totalMem.Valid || freeMem.Valid {
+		if totalMem.Valid || freeMem.Valid || availMem.Valid {
 			mem := &MemoryContext{}
 			if totalMem.Valid {
 				mem.TotalBytes = totalMem.Int64
 			}
 			if freeMem.Valid {
 				mem.FreeBytes = freeMem.Int64
+			}
+			if availMem.Valid {
+				avail := availMem.Int64
+				mem.AvailableBytes = &avail
 			}
 			sysCtx.Memory = mem
 		}

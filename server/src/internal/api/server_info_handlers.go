@@ -405,6 +405,11 @@ func (h *ServerInfoHandler) queryCPUInfo(
 }
 
 // queryMemoryInfo queries the latest memory information for the connection.
+//
+// The used figure is total memory minus the collector's available_memory
+// estimate (free plus cache), falling back to used_memory where that is
+// NULL: system_stats reports used_memory on Linux as MemTotal - MemFree,
+// which counts reclaimable page cache as used (issue #997).
 func (h *ServerInfoHandler) queryMemoryInfo(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -412,7 +417,9 @@ func (h *ServerInfoHandler) queryMemoryInfo(
 	sys *SystemInfo,
 ) {
 	err := pool.QueryRow(ctx, `
-        SELECT total_memory, used_memory, free_memory,
+        SELECT total_memory,
+               COALESCE(total_memory - available_memory, used_memory),
+               free_memory,
                swap_total, swap_used
         FROM metrics.pg_sys_memory_info
         WHERE connection_id = $1

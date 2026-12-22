@@ -31,6 +31,7 @@ import { Chart } from '../../Chart';
 import ChartPanel from '../ChartPanel';
 import { formatBytes, formatValue } from '../../../utils/formatters';
 import { useDiskMounts } from './diskMounts';
+import { withMemoryInUse } from './memoryUsage';
 import {
     type ServerSectionProps, extractSparklineData, extractLatestValue, hasNonZeroData,
 } from './types';
@@ -202,8 +203,10 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
         timeRange: timeRange.range,
         buckets: CHART_BUCKETS,
         aggregation: 'avg',
+        // total_memory is not charted: withMemoryInUse needs it to
+        // take the Used series as total less available.
         metrics: ['used_memory', 'free_memory', 'cache_total',
-            'available_memory'],
+            'available_memory', 'total_memory'],
     }), [connectionId, timeRange.range]);
 
     const diskChartParams = useMemo((): MetricQueryParams | null => (
@@ -277,8 +280,16 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
         return null;
     }, [cpuUser, cpuSystem, cpuIdle, hasSystemStats]);
 
-    const usedMemory = extractLatestValue(memoryKpi.data, 'used_memory');
-    const totalMemory = extractLatestValue(memoryKpi.data, 'total_memory');
+    // used_memory from system_stats counts page cache as used on Linux,
+    // so the tile, its sparkline and the chart all read the series
+    // withMemoryInUse derives: total less available where there is an
+    // estimate, the reported used_memory otherwise (issue #997). The
+    // alerter's pg_sys_memory_info.used_percent uses the same rule.
+    const memoryKpiData = useMemo(
+        () => withMemoryInUse(memoryKpi.data), [memoryKpi.data]
+    );
+    const usedMemory = extractLatestValue(memoryKpiData, 'used_memory');
+    const totalMemory = extractLatestValue(memoryKpiData, 'total_memory');
     const memoryUsagePercent = useMemo(() => {
         if (!hasSystemStats) { return null; }
         if (usedMemory !== null && totalMemory !== null && totalMemory > 0) {
@@ -292,7 +303,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
     // when system_stats is absent and when the estimate could not be
     // derived. Either way the tile shows no secondary line at all.
     const availableMemory = extractLatestValue(
-        memoryKpi.data, 'available_memory'
+        memoryKpiData, 'available_memory'
     );
     const memoryAvailableText = useMemo(() => {
         if (!hasSystemStats || availableMemory === null) { return undefined; }
@@ -337,7 +348,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
 
     const memoryChartData = useMemo(
         () => buildChartData(
-            memoryChart.data,
+            withMemoryInUse(memoryChart.data),
             ['used_memory', 'free_memory', 'cache_total', 'available_memory'],
             ['Used', 'Free', 'Cached', AVAILABLE_MEMORY_LABEL],
             memoryChart.window,
@@ -453,7 +464,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                         : getPercentageStatus(memoryUsagePercent)}
                     secondaryText={memoryAvailableText}
                     sparklineData={extractSparklineData(
-                        memoryKpi.data, 'used_memory'
+                        memoryKpiData, 'used_memory'
                     )}
                     analysisContext={{
                         metricDescription: 'Memory usage over time',
@@ -552,7 +563,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                                 showTooltip
                                 enableExport={false}
                                 analysisContext={{
-                                    metricDescription: 'Memory usage showing used, free, and cached memory, plus an estimated available figure derived as free plus cached rather than read from the kernel, which overstates availability when the page cache is dirty or non-reclaimable slab is large',
+                                    metricDescription: 'Memory usage showing used, free, and cached memory, plus an estimated available figure derived as free plus cached rather than read from the kernel, which overstates availability when the page cache is dirty or non-reclaimable slab is large. Used is total memory less that estimate, so reclaimable page cache does not count as used; where there is no estimate it is the used memory system_stats reports, which on Linux includes page cache',
                                     connectionId,
                                     connectionName,
                                     timeRange: timeRange.range,
@@ -564,7 +575,8 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                         <Typography variant="caption" sx={CHART_CAPTION_SX}>
                             Available (est.) is an estimate of free memory
                             plus reclaimable page cache rather than the
-                            kernel&apos;s own available-memory figure.
+                            kernel&apos;s own available-memory figure; Used
+                            is total memory less that estimate.
                         </Typography>
                     )}
                 </Box>

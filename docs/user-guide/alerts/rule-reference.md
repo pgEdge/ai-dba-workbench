@@ -561,6 +561,19 @@ This rule alerts when memory usage exceeds the threshold.
 High memory usage can lead to swap usage and performance
 degradation. Review memory allocation settings.
 
+The value is the percentage of host memory that is not
+available for new work: total memory less the collector's
+estimate of available memory (free memory plus page cache).
+Reclaimable page cache therefore does not count as used, so
+a host with a warm cache does not trigger the rule. Where
+the collector has no available-memory estimate, such as for
+samples taken before the estimate existed, the rule falls
+back to the used memory that the `system_stats` extension
+reports, which on Linux includes page cache. The estimate
+counts all page cache as available, so the value can
+understate pressure on a host with a large share of dirty
+pages.
+
 ### High System Load
 
 This rule alerts when the 15-minute load average exceeds

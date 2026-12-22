@@ -160,7 +160,7 @@ var metricSources = map[string]MetricSource{
 	"pg_sys_load_avg_info.load_avg_fifteen_minutes": {
 		Query: []QuerySource{q("pg_sys_load_avg_info", "load_avg_fifteen_minutes")}},
 	"pg_sys_memory_info.used_percent": {
-		Query: []QuerySource{q("pg_sys_memory_info", "used_memory", "total_memory")}},
+		Query: []QuerySource{q("pg_sys_memory_info", "available_memory", "used_memory", "total_memory")}},
 	"probe_available":       {From: "collector probe health"},
 	"probe_staleness_ratio": {From: "collector probe health"},
 	"spock_exception_log.recent_count": {

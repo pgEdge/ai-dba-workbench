@@ -86,7 +86,7 @@ The following table describes the fields in the
 | `cpu_logical` | integer | The number of logical processors. |
 | `cpu_clock_speed` | integer | The CPU clock speed in hertz. |
 | `memory_total_bytes` | integer | The total system memory in bytes. |
-| `memory_used_bytes` | integer | The used system memory in bytes. |
+| `memory_used_bytes` | integer | The system memory in use in bytes, excluding page cache where the collector has an estimate of available memory. |
 | `memory_free_bytes` | integer | The free system memory in bytes. |
 | `swap_total_bytes` | integer | The total swap space in bytes. |
 | `swap_used_bytes` | integer | The used swap space in bytes. |

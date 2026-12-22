@@ -745,6 +745,10 @@ var metricDefs = map[string]MetricDef{
 			ORDER BY m.connection_id, m.collected_at
 		`,
 	},
+	// Memory not available for new work: total minus the collector's
+	// available_memory estimate (free plus cache), falling back to
+	// used_memory where that is NULL, because system_stats counts page
+	// cache in used_memory on Linux (issue #997).
 	"pg_sys_memory_info.used_percent": {
 		ProbeName:      "pg_sys_memory_info",
 		HistoricalScan: HistoricalScanBasic,
@@ -752,7 +756,8 @@ var metricDefs = map[string]MetricDef{
 			SELECT m.connection_id, NULL::text as database_name,
 			       CASE
 			           WHEN m.total_memory > 0
-			           THEN (m.used_memory::float / m.total_memory) * 100
+			           THEN (COALESCE(m.total_memory - m.available_memory,
+			                          m.used_memory)::float / m.total_memory) * 100
 			           ELSE 0
 			       END as value,
 			       m.collected_at

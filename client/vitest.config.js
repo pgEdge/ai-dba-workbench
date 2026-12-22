@@ -41,7 +41,7 @@ export default defineConfig({
             // line today and is raised towards 90 as coverage grows.
             thresholds: {
                 lines: 95.0,
-                statements: 94.1,
+                statements: 94.2,
                 functions: 93.1,
                 branches: 86.1,
             },

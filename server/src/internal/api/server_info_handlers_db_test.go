@@ -198,6 +198,21 @@ func TestServerInfoQueries(t *testing.T) {
 	if len(sys.Disks) != 2 || sys.Disks[0].FilesystemType != "ext4" || sys.Disks[1].FilesystemType != "" {
 		t.Errorf("disks = %+v, want the latest sample's two mounts", sys.Disks)
 	}
+	// Without an available_memory estimate, used is used_memory.
+	if sys.MemoryUsedBytes == nil || *sys.MemoryUsedBytes != 600 {
+		t.Errorf("memory used = %v, want used_memory (600)", sys.MemoryUsedBytes)
+	}
+	// With one, used is total less available, so page cache that
+	// system_stats counts in used_memory on Linux is excluded (#997).
+	if _, err := pool.Exec(ctx, `UPDATE metrics.pg_sys_memory_info
+        SET available_memory = 900 WHERE connection_id = $1`, id); err != nil {
+		t.Fatalf("set available_memory: %v", err)
+	}
+	withAvail := &SystemInfo{}
+	h.queryMemoryInfo(ctx, pool, id, withAvail)
+	if withAvail.MemoryUsedBytes == nil || *withAvail.MemoryUsedBytes != 100 {
+		t.Errorf("memory used = %v, want total less available (100)", withAvail.MemoryUsedBytes)
+	}
 
 	pg := &PostgreSQLInfo{}
 	h.queryServerInfo(ctx, pool, id, pg)

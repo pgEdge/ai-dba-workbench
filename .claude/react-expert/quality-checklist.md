@@ -269,8 +269,10 @@ The rules for new or modified charts are as follows:
   bytes. A line chart that mixes units sets `valueUnit` on each
   series instead (WAL Activity tags bytes/s as 'bytesPerSecond' and
   records/s as 'count'): the line builder then draws one value axis
-  per unit and formats each tooltip value in its series' unit. Bar
-  charts take only the chart-level unit.
+  per unit and formats each tooltip value in its series' unit, gives
+  each unit its own stack key, and `Chart` remounts the ECharts
+  instance when that set of units changes, because a merged update
+  would keep stale axes. Bar charts take only the chart-level unit.
 
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,

@@ -35,7 +35,7 @@ import { useEChartsTheme } from './ChartThemeBridge';
 import { exportChartAsPng } from './utils/exportPng';
 import { getMarkerSymbol } from './utils/markers';
 import { normalizeChartData } from './utils/dataTransform';
-import { buildLineOptions } from './options/line';
+import { buildLineOptions, lineAxisUnits } from './options/line';
 import { buildBarOptions } from './options/bar';
 import { buildPieOptions } from './options/pie';
 import { ChartToolbar } from './ChartToolbar';
@@ -111,6 +111,20 @@ export function Chart(props: ChartProps) {
     const normalizedData = useMemo(
         () => normalizeChartData(activeData),
         [activeData]
+    );
+
+    /*
+     * ECharts merges each new option into the last, so a line chart
+     * whose set of value-axis units changes would keep the old axes and
+     * their byte ranges. Keying the chart on that set remounts it only
+     * when the set changes; ordinary data updates still merge.
+     */
+    const lineValueUnit = props.type === 'line' ? props.valueUnit : undefined;
+    const valueAxisKey = useMemo(
+        () => (props.type === 'line'
+            ? lineAxisUnits(normalizedData, lineValueUnit).join(',')
+            : props.type),
+        [props.type, normalizedData, lineValueUnit],
     );
 
     const baseOptions = useMemo(() => {
@@ -341,6 +355,7 @@ export function Chart(props: ChartProps) {
                     />
                 )}
                 <ReactEChartsCore
+                    key={valueAxisKey}
                     echarts={echarts}
                     option={mergedOptions}
                     theme="pgedge"

@@ -541,6 +541,21 @@ describe('per-series value units', () => {
         expect(result.yAxis.axisLabel.formatter(MB)).toBe('1 MB');
     });
 
+    it('stacks series separately on each unit axis', () => {
+        const result = buildLineOptions({
+            categories: ['a'],
+            series: [
+                { name: 'A', data: [MB], valueUnit: 'bytes' },
+                { name: 'B', data: [MB], valueUnit: 'bytes' },
+                { name: 'C', data: [100], valueUnit: 'count' },
+            ],
+        }, { stacked: true }) as any;
+        expect(result.series.map((s: any) => s.stack))
+            .toEqual(['total-bytes', 'total-bytes', 'total-count']);
+        const single = buildLineOptions(sampleData, { stacked: true }) as any;
+        expect(single.series.every((s: any) => s.stack === 'total')).toBe(true);
+    });
+
     it('pushes a third axis outwards on the left', () => {
         const result = buildLineOptions({
             categories: ['a'],

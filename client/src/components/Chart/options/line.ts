@@ -22,6 +22,28 @@ import {
     buildFilledMarkArea,
 } from './common';
 
+/** The unit each series of a line chart is measured in. */
+function lineSeriesUnits(
+    data: ChartData,
+    valueUnit?: ChartValueUnit,
+): ChartValueUnit[] {
+    return data.series.map((s) => s.valueUnit ?? valueUnit ?? 'count');
+}
+
+/**
+ * The units a line chart draws a value axis for, in axis order: one per
+ * distinct series unit, or the chart's own unit when it has no series.
+ */
+export function lineAxisUnits(
+    data: ChartData,
+    valueUnit?: ChartValueUnit,
+): ChartValueUnit[] {
+    const units = lineSeriesUnits(data, valueUnit);
+    return units.length > 0
+        ? Array.from(new Set(units))
+        : [valueUnit ?? 'count'];
+}
+
 /** Pixels between value axes on the same side of a line chart. */
 const MULTI_AXIS_OFFSET = 60;
 
@@ -53,12 +75,8 @@ export function buildLineOptions(
      * chart plotting bytes per second beside records per second gets
      * an axis for each rather than labelling records as bytes.
      */
-    const seriesUnits: ChartValueUnit[] = data.series.map(
-        (s) => s.valueUnit ?? options.valueUnit ?? 'count',
-    );
-    const axisUnits = seriesUnits.length > 0
-        ? Array.from(new Set(seriesUnits))
-        : [options.valueUnit ?? 'count'];
+    const seriesUnits = lineSeriesUnits(data, options.valueUnit);
+    const axisUnits = lineAxisUnits(data, options.valueUnit);
     const axisIndexOf = (idx: number) => axisUnits.indexOf(seriesUnits[idx]);
     const multiAxis = axisUnits.length > 1;
 
@@ -92,7 +110,11 @@ export function buildLineOptions(
         name: s.name,
         data: buildSeriesData(s.data, s.filled),
         smooth: options.smooth ?? false,
-        stack: options.stacked ? 'total' : undefined,
+        // ECharts stacks by this key whatever the axis, so series on
+        // different unit axes stack separately.
+        stack: options.stacked
+            ? (multiAxis ? `total-${seriesUnits[idx]}` : 'total')
+            : undefined,
         areaStyle: options.areaFill ? {} : undefined,
         symbol: options.showMarkers
             ? (options.markerSymbol ?? 'circle')

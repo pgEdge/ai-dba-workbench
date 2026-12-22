@@ -26,13 +26,14 @@ import type { ChartData } from '../types';
  * something was.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const captured = vi.hoisted(() => ({ option: null as any, events: null as any, instance: null as any }));
+const captured = vi.hoisted(() => ({ option: null as any, events: null as any, instance: null as any, mounts: 0 }));
 
 vi.mock('echarts-for-react/lib/core', () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     default: vi.fn(({ style, onChartReady, option, onEvents }: { style: React.CSSProperties; onChartReady?: (instance: any) => void; option?: unknown; onEvents?: unknown }) => {
         captured.option = option;
         captured.events = onEvents;
+        React.useEffect(() => { captured.mounts += 1; }, []);
         if (onChartReady) {
             setTimeout(() => {
                 captured.instance = {
@@ -235,6 +236,36 @@ describe('Chart option plumbing', () => {
         renderChart({ type: 'bar', valueUnit: 'bytesPerSecond' } as any);
         expect(captured.option.yAxis.axisLabel.formatter(1024 ** 2))
             .toBe('1 MB/s');
+    });
+
+    it('remounts the chart only when its value-axis units change', () => {
+        const mixed = (bytes: number): ChartData => ({
+            categories: ['a'],
+            series: [
+                { name: 'Bytes', data: [bytes], valueUnit: 'bytesPerSecond' },
+                { name: 'Records', data: [10], valueUnit: 'count' },
+            ],
+        });
+        const wrap = (data: ChartData) => React.createElement(
+            ThemeProvider,
+            { theme },
+            React.createElement(Chart, { type: 'line', data }),
+        );
+        const { rerender } = render(wrap(mixed(1024)));
+        const mounted = captured.mounts;
+        expect(captured.option.yAxis).toHaveLength(2);
+
+        // New values on the same axes merge into the mounted chart.
+        rerender(wrap(mixed(2048)));
+        expect(captured.mounts).toBe(mounted);
+
+        // Dropping to one unit starts afresh, so no second axis lingers.
+        rerender(wrap({
+            categories: ['a'],
+            series: [{ name: 'Records', data: [10], valueUnit: 'count' }],
+        }));
+        expect(captured.mounts).toBe(mounted + 1);
+        expect(Array.isArray(captured.option.yAxis)).toBe(false);
     });
 
     it('merges caller-supplied options over the built ones', () => {

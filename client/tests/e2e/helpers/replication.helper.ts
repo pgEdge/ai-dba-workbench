@@ -168,11 +168,45 @@ export class ReplicationHelper {
             if (!wbId) {
                 return;
             }
-            await execAsync(
+            // Try systemd first, but the collector in this image is
+            // entrypoint-spawned, NOT systemd-managed, so systemctl throws
+            // here. Previously the failure was swallowed and the collector
+            // kept running — which silently defeated any test that stops it
+            // to hold a metric/connection-error steady (it would be cleared
+            // on the next probe). Fall back to direct process control.
+            const systemctlOk = await execAsync(
                 `docker exec ${wbId} systemctl ${action} `
                 + 'pgedge-ai-dba-collector.service',
                 { timeout: 30_000 },
-            ).catch(() => undefined);
+            ).then(() => true).catch(() => false);
+            if (systemctlOk) {
+                return;
+            }
+            if (running) {
+                // Respawn (mirrors restartCollector's RPM fallback).
+                await execAsync(
+                    `docker exec -d ${wbId} bash -c`
+                    + " '/usr/bin/ai-dba-collector"
+                    + ' -config /etc/pgedge/ai-dba-collector.yaml'
+                    + ' -pg-host postgres'
+                    + ' -pg-database ai_workbench'
+                    + ' -pg-username dba_collector'
+                    + ' -pg-password-file'
+                    + ' /etc/pgedge/dba-collector-password'
+                    + ' -pg-sslmode disable'
+                    + " >> /var/log/pgedge/collector.log 2>&1'",
+                );
+            } else {
+                // Kill it. The comm name is truncated to 15 chars, so a
+                // bare `pkill ai-dba-collector` matches nothing; match the
+                // full cmdline, with the leading [a] regex so this pkill's
+                // own shell does not self-match.
+                await execAsync(
+                    `docker exec ${wbId} bash -c`
+                    + " 'pkill -f \"[a]i-dba-collector -config\"; true'",
+                    { timeout: 10_000 },
+                );
+            }
             return;
         }
         await execAsync(`docker ${action} docker-collector-1`, {
@@ -232,13 +266,23 @@ export class ReplicationHelper {
                         );
                     } catch {
                         // systemctl unavailable — fall back to
-                        // kill + direct restart
-                        // Use process-name match (not -f full-cmdline) to
-                        // avoid pkill self-matching the bash wrapper whose
-                        // cmdline contains the path as an argument.
+                        // kill + direct restart.
+                        // Match the full cmdline (-f), NOT the process
+                        // name: Linux truncates the comm name to 15 chars
+                        // ("ai-dba-collecto"), so a bare
+                        // `pkill ai-dba-collector` (16 chars) matches
+                        // nothing and the old collector survives — every
+                        // restart then leaks another process until they
+                        // exhaust the datastore's connection slots. The
+                        // leading `[a]` is a regex that matches the real
+                        // collectors' cmdline ("ai-dba-collector -config")
+                        // but NOT this pkill's own shell (whose cmdline
+                        // contains the literal "[a]i-dba-collector"), so it
+                        // does not self-match.
                         await execAsync(
                             `docker exec ${wbId} bash -c`
-                            + " 'pkill ai-dba-collector; true'",
+                            + " 'pkill -f \"[a]i-dba-collector -config\";"
+                            + " true'",
                             { timeout: 10_000 },
                         );
                         await new Promise<void>(r => setTimeout(r, 2_000));

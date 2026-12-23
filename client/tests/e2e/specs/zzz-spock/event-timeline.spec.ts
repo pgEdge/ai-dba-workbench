@@ -307,15 +307,21 @@ test.describe('Event Timeline (Spock)', () => {
         await selectSpockNode(page, monitoring, serverNav);
         await timeline.expandTimeline();
 
-        await test.step('24h window shows >= the 1h window', async () => {
+        // A just-generated event is within both windows. DOM marker COUNT is
+        // NOT monotonic in window width: the canvas clusters events that fall
+        // within 2% of the axis of one another (clusterEvents in
+        // client/src/components/EventTimeline/utils.ts), so two events minutes
+        // apart render as separate markers in the 1h view but merge into a
+        // single marker in the 24h view, where the same span is a far smaller
+        // fraction of the axis. The real "superset" invariant is on the
+        // underlying events, which the API reports; assert that, and that the
+        // GUI renders a non-empty (possibly clustered) marker set in each
+        // window.
+        await test.step('24h window is a superset of the 1h window', async () => {
             await timeline.selectTimeRange('1h');
-            let oneHour = 0;
             await expect(async () => {
-                oneHour = await timeline.countMarkers();
-                expect(
-                    oneHour,
-                    'recent event visible in 1h',
-                ).toBeGreaterThan(0);
+                const oneHour = await timeline.countMarkers();
+                expect(oneHour, 'recent event visible in 1h').toBeGreaterThan(0);
             }).toPass({ timeout: 30_000, intervals: [3_000] });
 
             await timeline.selectTimeRange('24h');
@@ -323,9 +329,33 @@ test.describe('Event Timeline (Spock)', () => {
                 const day = await timeline.countMarkers();
                 expect(
                     day,
-                    '24h shows at least the 1h events',
-                ).toBeGreaterThanOrEqual(oneHour);
+                    '24h still shows the recent events (clustered into one or more markers)',
+                ).toBeGreaterThan(0);
             }).toPass({ timeout: 30_000, intervals: [3_000] });
+
+            // The event-level invariant DOM markers cannot express (clustering
+            // collapses them): the 24h window holds at least as many events as
+            // the 1h window. Read both from the API, which is not clustered.
+            const countApiEvents = async (ms: number): Promise<number> => {
+                const { events } = await api.getTimelineEvents(adminCookie, {
+                    connectionId: nodeConnId,
+                    startTime: agoIso(ms),
+                    endTime: aheadIso(60_000),
+                });
+                return events.filter(
+                    (e) => e.connection_id === nodeConnId,
+                ).length;
+            };
+            const oneHourEvents = await countApiEvents(60 * 60_000);
+            const dayEvents = await countApiEvents(24 * 60 * 60_000);
+            expect(
+                oneHourEvents,
+                '1h window has at least one event',
+            ).toBeGreaterThan(0);
+            expect(
+                dayEvents,
+                '24h API events are a superset of the 1h window',
+            ).toBeGreaterThanOrEqual(oneHourEvents);
         });
     });
 });

@@ -203,7 +203,7 @@ test.describe('Cluster Overview Status (Logical)', () => {
     test('an active alert surfaces in the status panel, and clearing it recovers', async ({
         page,
     }) => {
-        test.setTimeout(300_000);
+        test.setTimeout(660_000); // worst-case internal waits (4*EVAL_CYCLE + 60s + 6*ALERT_CLEANER + 30s = ~510s) exceed the old 300s budget; logical/spock are slower and blew it
         const monitoring = new MonitoringPage(page);
         const serverNav = new ServerNavigatorPage(page);
         const alerts = new StatusPanelAlertsPage(page);
@@ -283,12 +283,29 @@ test.describe('Cluster Overview Status (Logical)', () => {
         const alerts = new StatusPanelAlertsPage(page);
 
         await test.step('Stop the collector, force a connection error → a critical alert fires', async () => {
+            // The running collector clears a connection's error on its next
+            // successful probe (scheduler.go), which would race the alerter and
+            // often clear our injected error before it is evaluated. Pause the
+            // collector so the error holds steady; the alerter is a separate
+            // service and keeps evaluating.
             await replication.setCollectorRunning(false);
             await alertSetup.setConnectionError(
                 nodeConnId,
                 'e2e forced connection error',
             );
             await expect(async () => {
+                // Re-assert the error on every poll. setCollectorRunning(false)
+                // is best-effort in RPM mode, and a probe already in flight when
+                // it was issued can still clear connection_error — the collector
+                // calls storeConnectionError(conn.ID, nil) on any successful
+                // probe (scheduler.go) — before the alerter's connection-error
+                // evaluator observes it. Holding the error steady closes that
+                // race without weakening the assertion: a genuinely broken
+                // evaluator would still never raise the critical alert.
+                await alertSetup.setConnectionError(
+                    nodeConnId,
+                    'e2e forced connection error',
+                );
                 const { alerts: fired } = await api.getAlerts(adminCookie, {
                     connectionId: nodeConnId,
                     excludeCleared: true,
@@ -315,8 +332,25 @@ test.describe('Cluster Overview Status (Logical)', () => {
 
         await test.step('Clearing the error + resuming the collector clears the alert', async () => {
             await alertSetup.setConnectionError(nodeConnId, null);
+            // Resume the collector so later specs collect normally.
             await replication.setCollectorRunning(true);
             await expect(async () => {
+                // Re-assert the cleared state on every poll — the mirror of the
+                // fire step's re-assert, and the reason this logical/spock copy
+                // needs it where the physical copy does not. The physical
+                // primary lives in the SAME container as the datastore, so the
+                // resumed collector reaches it the instant it reconnects and
+                // confirms connection_error = NULL. This node is a SEPARATE
+                // container (pg-logical-node1): while the just-resumed collector
+                // warms its pool and re-probes it, a transient failed connect
+                // makes the collector write StoredConnectionError back into
+                // connection_error (scheduler.go), which re-raises the critical
+                // alert and stops the alerter's (correct, topology-agnostic)
+                // clear path from ever converging within the budget. Holding
+                // connection_error NULL lets the alerter clear on its next
+                // cycle. This cannot mask an alerter regression: a broken clear
+                // path would never clear the alert even with the error held NULL.
+                await alertSetup.setConnectionError(nodeConnId, null);
                 const { alerts: still } = await api.getAlerts(adminCookie, {
                     connectionId: nodeConnId,
                     excludeCleared: true,

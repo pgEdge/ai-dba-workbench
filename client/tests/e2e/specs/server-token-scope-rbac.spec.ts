@@ -12,6 +12,10 @@ import { test, expect } from '@playwright/test';
 import { label } from 'allure-js-commons';
 import { ApiHelper } from '../helpers/api.helper';
 import { AuthHelper } from '../helpers/auth.helper';
+import {
+    getTopologyServers,
+    findSharedConnection,
+} from '../helpers/topology-connection.helper';
 import { AdminPage } from '../pages/AdminPage';
 import { TokenManagementPage } from '../pages/TokenManagementPage';
 import {
@@ -210,17 +214,14 @@ test.describe('Token Scope RBAC Validation', () => {
         });
         groupId = group.id;
 
-        // Step 3a: find primary connection
+        // Step 3a: find this chain's representative connection. This spec
+        // is a shared verify-chain member of all three topology chains
+        // (physical/logical/spock); see topology-connection.helper.ts for
+        // why the resolution must be topology-aware rather than a loose
+        // name pattern.
+        const servers = getTopologyServers();
         const connections = await api.listConnections({ cookie: freshCookie });
-        const primary = connections.find((c) => /primary/i.test(c.name));
-        if (!primary) {
-            throw new Error(
-                'No connection matching /primary/i found. This spec requires ' +
-                'connections set up by replication-cluster.spec.ts. ' +
-                `Available: ${connections.map((c) => c.name).join(', ')}`,
-            );
-        }
-        primaryConnId = primary.id;
+        primaryConnId = findSharedConnection(connections, servers).id;
 
         // Step 3b: grant admin permissions to group
         for (const perm of GRANTED_ADMIN_PERMISSIONS) {

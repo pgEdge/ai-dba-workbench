@@ -65,9 +65,12 @@ export async function ensureClusterAndPrimary(
 
 /**
  * The server-scoped system_stats probes whose data backs the System
- * Resources KPI tiles and CPU/memory graphs.
+ * Resources KPI tiles and CPU/memory graphs. Exported: topology-agnostic
+ * callers (e.g. monitoring/ask-ellie-tools.spec.ts, a shared member of
+ * whichever topology the run selected) prime the same probe set for
+ * whichever node they are running against, not just physical's primary.
  */
-const SYSTEM_PROBES = [
+export const SYSTEM_PROBES = [
     'pg_sys_cpu_usage_info',
     'pg_sys_memory_info',
     'pg_sys_load_avg_info',
@@ -75,7 +78,7 @@ const SYSTEM_PROBES = [
 ];
 
 /** Fast collection interval (seconds) so a fresh sample lands promptly. */
-const FAST_INTERVAL_SECONDS = 15;
+export const FAST_INTERVAL_SECONDS = 15;
 
 /**
  * Ensure fresh system_stats samples exist for the primary connection so

@@ -13,6 +13,10 @@ import { label } from 'allure-js-commons';
 import { ApiHelper } from '../helpers/api.helper';
 import { AuthHelper } from '../helpers/auth.helper';
 import { connectionLeaks } from '../helpers/rbac-chat.helper';
+import {
+    getTopologyServers,
+    findSharedConnection,
+} from '../helpers/topology-connection.helper';
 import { LoginPage } from '../pages/LoginPage';
 import { AdminPage } from '../pages/AdminPage';
 import { GroupManagementPage } from '../pages/GroupManagementPage';
@@ -69,7 +73,12 @@ test.describe('Group Permission Inheritance', () => {
     // Do NOT use storageState — inject admin sessions fresh to
     // avoid invalidating the shared cookie used by other specs.
 
-    const CLUSTER_NAME = 'Test Binary Cluster';
+    // This spec is a shared verify-chain member of all three topology
+    // chains (physical/logical/spock); CLUSTER_NAME and the
+    // primary/standby-style node names below are resolved per-topology
+    // at test time via topology-connection.helper.ts rather than
+    // hardcoded, since the same file runs once per chain against that
+    // chain's own cluster.
     const testUsername = makeTestUsername('grp-perm');
     const groupName = `e2e-grp-${Date.now()}`;
 
@@ -93,6 +102,9 @@ test.describe('Group Permission Inheritance', () => {
     test('group privileges propagate to members and are revoked on removal', async ({ page }) => {
         test.setTimeout(300_000);
         await label('package', 'Group Permission Inheritance');
+
+        const servers = getTopologyServers();
+        const CLUSTER_NAME = servers.clusterName;
 
         const loginPage = new LoginPage(page);
         const adminPage = new AdminPage(page);
@@ -146,17 +158,9 @@ test.describe('Group Permission Inheritance', () => {
             groupId = result.id;
         });
 
-        await test.step('Setup: find primary connection', async () => {
+        await test.step('Setup: find this chain\'s representative connection', async () => {
             const connections = await api.listConnections({ cookie: adminCookie });
-            const primary = connections.find(
-                (c) => /primary/i.test(c.name),
-            );
-            if (!primary) {
-                throw new Error(
-                    'No connection matching /primary/i found. ' +
-                    `Available: ${connections.map((c) => c.name).join(', ')}`,
-                );
-            }
+            const primary = findSharedConnection(connections, servers);
             primaryConnId = primary.id;
             primaryConnName = primary.name;
         });
@@ -308,29 +312,27 @@ test.describe('Group Permission Inheritance', () => {
         // ---------------------------------------------------------
         // Phase 3: Connection visibility
         // ---------------------------------------------------------
-        await test.step('Phase 3: verify primary node visible in navigator', async () => {
+        await test.step('Phase 3: verify shared node visible in navigator', async () => {
             await page.waitForLoadState('load');
             await navigator.expandCluster(CLUSTER_NAME);
 
-            // Primary node should be visible
+            // The shared node should be visible
             await expect(
-                navigator.getServerRow('primary-node').first(),
-                'Primary node should be visible via group connection privilege',
+                navigator.getServerRow(servers.sharedServerName).first(),
+                'Shared node should be visible via group connection privilege',
             ).toBeVisible({ timeout: 15_000 });
 
-            // Standbys should NOT be visible
-            await expect(
-                navigator.getServerRow('standby-node-1'),
-                'standby-node-1 should not be visible',
-            ).not.toBeVisible({ timeout: 5_000 });
-            await expect(
-                navigator.getServerRow('standby-node-2'),
-                'standby-node-2 should not be visible',
-            ).not.toBeVisible({ timeout: 5_000 });
+            // Every other node in the cluster should NOT be visible
+            for (const otherName of servers.otherServerNames) {
+                await expect(
+                    navigator.getServerRow(otherName),
+                    `${otherName} should not be visible`,
+                ).not.toBeVisible({ timeout: 5_000 });
+            }
         });
 
-        await test.step('Phase 3: select primary node to load server context', async () => {
-            await navigator.selectServer('primary-node');
+        await test.step('Phase 3: select shared node to load server context', async () => {
+            await navigator.selectServer(servers.sharedServerName);
             await page.waitForLoadState('load');
         });
 
@@ -342,38 +344,38 @@ test.describe('Group Permission Inheritance', () => {
                 await chatPage.openChat();
             });
 
-            await test.step('Phase 4 (AI): list connections — primary visible', async () => {
+            await test.step('Phase 4 (AI): list connections — shared node visible', async () => {
                 await chatPage.sendMessage('List the available connections.');
                 await chatPage.waitForResponse(60_000);
-                // The response should mention the primary connection
+                // The response should mention the shared connection
                 await expect(async () => {
                     const text: string = await page.evaluate(
                         () => document.body.innerText,
                     );
-                    expect(text.toLowerCase()).toContain('primary');
+                    expect(text.toLowerCase()).toContain(
+                        servers.sharedServerName.toLowerCase(),
+                    );
                 }).toPass({ timeout: 15_000, intervals: [500] });
             });
 
-            await test.step('Phase 4 (AI): list standby databases — none accessible', async () => {
-                await chatPage.sendMessage('List the standby databases.');
+            await test.step('Phase 4 (AI): list other databases — none accessible', async () => {
+                await chatPage.sendMessage('List the other databases.');
                 await chatPage.waitForResponse(60_000);
-                // The test user only has access to primary-node via RBAC.
+                // The test user only has access to the shared node via RBAC.
                 // Ellie may respond with an explicit error/denial, or may
-                // answer from context that no standbys are visible. Either
-                // outcome is correct — the RBAC invariant is that specific
-                // standby node names must NOT appear in the response.
+                // answer from context that no other nodes are visible. Either
+                // outcome is correct — the RBAC invariant is that the other
+                // node names must NOT appear in the response.
                 await expect(async () => {
                     const text: string = await page.evaluate(
                         () => document.body.innerText,
                     );
-                    expect(
-                        text,
-                        'Ellie should not reveal standby-node-1 to a restricted user',
-                    ).not.toMatch(/standby-node-1/i);
-                    expect(
-                        text,
-                        'Ellie should not reveal standby-node-2 to a restricted user',
-                    ).not.toMatch(/standby-node-2/i);
+                    for (const otherName of servers.otherServerNames) {
+                        expect(
+                            text.toLowerCase(),
+                            `Ellie should not reveal ${otherName} to a restricted user`,
+                        ).not.toContain(otherName.toLowerCase());
+                    }
                 }).toPass({ timeout: 15_000, intervals: [500] });
             });
 

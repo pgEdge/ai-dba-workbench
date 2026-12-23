@@ -176,7 +176,7 @@ test.describe('Monitoring Filters, Switches & Graphs (Spock)', () => {
             const countRows = async (): Promise<number> => {
                 await monitoring.waitForTopQueriesLoad();
                 return page
-                    .getByRole('button', { name: /view details for query/i })
+                    .getByRole('row', { name: /view details for query/i })
                     .count();
             };
             const before = await countRows();

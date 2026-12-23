@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # pgEdge AI DBA Workbench - RPM Installer Container
 #
 # Builds a container image for a target OS platform, configures the
@@ -38,48 +39,62 @@ RUN if command -v dnf >/dev/null 2>&1; then \
 # -----------------------------------------------------------------------
 # Configure pgEdge repository
 #
-# Always installs the release repo package, then rewrites the installed
-# repo config file to point at the staging channel when REPO_CHANNEL=staging.
+# Installs the pgedge-release repo package from downloads.pgedge.com, then
+# finalises the installed repo config: substitutes the OS_VERSION/OS_ARCH
+# placeholders (defensive — harmless if the package's %post already did),
+# points the baseurl at the staging channel when REPO_CHANNEL=staging, and
+# enables the binary stanzas (the package ships them disabled; the srpm
+# stanza is left off). The package repos authenticate with mutual TLS; the
+# client cert/key themselves are injected at package-install time as build
+# secrets (next step), never baked into the image.
 #
-# DNF (Rocky/RHEL): repo file lands in /etc/yum.repos.d/
+# DNF (Rocky/RHEL): repo file lands in /etc/yum.repos.d/pgedge.repo
 # APT (Debian/Ubuntu): repo file lands in /etc/apt/sources.list.d/
 # -----------------------------------------------------------------------
 RUN if command -v dnf >/dev/null 2>&1; then \
-        dnf install -y https://dnf.pgedge.com/reporpm/pgedge-release-latest.noarch.rpm; \
+        dnf install -y https://downloads.pgedge.com/reporpm/pgedge-release-latest.noarch.rpm; \
+        repo=/etc/yum.repos.d/pgedge.repo; \
+        sed -i "s/OS_VERSION/9/g; s/OS_ARCH/$(rpm --eval '%{_arch}')/g" "$repo"; \
         if [ "${REPO_CHANNEL}" = "staging" ]; then \
-            sed -i 's/release/staging/g' /etc/yum.repos.d/pgedge*.repo; \
+            sed -i 's|/release/|/staging/|g' "$repo"; \
         fi; \
+        awk '/^\[/{srpm=($0 ~ /srpm/)} (!srpm && /^enabled[ \t]*=/){print "enabled=1"; next} {print}' \
+            "$repo" > "$repo.tmp" && mv "$repo.tmp" "$repo"; \
     elif command -v apt-get >/dev/null 2>&1; then \
-        curl -fsSL https://apt.pgedge.com/repodeb/pgedge-release_latest_all.deb \
+        curl -fsSL https://downloads.pgedge.com/repodeb/pgedge-release_latest_all.deb \
              -o /tmp/pgedge-repo.deb && \
         dpkg -i /tmp/pgedge-repo.deb && \
         rm -f /tmp/pgedge-repo.deb; \
         if [ "${REPO_CHANNEL}" = "staging" ]; then \
             find /etc/apt/sources.list.d/ -name 'pgedge*' \
-                 -exec sed -i 's/release/staging/g' {} +; \
+                 -exec sed -i 's|/release/|/staging/|g' {} +; \
         fi; \
     fi
 
 # -----------------------------------------------------------------------
-# Install pgEdge AI DBA Workbench packages
-# -----------------------------------------------------------------------
-RUN if command -v dnf >/dev/null 2>&1; then \
-        dnf install -y --nogpgcheck 'pgedge-ai-dba*' && dnf clean all; \
-    elif command -v apt-get >/dev/null 2>&1; then \
-        apt-get update && \
-        apt-get install -y 'pgedge-ai-dba*' && \
-        rm -rf /var/lib/apt/lists/*; \
-    fi
-
-# -----------------------------------------------------------------------
-# Install KB package for the configured embedding model (optional).
-# The package is resolved from the model name alone — model names are
-# globally unique across providers so no provider arg is needed.
-# When E2E_EMBEDDING_MODEL is unset, KB installation is skipped.
+# Install pgEdge AI DBA Workbench packages (+ optional KB package).
+#
+# The package repos authenticate with mutual TLS. The client cert/key are
+# supplied as BuildKit build secrets (by docker-compose.rpm.yml, from
+# ${E2E_PGEDGE_CERT_DIR}), written to the repo's expected path ONLY for the
+# duration of this RUN, and removed before the layer is committed — so they
+# are never persisted in an image layer.
+#
+# The KB package (resolved from the embedding model name alone — names are
+# globally unique across providers) is installed in the same step so the
+# cert is handled exactly once; it is skipped when E2E_EMBEDDING_MODEL is
+# unset or unrecognised.
 # -----------------------------------------------------------------------
 ARG E2E_EMBEDDING_MODEL
 
-RUN case "${E2E_EMBEDDING_MODEL:-}" in \
+RUN --mount=type=secret,id=pgedge_client_crt \
+    --mount=type=secret,id=pgedge_client_key \
+    set -eu; \
+    if command -v dnf >/dev/null 2>&1; then CONF=/etc/pki/pgedge; else CONF=/etc/pgedge; fi; \
+    mkdir -p "$CONF"; \
+    install -m 0644 /run/secrets/pgedge_client_crt "$CONF/client.crt"; \
+    install -m 0600 /run/secrets/pgedge_client_key "$CONF/client.key"; \
+    case "${E2E_EMBEDDING_MODEL:-}" in \
         voyage-3)                KB_PKG="pgedge-ai-kb-voyage-voyage-3" ;; \
         text-embedding-3-small)  KB_PKG="pgedge-ai-kb-openai-text-embedding-3-small" ;; \
         gemini-embedding-001)    KB_PKG="pgedge-ai-kb-gemini-gemini-embedding-001" ;; \
@@ -87,18 +102,17 @@ RUN case "${E2E_EMBEDDING_MODEL:-}" in \
         "")                      KB_PKG="" ;; \
         *)                       echo "[build] WARNING: Unknown embedding model '${E2E_EMBEDDING_MODEL}' — skipping KB package."; KB_PKG="" ;; \
     esac; \
-    if [ -n "${KB_PKG}" ]; then \
-        echo "[build] Installing KB package: ${KB_PKG}"; \
-        if command -v dnf >/dev/null 2>&1; then \
-            dnf install -y --nogpgcheck "${KB_PKG}" && dnf clean all; \
-        elif command -v apt-get >/dev/null 2>&1; then \
-            apt-get update && \
-            apt-get install -y "${KB_PKG}" && \
-            rm -rf /var/lib/apt/lists/*; \
-        fi; \
+    [ -n "$KB_PKG" ] && echo "[build] Installing KB package: ${KB_PKG}" || echo "[build] No KB package to install."; \
+    if command -v dnf >/dev/null 2>&1; then \
+        dnf install -y --nogpgcheck 'pgedge-ai-dba*'; \
+        if [ -n "$KB_PKG" ]; then dnf install -y --nogpgcheck "$KB_PKG"; fi; \
+        dnf clean all; \
     else \
-        echo "[build] E2E_EMBEDDING_MODEL not set — skipping KB package installation."; \
-    fi
+        apt-get update && apt-get install -y 'pgedge-ai-dba*'; \
+        if [ -n "$KB_PKG" ]; then apt-get install -y "$KB_PKG"; fi; \
+        rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    rm -f "$CONF/client.crt" "$CONF/client.key"
 
 # Create data directory used by ai-dba-server.
 RUN mkdir -p /data && chmod 755 /data

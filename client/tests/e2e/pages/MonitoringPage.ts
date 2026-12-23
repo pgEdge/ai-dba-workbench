@@ -81,13 +81,32 @@ export class MonitoringPage extends BasePage {
     }
 
     /**
+     * Toggle a CollapsibleSection by clicking the left edge of its header
+     * (over the icon/title) rather than the header's geometric centre.
+     *
+     * The header is a flex row: icon and title sit flush left, a spacer
+     * pushes the optional header controls to the right, and those controls
+     * live in a wrapper that stops click propagation (so interacting with a
+     * filter never toggles the section). On a narrow panel a section with
+     * wide controls — notably Top Queries, whose header carries the query
+     * filter, the database filter and the "Hide monitoring queries" switch —
+     * can place that wrapper across the header's centre, so a default
+     * centre click lands on a control and never reaches the toggle handler,
+     * leaving aria-expanded unchanged. The header has no horizontal padding,
+     * so a left-edge click always falls on the icon/title toggle region.
+     */
+    private async clickSectionHeader(title: string): Promise<void> {
+        await this.getSectionHeader(title).click({ position: { x: 10, y: 10 } });
+    }
+
+    /**
      * Expands a CollapsibleSection if it is currently collapsed.
      * No-op if the section is already expanded.
      */
     async expandSection(title: string): Promise<void> {
         const expanded = await this.isSectionExpanded(title);
         if (!expanded) {
-            await this.getSectionHeader(title).click();
+            await this.clickSectionHeader(title);
             await expect(
                 this.getSectionHeader(title),
                 `Section "${title}" should be expanded after click`,
@@ -102,7 +121,7 @@ export class MonitoringPage extends BasePage {
     async collapseSection(title: string): Promise<void> {
         const expanded = await this.isSectionExpanded(title);
         if (expanded) {
-            await this.getSectionHeader(title).click();
+            await this.clickSectionHeader(title);
             await expect(
                 this.getSectionHeader(title),
                 `Section "${title}" should be collapsed after click`,
@@ -231,13 +250,16 @@ export class MonitoringPage extends BasePage {
 
     /**
      * Locate a Top Queries row by a substring of its query text. Rows
-     * are rendered as `role="button"` with an aria-label of the form
-     * "View details for query: {truncated query}", so a marker embedded
-     * near the start of the query (e.g. a leading SQL block comment
-     * containing a unique "e2e-marker-N" token) is matchable here.
+     * are rendered as `role="row"` inside the `role="table"` grid, each
+     * carrying an aria-label of the form "View details for query:
+     * {truncated query}" (truncated to 40 chars), so a marker embedded
+     * near the start of the query (e.g. a unique "e2emk_<hex>" table
+     * name) is matchable here. The aria-label is the row's accessible
+     * name, so `getByRole('row', { name })` matches the data rows and
+     * never the header row, which exposes no such label.
      */
     getTopQueryRowByText(substring: string): Locator {
-        return this.page.getByRole('button', {
+        return this.page.getByRole('row', {
             name: new RegExp(escapeRegExp(substring), 'i'),
         });
     }
@@ -340,11 +362,13 @@ export class MonitoringPage extends BasePage {
      * wrapped in a Tooltip with title="Server details".
      */
     async openServerInfoDialog(): Promise<void> {
-        // The InfoOutlinedIcon renders with data-testid="InfoOutlinedIcon".
-        // Navigate up to its parent IconButton and click.
-        const infoButton = this.page.locator(
-            '[data-testid="InfoOutlinedIcon"]',
-        ).locator('..');
+        // Target the server-details IconButton by its accessible name. A
+        // raw [data-testid="InfoOutlinedIcon"] also matches the info icon
+        // of any active alert on the page (MuiAlert-icon), which is a
+        // strict-mode violation; the aria-label is unique to this button.
+        const infoButton = this.page.getByRole('button', {
+            name: 'Server details',
+        });
         await expect(
             infoButton,
             'Server info button should be visible',

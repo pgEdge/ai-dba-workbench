@@ -13,6 +13,7 @@ import { label } from 'allure-js-commons';
 import { ApiHelper, type ConnectionResponse } from '../helpers/api.helper';
 import { AuthHelper } from '../helpers/auth.helper';
 import { connectionLeaks } from '../helpers/rbac-chat.helper';
+import { getTopologyServers } from '../helpers/topology-connection.helper';
 import { LoginPage } from '../pages/LoginPage';
 import { AdminPage } from '../pages/AdminPage';
 import { ServerNavigatorPage } from '../pages/ServerNavigatorPage';
@@ -77,11 +78,17 @@ test.describe('Server Visibility and Ask Ellie RBAC', () => {
         test.setTimeout(180_000);
         await label('package', 'Server Visibility RBAC');
 
-        const SHARED_SERVER  = process.env['E2E_SHARED_SERVER'] ?? 'primary-node';
-        const CLUSTER_NAME   = 'Test Binary Cluster';
-        const ALL_SERVERS    = ['primary-node', 'standby-node-1', 'standby-node-2'];
-        const OTHER_SERVERS  = ALL_SERVERS.filter(s => s !== SHARED_SERVER);
-        const testUsername   = makeTestUsername('rbac-vis');
+        // This spec is a shared verify-chain member of all three topology
+        // chains (physical/logical/spock); resolve this chain's own
+        // cluster/node names at runtime rather than hardcoding physical's
+        // "Test Binary Cluster"/"primary-node", since the same file runs
+        // once per chain against that chain's own cluster.
+        const servers         = getTopologyServers();
+        const SHARED_SERVER   = process.env['E2E_SHARED_SERVER'] ?? servers.sharedServerName;
+        const CLUSTER_NAME    = servers.clusterName;
+        const ALL_SERVERS     = [servers.sharedServerName, ...servers.otherServerNames];
+        const OTHER_SERVERS   = ALL_SERVERS.filter(s => s !== SHARED_SERVER);
+        const testUsername    = makeTestUsername('rbac-vis');
 
         const api  = new ApiHelper(API_URL);
         const auth = new AuthHelper(api);

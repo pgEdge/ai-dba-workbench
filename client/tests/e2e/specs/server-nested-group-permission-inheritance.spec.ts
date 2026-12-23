@@ -13,6 +13,10 @@ import { label } from 'allure-js-commons';
 import { ApiHelper } from '../helpers/api.helper';
 import { AuthHelper } from '../helpers/auth.helper';
 import { connectionLeaks } from '../helpers/rbac-chat.helper';
+import {
+    getTopologyServers,
+    findSharedConnection,
+} from '../helpers/topology-connection.helper';
 import { LoginPage } from '../pages/LoginPage';
 import { AdminPage } from '../pages/AdminPage';
 import { GroupManagementPage } from '../pages/GroupManagementPage';
@@ -69,7 +73,12 @@ test.describe('Nested Group Permission Inheritance', () => {
     // Do NOT use storageState — inject admin sessions fresh to
     // avoid invalidating the shared cookie used by other specs.
 
-    const CLUSTER_NAME = 'Test Binary Cluster';
+    // This spec is a shared verify-chain member of all three topology
+    // chains (physical/logical/spock); CLUSTER_NAME and the
+    // primary/standby-style node names below are resolved per-topology
+    // at test time via topology-connection.helper.ts rather than
+    // hardcoded, since the same file runs once per chain against that
+    // chain's own cluster.
     const testUsername = makeTestUsername('nested-grp');
     const ts = Date.now();
     const parentGroupName = `e2e-parent-${ts}`;
@@ -98,6 +107,9 @@ test.describe('Nested Group Permission Inheritance', () => {
     test('user inherits group privileges transitively via nested group membership and loses them on removal', async ({ page }) => {
         test.setTimeout(300_000);
         await label('package', 'Nested Group Permission Inheritance');
+
+        const servers = getTopologyServers();
+        const CLUSTER_NAME = servers.clusterName;
 
         const loginPage  = new LoginPage(page);
         const adminPage  = new AdminPage(page);
@@ -143,15 +155,9 @@ test.describe('Nested Group Permission Inheritance', () => {
             childGroupId = child.id;
         });
 
-        await test.step('Setup: find primary connection via API', async () => {
+        await test.step('Setup: find this chain\'s representative connection via API', async () => {
             const connections = await api.listConnections({ cookie: adminCookie });
-            const primary = connections.find((c) => /primary/i.test(c.name));
-            if (!primary) {
-                throw new Error(
-                    'No connection matching /primary/i found. ' +
-                    `Available: ${connections.map((c) => c.name).join(', ')}`,
-                );
-            }
+            const primary = findSharedConnection(connections, servers);
             primaryConnId = primary.id;
             primaryConnName = primary.name;
         });
@@ -263,25 +269,24 @@ test.describe('Nested Group Permission Inheritance', () => {
         // ---------------------------------------------------------
         // Phase 3: Connection visibility
         // ---------------------------------------------------------
-        await test.step('Phase 3: primary node visible; standbys hidden', async () => {
+        await test.step('Phase 3: shared node visible; other nodes hidden', async () => {
             await page.waitForLoadState('load');
             await navigator.expandCluster(CLUSTER_NAME);
 
             await expect(
-                navigator.getServerRow('primary-node').first(),
-                'Primary node should be visible via transitive group privilege',
+                navigator.getServerRow(servers.sharedServerName).first(),
+                'Shared node should be visible via transitive group privilege',
             ).toBeVisible({ timeout: 15_000 });
 
-            await expect(
-                navigator.getServerRow('standby-node-1'),
-            ).not.toBeVisible({ timeout: 5_000 });
-            await expect(
-                navigator.getServerRow('standby-node-2'),
-            ).not.toBeVisible({ timeout: 5_000 });
+            for (const otherName of servers.otherServerNames) {
+                await expect(
+                    navigator.getServerRow(otherName),
+                ).not.toBeVisible({ timeout: 5_000 });
+            }
         });
 
-        await test.step('Phase 3: select primary node', async () => {
-            await navigator.selectServer('primary-node');
+        await test.step('Phase 3: select shared node', async () => {
+            await navigator.selectServer(servers.sharedServerName);
             await page.waitForLoadState('load');
         });
 
@@ -293,14 +298,16 @@ test.describe('Nested Group Permission Inheritance', () => {
                 await chatPage.openChat();
             });
 
-            await test.step('Phase 4 (AI): list connections — primary visible', async () => {
+            await test.step('Phase 4 (AI): list connections — shared node visible', async () => {
                 await chatPage.sendMessage('List the available connections.');
                 await chatPage.waitForResponse(60_000);
                 await expect(async () => {
                     const text: string = await page.evaluate(
                         () => document.body.innerText,
                     );
-                    expect(text.toLowerCase()).toContain('primary');
+                    expect(text.toLowerCase()).toContain(
+                        servers.sharedServerName.toLowerCase(),
+                    );
                 }).toPass({ timeout: 15_000, intervals: [500] });
             });
 

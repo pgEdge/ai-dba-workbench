@@ -98,8 +98,16 @@ export async function ensureSpockClusterAndNodes(
 ): Promise<void> {
     // The AI-recreate window (global.setup restarts server/alerter to apply the
     // LLM config) can leave the app shell briefly unrenderable; give the whole
-    // GUI bring-up a generous budget.
-    test.setTimeout(180_000);
+    // GUI bring-up a generous budget. test.setTimeout() only works inside a
+    // test/hook; this helper is also called from fixtures/global.setup.ts (to
+    // provision the spock topology up front), where it throws — swallow that so
+    // the global-setup path works. Every spec caller sets its own timeout in
+    // beforeEach, so this is a no-op change for them.
+    try {
+        test.setTimeout(180_000);
+    } catch {
+        // Not inside a test (global setup); the caller owns the timeout.
+    }
 
     // Retry the initial load until the shell is up (harmless first-try pass when
     // nothing restarted — mirrors ensureLogicalClusterAndNodes).

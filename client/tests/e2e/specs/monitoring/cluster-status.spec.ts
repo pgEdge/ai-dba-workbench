@@ -179,7 +179,7 @@ test.describe('Cluster Overview Status', () => {
     test('an active alert surfaces in the status panel, and clearing it recovers', async ({
         page,
     }) => {
-        test.setTimeout(300_000);
+        test.setTimeout(660_000); // worst-case internal waits (4*EVAL_CYCLE + 60s + 6*ALERT_CLEANER + 30s = ~510s) exceed the old 300s budget; logical/spock are slower and blew it
         const monitoring = new MonitoringPage(page);
         const serverNav = new ServerNavigatorPage(page);
         const alerts = new StatusPanelAlertsPage(page);
@@ -282,6 +282,18 @@ test.describe('Cluster Overview Status', () => {
             await replication.setCollectorRunning(false);
             await alertSetup.setConnectionError(primaryConnId, 'e2e forced connection error');
             await expect(async () => {
+                // Re-assert the error on every poll. setCollectorRunning(false)
+                // is best-effort in RPM mode, and a probe already in flight when
+                // it was issued can still clear connection_error — the collector
+                // calls storeConnectionError(conn.ID, nil) on any successful
+                // probe (scheduler.go) — before the alerter's connection-error
+                // evaluator (30s cadence) observes it. Holding the error steady
+                // closes that race without weakening the assertion below: if the
+                // evaluator were genuinely broken it would still never raise the
+                // critical alert, so this cannot turn a real regression green.
+                await alertSetup.setConnectionError(
+                    primaryConnId, 'e2e forced connection error',
+                );
                 const { alerts: fired } = await api.getAlerts(adminCookie, {
                     connectionId: primaryConnId,
                     excludeCleared: true,

@@ -15,6 +15,10 @@ import { AuthHelper } from '../helpers/auth.helper';
 import { ServerNavigatorPage } from '../pages/ServerNavigatorPage';
 import { MonitoringPage } from '../pages/MonitoringPage';
 import { API_URL } from '../fixtures/test-data';
+import {
+    getTopologyServers,
+    findSharedConnection,
+} from '../helpers/topology-connection.helper';
 
 // ---------------------------------------------------------------
 // Helper: check whether the server has AI features enabled.
@@ -47,25 +51,23 @@ test.describe('Server Monitoring Dashboard', () => {
     const api = new ApiHelper(API_URL);
     const auth = new AuthHelper(api);
 
-    let primaryConnId: number;
+    let sharedConnId: number;
     let aiEnabled = false;
     let adminCookie: string;
+
+    // Topology selection (physical | logical | spock) via E2E_TOPOLOGY.
+    // Resolved once and reused for the shared connection, server row and
+    // cluster names so this spec runs under every topology.
+    const servers = getTopologyServers();
 
     test.beforeAll(async () => {
         // Step 1: login as admin
         adminCookie = await auth.loginAsAdmin();
 
-        // Step 2: find primary connection
+        // Step 2: find the selected topology's shared connection
         const connections = await api.listConnections({ cookie: adminCookie });
-        const primary = connections.find((c) => /primary/i.test(c.name));
-        if (!primary) {
-            throw new Error(
-                'No connection matching /primary/i found. ' +
-                'This spec requires connections set up by replication-cluster.spec.ts. ' +
-                `Available: ${connections.map((c) => c.name).join(', ')}`,
-            );
-        }
-        primaryConnId = primary.id;
+        const sharedConn = findSharedConnection(connections, servers);
+        sharedConnId = sharedConn.id;
 
         // Step 3: enable pg_stat_statements extension
         try {
@@ -74,7 +76,7 @@ test.describe('Server Monitoring Dashboard', () => {
                 {
                     name: 'query_database',
                     arguments: {
-                        connection_id: primaryConnId,
+                        connection_id: sharedConnId,
                         query: 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements',
                     },
                 },
@@ -91,7 +93,7 @@ test.describe('Server Monitoring Dashboard', () => {
                 {
                     name: 'query_database',
                     arguments: {
-                        connection_id: primaryConnId,
+                        connection_id: sharedConnId,
                         query: 'SELECT pg_stat_statements_reset()',
                     },
                 },
@@ -117,7 +119,7 @@ test.describe('Server Monitoring Dashboard', () => {
                         {
                             name: 'query_database',
                             arguments: {
-                                connection_id: primaryConnId,
+                                connection_id: sharedConnId,
                                 query,
                             },
                         },
@@ -147,9 +149,9 @@ test.describe('Server Monitoring Dashboard', () => {
         const monitoring = new MonitoringPage(page);
 
         // ----------------------------------------------------------
-        // Step 1: Navigate to primary server
+        // Step 1: Navigate to the selected topology's shared server
         // ----------------------------------------------------------
-        await test.step('Navigate to primary server', async () => {
+        await test.step('Navigate to shared server', async () => {
             await page.goto('/');
             await monitoring.waitForAppLoad();
 
@@ -160,16 +162,16 @@ test.describe('Server Monitoring Dashboard', () => {
             // click lands but React's onClick does not fire on the first
             // attempt, leaving the Monitoring section absent.
             await expect(async () => {
-                const primaryRow = serverNav
-                    .getServerRow('primary-node')
+                const sharedRow = serverNav
+                    .getServerRow(servers.sharedServerName)
                     .first();
-                const rowVisible = await primaryRow
+                const rowVisible = await sharedRow
                     .isVisible()
                     .catch(() => false);
                 if (!rowVisible) {
-                    await serverNav.expandCluster('Test Binary Cluster');
+                    await serverNav.expandCluster(servers.clusterName);
                 }
-                await primaryRow.click({ force: true });
+                await sharedRow.click({ force: true });
                 await expect(
                     monitoring.getSectionHeader('Monitoring'),
                     'Monitoring section should appear after server selection',
@@ -277,8 +279,11 @@ test.describe('Server Monitoring Dashboard', () => {
             // Wait for loading to finish
             await monitoring.waitForTopQueriesLoad();
 
-            // Check for query rows or empty state — both are valid
-            const queryRows = page.getByRole('button', {
+            // Check for query rows or empty state — both are valid. Rows
+            // render as role="row" inside the Top Queries role="table" grid
+            // (each with an aria-label "View details for query: ..."), not
+            // as buttons.
+            const queryRows = page.getByRole('row', {
                 name: /view details for query/i,
             });
             const emptyState = page.getByText(

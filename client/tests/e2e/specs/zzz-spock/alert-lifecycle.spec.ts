@@ -373,7 +373,7 @@ test.describe('Alert Lifecycle (Spock)', () => {
     });
 
     test('cleared alert then a new alert for the same rule', async () => {
-        test.setTimeout(600_000);
+        test.setTimeout(900_000); // see monitoring/alert-lifecycle: fixed-cost generate+clear+5min-cooldown+regenerate approaches ~720s
         const firstId = await generateActiveAlert('warning');
 
         await api.deleteAlertOverride(adminCookie, 'server', nodeConnId, rule.id);

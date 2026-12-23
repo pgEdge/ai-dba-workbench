@@ -8,7 +8,7 @@
  *-------------------------------------------------------------------------
  */
 
-import { chromium, type FullConfig } from '@playwright/test';
+import { chromium, type FullConfig, type Page } from '@playwright/test';
 import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -26,6 +26,11 @@ import {
     buildServerKnowledgebaseBlock,
     type KbResult,
 } from '../helpers/kb-setup.helper';
+import { resolveTopology } from '../helpers/topology-connection.helper';
+import { ensureLogicalClusterAndNodes } from '../helpers/logical-cluster-setup.helper';
+import { ensureSpockClusterAndNodes } from '../helpers/spock-cluster-setup.helper';
+import { LogicalReplicationHelper } from '../helpers/logical-replication.helper';
+import { SpockReplicationHelper } from '../helpers/spock-replication.helper';
 
 /**
  * Playwright global setup function.
@@ -183,7 +188,10 @@ async function globalSetup(_config: FullConfig): Promise<void> {
     }
 
     const browser = await chromium.launch();
-    const context = await browser.newContext();
+    // baseURL lets relative navigations (page.goto('/')) resolve in the
+    // topology-provisioning helpers below, matching what specs inherit from
+    // the config's use.baseURL.
+    const context = await browser.newContext({ baseURL: BASE_URL });
 
     // Parse the cookie value from "session_token=<value>".
     const cookieValue = cookie.split('=').slice(1).join('=');
@@ -221,6 +229,13 @@ async function globalSetup(_config: FullConfig): Promise<void> {
     const statePath = path.join(authDir, 'admin.json');
     await context.storageState({ path: statePath });
 
+    // -------------------------------------------------------
+    // 5b. Provision the selected replication topology up front.
+    //     Reuses the authenticated setup page/cookie before the
+    //     browser is closed. A no-op for physical (see function doc).
+    // -------------------------------------------------------
+    await provisionSelectedTopology(page, api, cookie);
+
     await browser.close();
 
     // -------------------------------------------------------
@@ -244,6 +259,53 @@ async function globalSetup(_config: FullConfig): Promise<void> {
     const wireMockUrl = 'http://localhost:9090';
     for (const p of ['/slack', '/mattermost', '/webhook']) {
         await registerWireMockStub(wireMockUrl, p);
+    }
+}
+
+// -----------------------------------------------------------------------
+// Topology provisioning
+// -----------------------------------------------------------------------
+
+/**
+ * Provision the selected replication topology before any spec runs.
+ *
+ * The suite runs against exactly one topology (E2E_TOPOLOGY; default
+ * physical) in a single Playwright project whose specs execute serially in
+ * alphabetical file order (workers: 1, fullyParallel: false). The physical
+ * setup spec (replication-cluster.spec.ts) sorts BEFORE the shared
+ * server-*-rbac specs, so under physical the cluster registers itself in
+ * time and this is a deliberate no-op. The logical and spock setup specs
+ * live under zzz-* and sort AFTER those shared specs — which only READ
+ * connections (findSharedConnection) and do not self-provision — so for
+ * logical/spock the node containers are brought up and the cluster + nodes
+ * registered here, once, up front.
+ *
+ * Everything here is idempotent: the ensure* helpers guard each creation
+ * step with an API existence check, and the replication helpers' start() is
+ * a no-op when the containers are already running. The logical/spock
+ * replication helpers' stop() is itself a no-op (the cluster is set up once
+ * and reused across the run), so the containers brought up here stay up for
+ * every later spec.
+ */
+async function provisionSelectedTopology(
+    page: Page,
+    api: ApiHelper,
+    cookie: string,
+): Promise<void> {
+    const topology = resolveTopology();
+    if (topology === 'logical') {
+        console.log('[E2E setup] Provisioning logical topology cluster …');
+        await new LogicalReplicationHelper().start();
+        await ensureLogicalClusterAndNodes(page, api, cookie);
+    } else if (topology === 'spock') {
+        console.log('[E2E setup] Provisioning spock topology cluster …');
+        await new SpockReplicationHelper().start();
+        await ensureSpockClusterAndNodes(page, api, cookie);
+    } else {
+        console.log(
+            '[E2E setup] Physical topology: cluster provisioned by ' +
+            'replication-cluster.spec.ts (runs first).',
+        );
     }
 }
 

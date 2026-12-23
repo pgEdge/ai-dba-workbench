@@ -273,6 +273,23 @@ if [ "${delete_ok}" != "1" ]; then
 fi
 
 echo "[spock] Replication healthy: 3-node full mesh, all subscriptions replicating, round-trip verified."
+
+# Seed the persistent RAG documents (ids 1-3) the Ask Ellie suite asserts
+# against (count_rows expects a floor of 3; get_schema_info/similarity_search
+# also read this table). Physical and logical seed these in their own
+# provisioning scripts; Spock previously seeded only the transient health
+# sentinel (id ${SENTINEL_ID}, deleted above), leaving documents EMPTY. These
+# low ids sit outside the conflict suite's range [100000,400000) and the
+# sentinel, so nothing else disturbs them. Inserted on node1 and replicated
+# across the mesh; ON CONFLICT keeps clean re-runs idempotent.
+echo "[spock] Seeding persistent RAG documents (ids 1-3) on node1..."
+psql_host "${NODE1_HOST}" -c \
+    "INSERT INTO documents (id, content, email, metadata) VALUES
+         (1, 'PostgreSQL is a powerful open-source relational database', 'seed1@example.com', '{\"source\": \"docs\"}'::jsonb),
+         (2, 'pgvector enables vector similarity search in PostgreSQL', 'seed2@example.com', '{\"source\": \"docs\"}'::jsonb),
+         (3, 'RAG combines retrieval with generation for AI applications', 'seed3@example.com', '{\"source\": \"docs\"}'::jsonb)
+     ON CONFLICT (id) DO NOTHING;"
+
 echo ""
 echo "[spock] Cluster ready:"
 echo "[spock]   ${NODE1_ADVERTISE}:5432  ragdb node n1"

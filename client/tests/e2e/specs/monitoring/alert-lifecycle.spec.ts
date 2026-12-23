@@ -335,8 +335,14 @@ test.describe('Alert Lifecycle', () => {
     });
 
     test('cleared alert then a new alert for the same rule', async () => {
-        // Longest test: generate + clear + 5-min re-fire cooldown + regenerate.
-        test.setTimeout(600_000);
+        // Longest test. Its cost is dominated by fixed, un-shortenable waits:
+        // generate (≤EVAL_CYCLE_MS*4) + clear (≤ALERT_CLEANER_MS*6, ~180s) +
+        // the 5-min re-fire cooldown being exercised (REFIRE_COOLDOWN_MS,
+        // 300s) + regenerate (≤EVAL_CYCLE_MS*4). Worst case approaches ~720s,
+        // so a 600s budget times out intermittently on slower hosts; give it
+        // headroom. Nothing here is weakened — every inner assertion still
+        // has to pass.
+        test.setTimeout(900_000);
         const firstId = await generateActiveAlert('warning');
 
         // Clear the violation deterministically. The alerter's resolution

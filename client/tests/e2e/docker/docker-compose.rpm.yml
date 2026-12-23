@@ -55,6 +55,13 @@ services:
         BASE_IMAGE: ${RPM_PLATFORM_IMAGE:-rockylinux:9}
         REPO_CHANNEL: ${REPO_CHANNEL:-release}
         E2E_EMBEDDING_MODEL: ${E2E_EMBEDDING_MODEL:-}
+      # pgEdge package repos authenticate with mutual TLS. These build
+      # secrets carry the client cert/key into the install step only; they
+      # are never written to an image layer or committed. Supplied from
+      # E2E_PGEDGE_CERT_DIR (see the top-level `secrets:` block below).
+      secrets:
+        - pgedge_client_crt
+        - pgedge_client_key
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,3 +114,14 @@ volumes:
 networks:
   e2e-network:
     driver: bridge
+
+# Client cert/key for the mutual-TLS pgEdge package repo, read from
+# E2E_PGEDGE_CERT_DIR at build time and passed to the installer as build
+# secrets. They are never baked into the image or committed. Required only
+# for RPM mode against the cert-authenticated repo (staging/release on
+# downloads.pgedge.com); the default path keeps `config` valid when unset.
+secrets:
+  pgedge_client_crt:
+    file: ${E2E_PGEDGE_CERT_DIR:-./secret/pgedge}/client.crt
+  pgedge_client_key:
+    file: ${E2E_PGEDGE_CERT_DIR:-./secret/pgedge}/client.key

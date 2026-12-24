@@ -5,6 +5,8 @@ export AI_DBA_WORKBENCH_BRANCH=${COMPONENT_BRANCH:-v1.0.0}
 export AI_DBA_WORKBENCH_VERSION=${COMPONENT_VERSION:-1.0.0}
 export AI_DBA_WORKBENCH_BUILDNUM=${COMPONENT_BUILDNUM:-1}
 export REPO_TYPE="${REPO_TYPE:-daily}"
+# SLES majors to build (pgedge-detect-build-matrix reads this).
+export SLES_VERSIONS="15"
 
 # For DEB builds, when BUILDNUM follows the pgEdge pre-release convention
 # '<pretag>_<revision>' (e.g., 'beta3_1', 'rc1_1'), move the pretag from

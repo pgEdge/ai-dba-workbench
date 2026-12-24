@@ -10,7 +10,11 @@ elif [ "$ARCH" = "x86_64" ]; then
 fi
 
 prepare() {
-  setup_dnf_build_env
+  if is_suse_platform; then
+    setup_zypper_build_env
+  else
+    setup_dnf_build_env
+  fi
 
   echo "Copying packaging files..."
   cp ${COMPONENT_NAME}/rpm/ai-dba-workbench.spec ~/rpmbuild/SPECS/
@@ -57,11 +61,16 @@ prepare() {
   #import_gpg_keys
 
   echo "Installing RPM build dependencies..."
-  dnf builddep -y \
-    --define "ai_dba_workbench_version ${AI_DBA_WORKBENCH_VERSION}" \
-    --define "ai_dba_workbench_buildnum ${AI_DBA_WORKBENCH_BUILDNUM}" \
-    --define "arch ${ARCH}" \
-    ~/rpmbuild/SPECS/ai-dba-workbench.spec
+  local defs=(
+    --define "ai_dba_workbench_version ${AI_DBA_WORKBENCH_VERSION}"
+    --define "ai_dba_workbench_buildnum ${AI_DBA_WORKBENCH_BUILDNUM}"
+    --define "arch ${ARCH}"
+  )
+  if is_suse_platform; then
+    zypper_builddep ~/rpmbuild/SPECS/ai-dba-workbench.spec "${defs[@]}"
+  else
+    dnf builddep -y "${defs[@]}" ~/rpmbuild/SPECS/ai-dba-workbench.spec
+  fi
 }
 
 build() {

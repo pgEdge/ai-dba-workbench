@@ -186,6 +186,8 @@ install -p -m 0644 %{_builddir}/pgedge-ai-dba-server-sbom.json.asc %{buildroot}%
 install -d %{buildroot}%{_libexecdir}/pgedge-ai-dba-upgrade-check
 install -m 755 %{_builddir}/server/ai-dba-server %{buildroot}%{_libexecdir}/pgedge-ai-dba-upgrade-check/ai-dba-server
 install -m 755 %{SOURCE14} %{buildroot}%{_libexecdir}/pgedge-ai-dba-upgrade-check/check-server-config
+# The script names the checker's path: point it at %{_libexecdir} (/usr/lib on SUSE).
+sed -i 's|/usr/libexec/pgedge-ai-dba-upgrade-check/|%{_libexecdir}/pgedge-ai-dba-upgrade-check/|' %{buildroot}%{_libexecdir}/pgedge-ai-dba-upgrade-check/check-server-config
 install -d %{buildroot}%{_defaultdocdir}/pgedge-ai-dba-upgrade-check
 install -m 644 %{SOURCE12} %{buildroot}%{_defaultdocdir}/pgedge-ai-dba-upgrade-check/LICENSE.md
 mkdir -p %{buildroot}%{_datadir}/pgedge-ai-dba-upgrade-check

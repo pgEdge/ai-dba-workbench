@@ -902,17 +902,19 @@ func setupDeltaFixture(t *testing.T, pool *pgxpool.Pool) (time.Time, func()) {
 	// the builder must drop it silently and fall back to the negative
 	// delta guard, which the reset below then exercises.
 	registerProbeKindsForTest(t, deltaTestProbe, probeRegistryEntry{
-		kinds:       columnKinds(counters("seq_scan")),
+		kinds:       columnKinds(counters("seq_scan", "seq_tup_read")),
 		resetColumn: fixedReset("stats_reset"),
 	})
 	setProbeIntervalForTest(t, pool, deltaTestProbe, 0, 60)
 
+	// seq_tup_read stays NULL, like a counter the server does not have.
 	ddl := `CREATE TABLE metrics."` + deltaTestProbe + `" (
         connection_id integer NOT NULL,
         collected_at  timestamp with time zone NOT NULL,
         inserted_at   timestamp without time zone NOT NULL DEFAULT now(),
         relname       name,
-        seq_scan      bigint
+        seq_scan      bigint,
+        seq_tup_read  bigint
     )`
 	if _, err := pool.Exec(ctx, ddl); err != nil {
 		t.Fatalf("failed to create delta fixture table: %v", err)
@@ -1027,6 +1029,22 @@ func TestQueryTimeSeriesDelta_Integration(t *testing.T) {
 			if p.Value == nil {
 				t.Errorf("bucket at %s is null, want a value", p.Time)
 			}
+		}
+	})
+
+	t.Run("counter with only NULL readings has no delta", func(t *testing.T) {
+		series, err := queryTimeSeriesData(ctx, pool, deltaTestProbe,
+			[]int{1}, lastHourWindow(), MetricFilters{}, 60, "avg",
+			[]string{"seq_tup_read_delta"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s := seriesByMetric(t, series, "seq_tup_read_delta")
+		if len(s.Data) == 0 {
+			t.Fatal("expected one point per bucket")
+		}
+		if got := nonNull(s); len(got) != 0 {
+			t.Errorf("%d buckets have a value, want every bucket null", len(got))
 		}
 	})
 

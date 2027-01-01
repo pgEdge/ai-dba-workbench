@@ -2343,7 +2343,8 @@ func TestBuildDerivedMetricsQuery(t *testing.T) {
 		checks := []string{
 			`SUM("seq_scan") AS total_0`,
 			`LAG(SUM("seq_scan")) OVER (ORDER BY collected_at) AS prev_0`,
-			`CASE WHEN prev_0 IS NULL THEN 0 ` +
+			`CASE WHEN total_0 IS NULL THEN NULL ` +
+				`WHEN prev_0 IS NULL THEN 0 ` +
 				`WHEN elapsed_sec > $5::float8 THEN NULL ` +
 				`WHEN (total_0 - prev_0) >= 0 ` +
 				`THEN (total_0 - prev_0) ELSE 0 END AS delta_0`,
@@ -2979,7 +2980,8 @@ func TestBuildDerivedMetricsQueryGuards(t *testing.T) {
 				`AND elapsed_sec <= $5::float8 ` +
 				`AND reset_0 IS NOT DISTINCT FROM prev_reset_0 ` +
 				`THEN (total_0 - prev_0)::float / elapsed_sec END AS rate_0`},
-			{"delta", delta, `CASE WHEN prev_0 IS NULL THEN 0 ` +
+			{"delta", delta, `CASE WHEN total_0 IS NULL THEN NULL ` +
+				`WHEN prev_0 IS NULL THEN 0 ` +
 				`WHEN elapsed_sec > $5::float8 THEN NULL ` +
 				`WHEN (total_0 - prev_0) >= 0 ` +
 				`AND reset_0 IS NOT DISTINCT FROM prev_reset_0 ` +

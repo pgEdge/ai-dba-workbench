@@ -60,7 +60,9 @@ release adds only the fixes below.
   existing `sync_error_count` metric, and also collects the sequence
   synchronisation errors that PostgreSQL 19 counts separately into a
   new `sync_seq_error_count` metric. A datastore migration adds the
-  column, which is NULL for earlier PostgreSQL versions. (#1006)
+  column, which is NULL for earlier PostgreSQL versions. The `_delta`
+  form of any counter a server does not provide is now `null` in the
+  metrics API rather than zero. (#1006)
 
 ## [2.0.0-beta2] - 2026-12-17
 

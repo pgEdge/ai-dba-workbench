@@ -350,7 +350,9 @@ than three times that interval is a gap in collection
 rather than a measurement, and it reports `null` for
 every derived form, `_delta` included. A bucket whose
 only samples fall in such a gap is `null` rather than
-zero. A bucket with no samples of its own reports zero
+zero, as is a bucket whose samples hold no reading at
+all, because the monitored server's PostgreSQL version
+does not provide the counter. A bucket with no samples of its own reports zero
 for `_delta` when an accepted sample interval spans
 it, because the events in it are counted by the next
 sample's delta; where no accepted interval spans the

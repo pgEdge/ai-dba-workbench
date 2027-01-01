@@ -1624,17 +1624,20 @@ func BuildDerivedMetricsQuery(
 				// the bucket SUM stays defined and the first bucket of a
 				// probe's history reads 0 rather than as a gap. An
 				// interval longer than the gap bound is NULL: the events
-				// in it are unknown and the bucket must not read 0. A
+				// in it are unknown and the bucket must not read 0. So is
+				// a sample whose reading is itself NULL, as when the
+				// server's version has no such counter. A
 				// negative delta or a reset-marker change (a counter reset
 				// from pg_stat_reset() or a server restart) contributes
 				// nothing, matching the rate guard below.
 				sampleCols = append(sampleCols, fmt.Sprintf(
-					"CASE WHEN prev_%d IS NULL THEN 0 "+
+					"CASE WHEN total_%d IS NULL THEN NULL "+
+						"WHEN prev_%d IS NULL THEN 0 "+
 						"WHEN elapsed_sec > %s THEN NULL "+
 						"WHEN (total_%d - prev_%d) >= 0%s "+
 						"THEN (total_%d - prev_%d) ELSE 0 "+
 						"END AS delta_%d",
-					i, maxElapsedArg, i, i, resetGuard, i, i, i))
+					i, i, maxElapsedArg, i, i, resetGuard, i, i, i))
 				entitySumCols = append(entitySumCols,
 					fmt.Sprintf("SUM(delta_%d) AS delta_%d", i, i))
 				bucketCols = append(bucketCols,

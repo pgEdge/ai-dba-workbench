@@ -971,7 +971,8 @@ rules are specific to deltas and must not be "tidied away":
   a set of increments under-reports the events in the bucket. A reset or the
   first sample of the window yields 0 rather than NULL, so the bucket SUM
   stays defined whenever the bucket holds any accepted sample; only an
-  interval rejected by the gap bound is NULL (see below).
+  interval rejected by the gap bound (see below) or a sample whose own
+  reading is NULL, as for a counter the server's version lacks, is NULL.
 - The final SELECT decides a delta bucket in two branches. A bucket the
   LEFT JOIN matched (`rate_buckets.bucket_time IS NOT NULL`) reports
   `COALESCE(rate_buckets.<output>, 0)`, unless `rate_buckets.gap_i`

@@ -49,12 +49,15 @@ vi.mock('../../../../contexts/useAICapabilities', () => ({
  * null, not as 0.
  */
 vi.mock('../../KpiTile', () => ({
-    default: ({ label, value, unit, status, sparklineData }: {
+    default: ({
+        label, value, unit, status, sparklineData, sparklineValueUnit,
+    }: {
         label: string;
         value: string | number;
         unit?: string;
         status?: string;
         sparklineData?: SparklinePoint[];
+        sparklineValueUnit?: string;
     }) => (
         <div
             data-testid="kpi"
@@ -62,6 +65,7 @@ vi.mock('../../KpiTile', () => ({
             data-value={String(value)}
             data-unit={unit ?? ''}
             data-status={status ?? ''}
+            data-sparkline-unit={sparklineValueUnit ?? ''}
             data-sparkline={JSON.stringify(
                 (sparklineData ?? []).map(p => p.value)
             )}
@@ -511,6 +515,23 @@ describe('PerformanceSection', () => {
                 .toBe('10.0');
             expect(kpi('Dead Tuple Ratio').getAttribute('data-sparkline'))
                 .toBe('[5,10]');
+        });
+
+        it('measures only the database size sparkline in bytes', async () => {
+            renderSection();
+
+            await waitFor(() => {
+                expect(kpi('Database Size')).toBeInTheDocument();
+            });
+            expect(screen.getAllByTestId('kpi').map(el => [
+                el.getAttribute('data-label'),
+                el.getAttribute('data-sparkline-unit'),
+            ])).toEqual([
+                ['Database Size', 'bytes'],
+                ['Cache Hit Ratio', ''],
+                ['Transactions', ''],
+                ['Dead Tuple Ratio', ''],
+            ]);
         });
 
         it('renders placeholders when the KPI queries return nothing', async () => {

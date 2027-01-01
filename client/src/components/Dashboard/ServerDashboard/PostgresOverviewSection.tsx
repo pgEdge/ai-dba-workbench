@@ -375,6 +375,7 @@ const PostgresOverviewSection: React.FC<ServerSectionProps> = ({
                     sparklineData={extractSparklineData(
                         tempKpi.data, 'temp_bytes_delta'
                     )}
+                    sparklineValueUnit="bytes"
                     analysisContext={{
                         metricDescription: 'Temporary file bytes written per interval',
                         connectionId,

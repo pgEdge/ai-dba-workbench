@@ -15,7 +15,9 @@ import KpiTile from '../KpiTile';
 
 // Mock the Sparkline component to avoid chart rendering complexity
 vi.mock('../Sparkline', () => ({
-    default: () => <div data-testid="sparkline" />,
+    default: ({ valueUnit }: { valueUnit?: string }) => (
+        <div data-testid="sparkline" data-value-unit={valueUnit} />
+    ),
 }));
 
 // Mock AICapabilitiesContext so KpiTile can render without the provider
@@ -162,6 +164,21 @@ describe('KpiTile', () => {
         renderKpiTile({ sparklineData });
 
         expect(screen.getByTestId('sparkline')).toBeInTheDocument();
+    });
+
+    it('passes the sparkline its unit, and none by default', () => {
+        const sparklineData = [{ time: '2025-01-01T00:00:00Z', value: 10 }];
+
+        const { unmount } = renderKpiTile({
+            sparklineData, sparklineValueUnit: 'bytes',
+        });
+        expect(screen.getByTestId('sparkline'))
+            .toHaveAttribute('data-value-unit', 'bytes');
+        unmount();
+
+        renderKpiTile({ sparklineData, unit: '%' });
+        expect(screen.getByTestId('sparkline'))
+            .not.toHaveAttribute('data-value-unit');
     });
 
     it('sets role=button and is clickable when onClick is provided', () => {

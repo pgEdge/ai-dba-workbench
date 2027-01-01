@@ -12,6 +12,7 @@
  * TypeScript interfaces for the Dashboard monitoring system
  */
 
+import type { ChartValueUnit } from '../Chart/types';
 import type { Selection } from '../../types/selection';
 
 /**
@@ -156,6 +157,8 @@ export interface SparklineProps {
     color?: string;
     height?: number;
     showArea?: boolean;
+    /** What the points measure, for the tooltip; defaults to a count. */
+    valueUnit?: ChartValueUnit;
 }
 
 /** Props shared by all dashboard level components */
@@ -188,6 +191,12 @@ export interface KpiTileData {
      */
     secondaryText?: string;
     sparklineData?: SparklinePoint[];
+    /**
+     * What the sparkline's points measure, which need not be what the
+     * headline shows: the Memory Usage tile reads as a percentage over
+     * a sparkline of bytes. Defaults to a count.
+     */
+    sparklineValueUnit?: ChartValueUnit;
     status?: 'good' | 'warning' | 'critical';
 }
 

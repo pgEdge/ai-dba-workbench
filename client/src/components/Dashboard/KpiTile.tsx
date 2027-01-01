@@ -112,6 +112,7 @@ const KpiTile: React.FC<KpiTileProps> = ({
     trendValue,
     secondaryText,
     sparklineData,
+    sparklineValueUnit,
     status,
     onClick,
     analysisContext,
@@ -228,6 +229,7 @@ const KpiTile: React.FC<KpiTileProps> = ({
                 <Box sx={SPARKLINE_CONTAINER_SX}>
                     <Sparkline
                         data={sparklineData}
+                        valueUnit={sparklineValueUnit}
                         color={statusColor || theme.palette.primary.main}
                     />
                 </Box>

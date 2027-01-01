@@ -281,6 +281,13 @@ The rules for new or modified charts are as follows:
   series list by id (`replaceMerge: ['series']`), so a series that
   leaves is dropped and the legend selection survives.
 
+- Set `sparklineValueUnit` on a `KpiTile` whose sparkline plots bytes
+  ('bytes') or a byte rate ('bytesPerSecond'), judging by the metric in
+  `sparklineData` and not by the headline, which may be a percentage.
+  It reaches `Chart` as `Sparkline`'s `valueUnit` and changes only the
+  tooltip: `Sparkline` overrides the byte axis's rounded `min`, `max`
+  and `interval` with a count axis's, so the line keeps its shape.
+
 - Report a failed metrics query rather than letting it read as an
   absence of data. `ChartPanel` takes an optional `errorMessage`,
   rendered in `color="error"` in place of `emptyMessage` whenever it

@@ -8,7 +8,7 @@
  *-------------------------------------------------------------------------
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import WalReplicationSection from '../WalReplicationSection';
 import type { UseMetricsReturn } from '../../../../hooks/useMetrics';
@@ -49,17 +49,19 @@ vi.mock('../../../../contexts/useAICapabilities', () => ({
  * counts are drawn as stacked bars rather than a line.
  */
 vi.mock('../../../Chart', () => ({
-    Chart: ({ title, data, type, stacked }: {
+    Chart: ({ title, data, type, stacked, valueUnit }: {
         title: string;
         data: ChartData;
         type: string;
         stacked?: boolean;
+        valueUnit?: string;
     }) => (
         <div
             data-testid="chart"
             data-title={title}
             data-type={type}
             data-stacked={stacked ? 'true' : 'false'}
+            data-value-unit={valueUnit ?? ''}
         >
             <span>{title}</span>
             {data.series.map((s) => (
@@ -351,6 +353,21 @@ describe('WalReplicationSection', () => {
             expect(screen.getByText('1.0 MB')).toBeInTheDocument();
             expect(screen.getByText('20.0')).toBeInTheDocument();
             expect(screen.getAllByText('/s')).toHaveLength(2);
+        });
+
+        it('measures only the WAL bytes sparkline in bytes per second', async () => {
+            renderSection();
+
+            await waitFor(() => {
+                expect(screen.getByText('WAL Bytes')).toBeInTheDocument();
+            });
+            const unitOf = (label: RegExp) => within(
+                screen.getByLabelText(label),
+            ).getByTestId('chart').getAttribute('data-value-unit');
+            expect(unitOf(/^WAL Bytes:/)).toBe('bytesPerSecond');
+            expect(unitOf(/^WAL Records:/)).toBe('');
+            expect(unitOf(/^Replication Lag:/)).toBe('');
+            expect(unitOf(/^Requested Checkpoints:/)).toBe('');
         });
 
         it('reports the requested share of all checkpoints', async () => {

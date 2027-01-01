@@ -295,6 +295,7 @@ const WalReplicationSection: React.FC<ServerSectionProps> = ({
                     sparklineData={extractSparklineData(
                         walKpi.data, 'wal_bytes_per_sec'
                     )}
+                    sparklineValueUnit="bytesPerSecond"
                     analysisContext={{
                         metricDescription: 'WAL bytes generated per second over time',
                         connectionId,

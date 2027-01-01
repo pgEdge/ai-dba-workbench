@@ -8,7 +8,7 @@
  *-------------------------------------------------------------------------
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import PostgresOverviewSection from '../PostgresOverviewSection';
 import type { UseMetricsReturn } from '../../../../hooks/useMetrics';
@@ -84,11 +84,16 @@ vi.mock('../../../../utils/logger', () => ({
  * which chart, which is the whole point of the split.
  */
 vi.mock('../../../Chart', () => ({
-    Chart: ({ title, data }: { title: string; data: ChartData }) => (
+    Chart: ({ title, data, valueUnit }: {
+        title: string;
+        data: ChartData;
+        valueUnit?: string;
+    }) => (
         <div
             data-testid="chart"
             data-title={title}
             data-categories={(data.categories ?? []).join(',')}
+            data-value-unit={valueUnit ?? ''}
         >
             <span>{title}</span>
             {data.series.map((s) => (
@@ -587,6 +592,21 @@ describe('PostgresOverviewSection', () => {
             });
             // 1024 plus 2048 bytes spilled over the two buckets.
             expect(screen.getByText('3.0 KB')).toBeInTheDocument();
+        });
+
+        it('measures only the temp bytes sparkline in bytes', async () => {
+            renderSection();
+
+            await waitFor(() => {
+                expect(screen.getByText('Temp Bytes')).toBeInTheDocument();
+            });
+            const unitOf = (label: RegExp) => within(
+                screen.getByLabelText(label),
+            ).getByTestId('chart').getAttribute('data-value-unit');
+            expect(unitOf(/^Temp Bytes:/)).toBe('bytes');
+            expect(unitOf(/^Backends:/)).toBe('');
+            expect(unitOf(/^Commits:/)).toBe('');
+            expect(unitOf(/^Cache Hit Ratio:/)).toBe('');
         });
 
         it('shows a placeholder when no temp byte data is returned', async () => {

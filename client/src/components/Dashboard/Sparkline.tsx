@@ -11,6 +11,7 @@
 import type React from 'react';
 import { useMemo } from 'react';
 import { Chart } from '../Chart';
+import { buildYAxis } from '../Chart/options/common';
 import type { SparklineProps } from './types';
 
 /**
@@ -25,6 +26,7 @@ const Sparkline: React.FC<SparklineProps> = ({
     color,
     height = 40,
     showArea = true,
+    valueUnit,
 }) => {
     const chartData = useMemo(() => ({
         categories: data.map(d => d.time),
@@ -40,11 +42,22 @@ const Sparkline: React.FC<SparklineProps> = ({
     // without it (issue #458). `containLabel: false` is sufficient on
     // its own; the axes' own `show: false` keeps the lines and ticks
     // off the canvas.
-    const echartsOverrides = useMemo(() => ({
-        grid: { top: 2, right: 2, bottom: 2, left: 2, containLabel: false },
-        xAxis: { show: false, boundaryGap: false },
-        yAxis: { show: false },
-    }), []);
+    //
+    // A byte unit also makes the line builder round the value axis out
+    // to whole KB, MB or GB ticks. With no ticks to label, that would
+    // only rescale the line, so the range is taken from a count axis
+    // whatever the unit, and the unit affects the tooltip alone.
+    const echartsOverrides = useMemo(() => {
+        const { min, max } = buildYAxis(
+            chartData.series.map(s => s.data), false, showArea,
+        ) as { min?: number; max?: number };
+
+        return {
+            grid: { top: 2, right: 2, bottom: 2, left: 2, containLabel: false },
+            xAxis: { show: false, boundaryGap: false },
+            yAxis: { show: false, min, max, interval: undefined },
+        };
+    }, [chartData, showArea]);
 
     /*
      * A line series is drawn as segments between neighbouring values,
@@ -83,6 +96,7 @@ const Sparkline: React.FC<SparklineProps> = ({
             showToolbar={false}
             showLegend={false}
             showTooltip
+            valueUnit={valueUnit}
             colorPalette={color ? [color] : undefined}
             echartsOptions={echartsOverrides}
         />

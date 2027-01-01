@@ -296,6 +296,7 @@ const PerformanceSection: React.FC<DatabaseSectionProps> = ({
                     sparklineData={extractSparklineData(
                         sizeKpi.data, 'database_size_bytes'
                     )}
+                    sparklineValueUnit="bytes"
                     analysisContext={{
                         metricDescription: 'Database size over time',
                         connectionId,

@@ -470,6 +470,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                     sparklineData={extractSparklineData(
                         memoryKpiData, 'used_memory'
                     )}
+                    sparklineValueUnit="bytes"
                     analysisContext={{
                         metricDescription: 'Memory usage over time',
                         connectionId,
@@ -490,6 +491,7 @@ const SystemResourcesSection: React.FC<ServerSectionProps> = ({
                     sparklineData={extractSparklineData(
                         diskKpi.data, 'used_space'
                     )}
+                    sparklineValueUnit="bytes"
                     analysisContext={{
                         metricDescription: `Disk space usage over time for ${selectedMount || 'the selected filesystem'}`,
                         connectionId,

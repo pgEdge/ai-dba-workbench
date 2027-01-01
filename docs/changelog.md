@@ -28,6 +28,12 @@ release adds only the fixes below.
   own, which keeps the K, M and B abbreviations, as do other count
   charts. (#998)
 
+- Show the sparkline tooltips of the Memory Usage, Disk Usage, Temp
+  Bytes, WAL Bytes and Database Size tiles in KB, MB and GB, as the
+  tiles and full-size charts do, rather than with the K, M and B count
+  abbreviations, which showed 8.6 GB of used memory as '9.28B'.
+  (#1005)
+
 - Stop counting page cache as used memory wherever memory usage is
   shown or evaluated. On Linux, the `system_stats` extension reports used
   memory as total memory less free memory, so a nearly idle host with

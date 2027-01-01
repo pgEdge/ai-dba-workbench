@@ -35,12 +35,16 @@ import type { SparklinePoint } from '../types';
  */
 const CANVAS_WIDTH = 275;
 
+/** The option object most recently handed to ECharts. */
+let lastOption: Record<string, unknown> = {};
+
 vi.mock('echarts-for-react/lib/core', () => ({
     default: ({ option, style }: {
         option: Record<string, unknown>;
         style?: { height?: number | string };
     }) => {
         const height = typeof style?.height === 'number' ? style.height : 30;
+        lastOption = option;
         const chart = echarts.init(null, null, {
             renderer: 'svg',
             ssr: true,
@@ -136,6 +140,24 @@ const series = (values: (number | null)[]): SparklinePoint[] => values.map(
     }),
 );
 
+/** The tooltip text the sparkline shows for a value. */
+const tooltipFor = (value: number): string => {
+    const { formatter } = lastOption.tooltip as {
+        formatter: (params: unknown) => string;
+    };
+    return formatter([{
+        axisValue: '2026-01-01T00:00:00Z',
+        marker: '',
+        seriesName: 'value',
+        seriesIndex: 0,
+        value,
+    }]);
+};
+
+/** The drawing commands of every path, without ECharts' generated ids. */
+const drawnPaths = (svg: string): string[] =>
+    Array.from(svg.matchAll(PATH_RE), ([, commands]) => commands);
+
 const TWELVE_POINTS = series(
     Array.from({ length: 12 }, (_, index) => 97 + Math.sin(index) * 2),
 );
@@ -188,5 +210,55 @@ describe('Sparkline rendering (issue #458)', () => {
         renderWithTheme(<Sparkline data={[]} />);
 
         expect(screen.queryByTestId('sparkline-svg')).toBeNull();
+    });
+});
+
+describe('Sparkline value units (issue #1005)', () => {
+    const GIGABYTES = [7.1e9, 9.28e9, 8.4e9];
+
+    it.each([
+        { valueUnit: undefined, expected: '9.28B' },
+        { valueUnit: 'count' as const, expected: '9.28B' },
+        { valueUnit: 'bytes' as const, expected: '8.6 GB' },
+        { valueUnit: 'bytesPerSecond' as const, expected: '8.6 GB/s' },
+    ])('reads $expected in the tooltip for $valueUnit', (
+        { valueUnit, expected },
+    ) => {
+        renderWithTheme(
+            <Sparkline data={series(GIGABYTES)} valueUnit={valueUnit} />,
+        );
+
+        const text = tooltipFor(9.28e9);
+        expect(text).toContain(expected);
+        expect(text.includes('B/s')).toBe(expected.endsWith('/s'));
+    });
+
+    // A byte axis rounds its range to whole GB, which would rescale the
+    // line; these must be drawn exactly as the same counts are.
+    it.each([
+        { shape: 'varying', values: GIGABYTES, showArea: true },
+        { shape: 'flat', values: [9.28e9, 9.28e9], showArea: true },
+        { shape: 'flat unfilled', values: [9.28e9, 9.28e9], showArea: false },
+        { shape: 'all-zero', values: [0, 0], showArea: true },
+        { shape: 'gapped', values: [7.1e9, null, 9.28e9, 8e9], showArea: true },
+    ])('draws a $shape byte series as it draws a count', (
+        { values, showArea },
+    ) => {
+        const draw = (valueUnit?: 'bytes'): string[] => {
+            const { unmount } = renderWithTheme(
+                <Sparkline
+                    data={series(values)}
+                    showArea={showArea}
+                    valueUnit={valueUnit}
+                />,
+            );
+            const paths = drawnPaths(readSvg());
+            unmount();
+            return paths;
+        };
+
+        const asCount = draw();
+        expect(asCount).not.toHaveLength(0);
+        expect(draw('bytes')).toEqual(asCount);
     });
 });

@@ -8,7 +8,7 @@
  *-------------------------------------------------------------------------
  */
 
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, within, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import SystemResourcesSection from '../SystemResourcesSection';
 import type { UseMetricsReturn } from '../../../../hooks/useMetrics';
@@ -808,7 +808,8 @@ describe('SystemResourcesSection', () => {
     });
 
     describe('chart value units', () => {
-        it('labels the memory and network charts in byte units', async () => {
+        it('gives byte units to the charts and sparklines that plot bytes', async () => {
+            mockApiGet.mockResolvedValue([diskRow('/data', 900)]);
             // Every requested metric gets a series, so every chart draws.
             mockUseMetrics.mockImplementation((params) => ({
                 data: (params?.metrics ?? []).map((metric: string) => ({
@@ -843,6 +844,19 @@ describe('SystemResourcesSection', () => {
             expect(unitOf('Network I/O')).toBe('bytesPerSecond');
             expect(unitOf('CPU Usage Over Time')).toBe('');
             expect(unitOf('Load Average Over Time')).toBe('');
+
+            // The memory and disk tiles headline a percentage, but
+            // their sparklines plot the bytes used.
+            const sparklineUnitOf = (label: RegExp) => within(
+                screen.getByLabelText(label),
+            ).getByTestId('chart').getAttribute('data-value-unit');
+            await waitFor(() => {
+                expect(sparklineUnitOf(/^Disk Usage \(\/data\):/))
+                    .toBe('bytes');
+            });
+            expect(sparklineUnitOf(/^Memory Usage:/)).toBe('bytes');
+            expect(sparklineUnitOf(/^CPU Usage:/)).toBe('');
+            expect(sparklineUnitOf(/^Load Average:/)).toBe('');
         });
     });
 

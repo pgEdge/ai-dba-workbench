@@ -474,6 +474,7 @@ var tables = []Table{
 		{Name: "sync_error_count", PGType: "bigint"},
 		{Name: "stats_reset", PGType: "timestamp with time zone"},
 		{Name: "collected_at", PGType: "timestamp with time zone"},
+		{Name: "sync_seq_error_count", PGType: "bigint", AddedIn: 36},
 	}},
 	{Name: "pg_stat_user_functions", CreatedIn: 1, Columns: []Column{
 		{Name: "connection_id", PGType: "integer"},

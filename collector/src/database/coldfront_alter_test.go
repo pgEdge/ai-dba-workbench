@@ -51,7 +51,7 @@ var restoredComments = []string{
 	"COMMENT ON COLUMN metrics.v.pid IS 'backend pid'",
 }
 
-// TestColdFrontAltersRestoreComments runs migrations 7, 10, 12 and 13
+// TestColdFrontAltersRestoreComments runs migrations 7, 10, 12, 13 and 36
 // under ColdFront against a recordingTx whose catalog reports a view
 // comment and a column comment, and checks that each ALTER TABLE is
 // preceded by the read and followed by those statements. ColdFront drops
@@ -66,7 +66,7 @@ func TestColdFrontAltersRestoreComments(t *testing.T) {
 	}}
 	for _, m := range sm.migrations {
 		switch m.Version {
-		case 7, 10, 12, 13:
+		case 7, 10, 12, 13, 36:
 			tx.migration = m.Version
 			if err := m.Up(tx); err != nil {
 				t.Fatalf("migration %d: %v", m.Version, err)
@@ -97,6 +97,7 @@ func TestColdFrontAltersRestoreComments(t *testing.T) {
 	wantAltered := map[string]bool{
 		"pg_stat_all_tables": true, "pg_stat_all_indexes": true, "pg_stat_statements": true,
 		"pg_stat_activity": true, "pg_sys_memory_info": true,
+		"pg_stat_subscription": true,
 	}
 	if !reflect.DeepEqual(altered, wantAltered) {
 		t.Errorf("altered views = %v, want %v", altered, wantAltered)

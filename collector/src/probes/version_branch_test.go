@@ -212,15 +212,18 @@ func TestPgStatWalProbe_ExecuteWithoutWalView(t *testing.T) {
 	}
 }
 
-func TestPgStatSubscriptionProbe_ExecuteWithoutStatsView(t *testing.T) {
-	conn := shadowViews(t, hideView("pg_stat_subscription_stats"), `
+// subscriptionView stands in for pg_stat_subscription with one apply worker.
+const subscriptionView = `
         CREATE TEMP VIEW pg_stat_subscription AS SELECT
             16384::oid AS subid, 'sub1'::name AS subname,
             'apply'::text AS worker_type, 4242::integer AS pid,
             NULL::integer AS leader_pid, NULL::oid AS relid,
             '0/16B3748'::pg_lsn AS received_lsn,
             now() AS last_msg_send_time, now() AS last_msg_receipt_time,
-            '0/16B3748'::pg_lsn AS latest_end_lsn, now() AS latest_end_time`)
+            '0/16B3748'::pg_lsn AS latest_end_lsn, now() AS latest_end_time`
+
+func TestPgStatSubscriptionProbe_ExecuteWithoutStatsView(t *testing.T) {
+	conn := shadowViews(t, hideView("pg_stat_subscription_stats"), subscriptionView)
 	p := NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription})
 
 	rows, err := p.Execute(context.Background(), "subscription-no-stats", conn, 16)
@@ -228,6 +231,52 @@ func TestPgStatSubscriptionProbe_ExecuteWithoutStatsView(t *testing.T) {
 	if rows[0]["apply_error_count"] != nil {
 		t.Errorf("apply_error_count = %v, want NULL without the stats view",
 			rows[0]["apply_error_count"])
+	}
+	if got, ok := rows[0]["sync_seq_error_count"]; !ok || got != nil {
+		t.Errorf("sync_seq_error_count = %v (present %v), want NULL without the stats view",
+			got, ok)
+	}
+}
+
+// PostgreSQL 19 replaced sync_error_count with sync_table_error_count and
+// added sync_seq_error_count, so the stats view is simulated in both forms.
+func TestPgStatSubscriptionProbe_ExecuteSyncErrorColumn(t *testing.T) {
+	tests := []struct {
+		name         string
+		errorCols    string
+		wantColumn   bool
+		wantSeqCount any
+	}{
+		{"PG 15 to 18", "5::bigint AS sync_error_count", false, nil},
+		{"PG 19", `9::bigint AS sync_seq_error_count,
+            5::bigint AS sync_table_error_count`, true, int64(9)},
+	}
+	p := NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := shadowViews(t, subscriptionView, `
+        CREATE TEMP VIEW pg_stat_subscription_stats AS SELECT
+            16384::oid AS subid, 'sub1'::name AS subname,
+            3::bigint AS apply_error_count, `+tt.errorCols+`,
+            now() AS stats_reset`)
+			ctx := context.Background()
+
+			got, err := p.checkHasSyncTableErrorCount(ctx, conn)
+			if err != nil || got != tt.wantColumn {
+				t.Fatalf("checkHasSyncTableErrorCount() = %v, %v, want %v",
+					got, err, tt.wantColumn)
+			}
+			rows, err := p.Execute(ctx, "subscription-sync-errors", conn,
+				detectPgVersion(t, conn))
+			requireOneRow(t, rows, err, "sync_error_count", int64(5))
+			if rows[0]["apply_error_count"] != int64(3) {
+				t.Errorf("apply_error_count = %v, want 3", rows[0]["apply_error_count"])
+			}
+			if got, ok := rows[0]["sync_seq_error_count"]; !ok || got != tt.wantSeqCount {
+				t.Errorf("sync_seq_error_count = %v (present %v), want %v",
+					got, ok, tt.wantSeqCount)
+			}
+		})
 	}
 }
 
@@ -239,6 +288,8 @@ func TestPgStatSubscriptionProbe_ExecuteErrors(t *testing.T) {
 	}{
 		{"stats check", `CREATE TEMP VIEW pg_views AS SELECT 1 AS x`,
 			"failed to check for pg_stat_subscription_stats view"},
+		{"sync error column check", `CREATE TEMP VIEW pg_attribute AS SELECT 1 AS x`,
+			"failed to check for sync_table_error_count column"},
 		{"query", `CREATE TEMP VIEW pg_stat_subscription AS SELECT 1 AS x`,
 			"failed to execute query"},
 	}

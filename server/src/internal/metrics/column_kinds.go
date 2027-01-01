@@ -226,7 +226,7 @@ var probeRegistry = map[string]probeRegistryEntry{
 		resetColumn: fixedReset("stats_reset"),
 	},
 	"pg_stat_subscription": {
-		kinds:       columnKinds(counters("apply_error_count", "sync_error_count")),
+		kinds:       columnKinds(counters("apply_error_count", "sync_error_count", "sync_seq_error_count")),
 		resetColumn: fixedReset("stats_reset"),
 	},
 	"pg_stat_recovery_prefetch": {

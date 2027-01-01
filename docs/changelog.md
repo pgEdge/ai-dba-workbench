@@ -52,6 +52,18 @@ release adds only the fixes below.
   out of the page cache in new samples, unless the shared memory lives
   in huge pages; older samples are not corrected. (#997)
 
+- Collect subscription metrics from PostgreSQL 19. The
+  `pg_stat_subscription` probe failed on every run there, because
+  PostgreSQL 19 replaced the `sync_error_count` column of
+  `pg_stat_subscription_stats` with `sync_table_error_count`. The probe
+  now reads whichever of the two columns the server has into the
+  existing `sync_error_count` metric, and also collects the sequence
+  synchronisation errors that PostgreSQL 19 counts separately into a
+  new `sync_seq_error_count` metric. A datastore migration adds the
+  column, which is NULL for earlier PostgreSQL versions. The `_delta`
+  form of any counter a server does not provide is now `null` in the
+  metrics API rather than zero. (#1006)
+
 ## [2.0.0-beta2] - 2026-12-17
 
 ### Added

@@ -77,6 +77,30 @@ func (p *PgStatSubscriptionProbe) checkStatSubscriptionStatsAvailable(ctx contex
 	return exists, nil
 }
 
+// checkHasSyncTableErrorCount checks if the pg_stat_subscription_stats view
+// has the sync_table_error_count column, which replaced sync_error_count in
+// PG 19, the release that also added sync_seq_error_count. The view name is
+// left unqualified so that the check resolves it exactly as the collection
+// query does.
+func (p *PgStatSubscriptionProbe) checkHasSyncTableErrorCount(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
+	var hasColumn bool
+	err := conn.QueryRow(ctx, sqlmarker.Tag(`
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_attribute
+            WHERE attrelid = to_regclass('pg_stat_subscription_stats')
+              AND attname = 'sync_table_error_count'
+              AND NOT attisdropped
+        )
+    `)).Scan(&hasColumn)
+
+	if err != nil {
+		return false, fmt.Errorf("failed to check for sync_table_error_count column: %w", err)
+	}
+
+	return hasColumn, nil
+}
+
 // Execute runs the probe against a monitored connection
 func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName string, monitoredConn *pgxpool.Conn, pgVersion int) ([]map[string]any, error) {
 	// Check if we have worker_type column (PG 16+)
@@ -89,6 +113,22 @@ func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName st
 	statsAvailable, err := p.checkStatSubscriptionStatsAvailable(ctx, monitoredConn)
 	if err != nil {
 		return nil, err
+	}
+
+	// PG 19 renamed sync_error_count to sync_table_error_count, which keeps
+	// its original metric name here, and added sync_seq_error_count, which
+	// is NULL on earlier versions
+	syncErrorColumns := `ss.sync_error_count,
+                    NULL::bigint AS sync_seq_error_count`
+	if statsAvailable {
+		hasSyncTableErrorCount, err := p.checkHasSyncTableErrorCount(ctx, monitoredConn)
+		if err != nil {
+			return nil, err
+		}
+		if hasSyncTableErrorCount {
+			syncErrorColumns = `ss.sync_table_error_count AS sync_error_count,
+                    ss.sync_seq_error_count`
+		}
 	}
 
 	var query string
@@ -109,7 +149,7 @@ func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName st
                     s.latest_end_lsn::text,
                     s.latest_end_time,
                     ss.apply_error_count,
-                    ss.sync_error_count,
+                    ` + syncErrorColumns + `,
                     ss.stats_reset
                 FROM pg_stat_subscription s
                 LEFT JOIN pg_stat_subscription_stats ss ON s.subid = ss.subid
@@ -130,6 +170,7 @@ func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName st
                     latest_end_time,
                     NULL::bigint AS apply_error_count,
                     NULL::bigint AS sync_error_count,
+                    NULL::bigint AS sync_seq_error_count,
                     NULL::timestamptz AS stats_reset
                 FROM pg_stat_subscription
             `
@@ -152,7 +193,7 @@ func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName st
                     s.latest_end_lsn::text,
                     s.latest_end_time,
                     ss.apply_error_count,
-                    ss.sync_error_count,
+                    ` + syncErrorColumns + `,
                     ss.stats_reset
                 FROM pg_stat_subscription s
                 LEFT JOIN pg_stat_subscription_stats ss ON s.subid = ss.subid
@@ -174,6 +215,7 @@ func (p *PgStatSubscriptionProbe) Execute(ctx context.Context, connectionName st
                     latest_end_time,
                     NULL::bigint AS apply_error_count,
                     NULL::bigint AS sync_error_count,
+                    NULL::bigint AS sync_seq_error_count,
                     NULL::timestamptz AS stats_reset
                 FROM pg_stat_subscription
             `
@@ -207,7 +249,8 @@ func (p *PgStatSubscriptionProbe) Store(ctx context.Context, datastoreConn *pgxp
 		"subid", "subname", "worker_type", "pid", "leader_pid", "relid",
 		"received_lsn", "last_msg_send_time", "last_msg_receipt_time",
 		"latest_end_lsn", "latest_end_time",
-		"apply_error_count", "sync_error_count", "stats_reset",
+		"apply_error_count", "sync_error_count",
+		"sync_seq_error_count", "stats_reset",
 	}
 
 	// Build values array
@@ -229,6 +272,7 @@ func (p *PgStatSubscriptionProbe) Store(ctx context.Context, datastoreConn *pgxp
 			metric["latest_end_time"],
 			metric["apply_error_count"],
 			metric["sync_error_count"],
+			metric["sync_seq_error_count"],
 			metric["stats_reset"],
 		}
 		values = append(values, row)

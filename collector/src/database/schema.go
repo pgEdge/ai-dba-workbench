@@ -4443,6 +4443,31 @@ func (sm *SchemaManager) registerMigrations() {
 			return nil
 		},
 	})
+
+	// Migration #36: PostgreSQL 19 counts sequence sync errors
+	// separately from table sync errors. See GitHub issue #1006.
+	// sync_error_count goes on holding the table count on every version.
+	//
+	// As with migrations 7, 10, 12 and 13, the column lands on the
+	// partitioned parent, ADD COLUMN reaches every existing and future
+	// partition, and the change is catalog-only.
+	sm.migrations = append(sm.migrations, Migration{
+		Version:     36,
+		Description: "Add sync_seq_error_count column to pg_stat_subscription metrics",
+		Up: func(tx pgx.Tx) error {
+			err := sm.execMetricsAlter(context.Background(), tx, `
+				ALTER TABLE metrics.pg_stat_subscription
+					ADD COLUMN IF NOT EXISTS sync_seq_error_count BIGINT;
+
+				COMMENT ON COLUMN metrics.pg_stat_subscription.sync_seq_error_count IS
+					'Number of sequence sync errors; NULL before PostgreSQL 19, which introduced the counter. Table sync errors are in sync_error_count.';
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to add sync_seq_error_count column to pg_stat_subscription metrics: %w", err)
+			}
+			return nil
+		},
+	})
 }
 
 // statementTextUpdates holds, for each column that stores statement text,

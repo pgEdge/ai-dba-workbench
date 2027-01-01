@@ -389,6 +389,13 @@ func TestPgStatSubscriptionProbe_ExecuteAndStore(t *testing.T) {
 		conn); err != nil {
 		t.Errorf("checkStatSubscriptionStatsAvailable: %v", err)
 	}
+	// The server's own view, unlike the simulated ones in
+	// version_branch_test.go.
+	hasColumn, err := p.checkHasSyncTableErrorCount(ctx, conn)
+	if want := pgVersion >= 19; err != nil || hasColumn != want {
+		t.Errorf("checkHasSyncTableErrorCount() = %v, %v, want %v on PG %d",
+			hasColumn, err, want, pgVersion)
+	}
 
 	// Synthetic Store path.
 	now := time.Now().UTC()
@@ -403,11 +410,24 @@ func TestPgStatSubscriptionProbe_ExecuteAndStore(t *testing.T) {
 			"latest_end_lsn":        "0/0",
 			"latest_end_time":       now,
 			"apply_error_count":     int64(0),
-			"sync_error_count":      int64(0), "stats_reset": now,
+			"sync_error_count":      int64(5), "stats_reset": now,
+			"sync_seq_error_count": int64(9),
 		},
 	}
 	if err := p.Store(ctx, conn, 1, now,
 		synth); err != nil {
 		t.Fatalf("Store synthetic: %v", err)
+	}
+	var syncErrors, seqErrors int64
+	if err := conn.QueryRow(ctx, `
+		SELECT sync_error_count, sync_seq_error_count
+		FROM metrics.pg_stat_subscription
+		WHERE connection_id = 1 AND subname = 'test_sub'
+		ORDER BY collected_at DESC LIMIT 1`).Scan(&syncErrors, &seqErrors); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if syncErrors != 5 || seqErrors != 9 {
+		t.Errorf("stored sync errors = %d, sequence sync errors = %d, want 5 and 9",
+			syncErrors, seqErrors)
 	}
 }

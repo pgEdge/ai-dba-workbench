@@ -215,8 +215,8 @@ const dropColdFrontStub = `
     DROP SCHEMA IF EXISTS duckdb CASCADE;
 `
 
-// addColumnStatement matches the ADD COLUMN form migrations 7, 10, 12
-// and 13 send to a metrics relation.
+// addColumnStatement matches the ADD COLUMN form migrations 7, 10, 12,
+// 13 and 36 send to a metrics relation.
 var addColumnStatement = regexp.MustCompile(
 	`(?is)^ALTER\s+TABLE\s+metrics\.(\w+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+(.+)$`)
 
@@ -313,7 +313,7 @@ func TestColdFrontMigrationsAgainstStub(t *testing.T) {
 	wantEmulated := []string{
 		"pg_stat_all_tables.table_size", "pg_stat_all_indexes.index_size",
 		"pg_stat_statements.stats_reset", "pg_stat_activity.query_id",
-		"pg_sys_memory_info.available_memory",
+		"pg_sys_memory_info.available_memory", "pg_stat_subscription.sync_seq_error_count",
 	}
 	if !reflect.DeepEqual(emulated, wantEmulated) {
 		t.Errorf("emulated ADD COLUMN statements = %v, want %v", emulated, wantEmulated)

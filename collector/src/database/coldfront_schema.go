@@ -195,8 +195,8 @@ type migrationTx interface {
 }
 
 // execMetricsAlter runs a block of SQL that alters metrics relations,
-// as migrations 7, 10, 12 and 13 do with ALTER TABLE ... ADD COLUMN. In
-// the default mode the block runs exactly as written.
+// as migrations 7, 10, 12, 13 and 36 do with ALTER TABLE ... ADD
+// COLUMN. In the default mode the block runs exactly as written.
 //
 // Under ColdFront each statement runs on its own, and around each ALTER
 // TABLE of a metrics relation the relation's comments are read before
@@ -204,8 +204,8 @@ type migrationTx interface {
 // views by dropping the view and creating it again
 // (coldfront._rebuild_iceberg_view), which keeps the owner and grants
 // but loses the view comment and every column comment; on a live
-// datastore the five views these migrations alter were left without
-// their comments.
+// datastore the five views that migrations 7 to 13 alter were left
+// without their comments.
 func (sm *SchemaManager) execMetricsAlter(ctx context.Context, tx migrationTx, sql string) error {
 	if !sm.useColdFrontForMetrics {
 		_, err := tx.Exec(ctx, sql)

@@ -120,6 +120,11 @@ func TestCheckHelpers_ErrorPath(t *testing.T) {
 			_, err := p.checkStatSubscriptionStatsAvailable(ctx, c)
 			return err
 		}},
+		{"subscription_sync_table_error_count", func(ctx context.Context, c *pgxpool.Conn) error {
+			p := NewPgStatSubscriptionProbe(&ProbeConfig{Name: ProbeNamePgStatSubscription})
+			_, err := p.checkHasSyncTableErrorCount(ctx, c)
+			return err
+		}},
 		{"replication_in_recovery", func(ctx context.Context, c *pgxpool.Conn) error {
 			p := NewPgStatReplicationProbe(&ProbeConfig{Name: ProbeNamePgStatReplication})
 			_, err := p.checkIsInRecovery(ctx, c)

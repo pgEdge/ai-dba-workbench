@@ -752,7 +752,7 @@ func applyMetricsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 			last_msg_receipt_time TIMESTAMPTZ,
 			latest_end_lsn TEXT, latest_end_time TIMESTAMPTZ,
 			apply_error_count BIGINT, sync_error_count BIGINT,
-			stats_reset TIMESTAMPTZ
+			stats_reset TIMESTAMPTZ, sync_seq_error_count BIGINT
 		) PARTITION BY RANGE (collected_at)`,
 
 		// Spock probe target tables. Mirrors the v3 migration column

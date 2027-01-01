@@ -211,7 +211,8 @@ statistics from `pg_stat_subscription_stats`.
 - Default Interval: 300 seconds (5 minutes)
 - Default Retention: 7 days
 - Key Metrics: Subscription state, worker info,
-  LSN positions, apply errors, sync errors
+  LSN positions, apply errors, table sync errors,
+  sequence sync errors
 - Use Cases: Logical replication monitoring,
   subscription health tracking
 
@@ -219,7 +220,17 @@ statistics from `pg_stat_subscription_stats`.
 leader_pid, relid, received_lsn,
 last_msg_send_time, last_msg_receipt_time,
 latest_end_lsn, latest_end_time,
-apply_error_count, sync_error_count, stats_reset
+apply_error_count, sync_error_count,
+sync_seq_error_count, stats_reset
+
+The `sync_error_count` column holds table
+synchronisation errors. On PostgreSQL 19, where
+`pg_stat_subscription_stats` no longer has a column
+of that name, the probe reads the value from
+`sync_table_error_count`. The `sync_seq_error_count`
+column holds sequence synchronisation errors, which
+PostgreSQL counts from version 19; the column is NULL
+for earlier versions.
 
 ### pg_stat_wal
 
